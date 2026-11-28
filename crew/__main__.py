@@ -50,7 +50,7 @@ from .spend import (
     spent_usd,
     task_limits,
 )
-from .tools import ensure_task_branch, task_branch_name
+from .tools import assert_repo_allowed, ensure_task_branch, task_branch_name
 
 # The crew's first task, agreed with the repo owner: build v1 of itself.
 DEFAULT_TASK = (
@@ -217,11 +217,11 @@ def _requeue_after_review(config, ledger, task, issue_number, latest) -> bool:
     return True
 
 
-async def _run_with_deadline(roles, task, config, review):
+async def _run_with_deadline(roles, task, config, review, lessons):
     timer = asyncio.timeout(remaining_task_seconds())
     try:
         async with timer:
-            outputs = await run_task(roles, task, config, review=review)
+            outputs = await run_task(roles, task, config, review=review, lessons=lessons)
             # A synchronous tool can return before the event loop gets to
             # deliver cancellation. Check the monotonic deadline too.
             remaining_task_seconds()
@@ -264,6 +264,11 @@ def _run_one_task(
                     **({"branch": branch} if branch else {}),
                 )
             review = ReviewAttempt(branch, issue_number)
+            try:
+                lessons = ledger.active_lessons(config.repo)
+            except Exception as exc:  # noqa: BLE001 - memory is optional
+                log.warning("could not read lessons: %s", exc)
+                lessons = []
             remaining_task_seconds()
             roles = build_roles(config)
             workflow_task = (
@@ -271,7 +276,7 @@ def _run_one_task(
                 "checked out for this task — do not create another branch; "
                 "confirm with `git branch --show-current` if unsure)."
             )
-            outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config, review))
+            outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config, review, lessons))
     except TaskStalled as exc:
         stall, outputs = exc, exc.outputs
     except Exception as exc:  # noqa: BLE001 - settle after checking for a matching rejection
@@ -348,18 +353,51 @@ def poll_seconds() -> int:
         return POLL_SECONDS
 
 
+def _manage_lessons(config: CrewConfig, args: argparse.Namespace) -> int:
+    try:
+        assert_repo_allowed(config.repo)
+        ledger = build_ledger(config, allow_fallback=False)
+        if args.record_lesson:
+            row = ledger.record_lesson(config.repo, *args.record_lesson)
+            print(f"Recorded lesson {row['lesson_id']}")
+        elif args.retire_lesson:
+            row = ledger.retire_lesson(config.repo, *args.retire_lesson)
+            print(f"Retired lesson {row['lesson_id']}")
+        else:
+            rows = ledger.active_lessons(config.repo, limit=None)
+            if not rows:
+                print("No active lessons.")
+            for row in rows:
+                print(f"{row['lesson_id']}: {row['correction']} (Why: {row['rationale']})")
+    except Exception as exc:  # noqa: BLE001 - includes Azure I/O failures
+        print(f"lesson command failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="crew", description="Run one crew task.")
     parser.add_argument(
         "task", nargs="?", default=None,
         help="the task for the crew, as one string (default: self-build, then poll crew-task issues)",
     )
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument("--record-lesson", nargs=3, metavar=("ID", "CORRECTION", "RATIONALE"),
+                          help="record a lesson or edit one using the same ID")
+    commands.add_argument("--list-lessons", action="store_true", help="list active lessons")
+    commands.add_argument("--retire-lesson", nargs=2, metavar=("ID", "REASON"),
+                          help="retire a lesson by ID")
     args = parser.parse_args(argv)
+    lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson
+    if lesson_command and args.task is not None:
+        parser.error("lesson commands cannot be combined with a task")
     setup_logging()
     log = logging.getLogger("crew")
 
     try:
         config = CrewConfig.from_env()
+        if lesson_command:
+            return _manage_lessons(config, args)
         config.validate()
     except ValueError as exc:
         print(f"config error: {exc}", file=sys.stderr)
