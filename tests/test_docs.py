@@ -100,6 +100,21 @@ def test_crew_instructions_forbids_workflow_edits(repo_root):
     assert "proposed" in text
 
 
+def test_deploy_sh_keeps_crew_image_and_env_capacities(repo_root):
+    deploy = _read(repo_root, "infra/deploy.sh")
+    assert "CREW_CONTAINER_IMAGE" in deploy
+    assert "rev-parse HEAD" in deploy
+    assert "GPT_SOL_CAPACITY" in deploy
+    params = _read(repo_root, "infra/main.bicepparam")
+    assert "int(readEnvironmentVariable('GPT_SOL_CAPACITY', '250'))" in params
+    assert "int(readEnvironmentVariable('GPT_MINI_CAPACITY', '200'))" in params
+    assert "int(readEnvironmentVariable('CLAUDE_CAPACITY', '10'))" in params
+    assert "readEnvironmentVariable('CREW_CONTAINER_IMAGE'" in params
+    readme = _read(repo_root, "README.md").lower()
+    assert "keeps the crew running" in readme
+    assert "never downgrades a capacity" in readme
+
+
 def test_crew_instructions_has_feedback_rule(repo_root):
     text = _read(repo_root, "docs/crew-instructions.md").lower()
     assert "never blocks waiting" in text

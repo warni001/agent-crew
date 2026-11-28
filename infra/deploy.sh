@@ -23,7 +23,11 @@
 #      likeliest deploy blocker; a zero quota fails the model deployments,
 #      not the rest of the template).
 #   4. Deploys infra/main.bicep with infra/main.bicepparam (two Foundry
-#      accounts, Container Apps, Key Vault, Log Analytics).
+#      accounts, Container Apps, Key Vault, Log Analytics). The
+#      container image is the sha-tagged image for the current checkout
+#      (CREW_CONTAINER_IMAGE overrides it), and model capacities come
+#      from the environment (GPT_SOL_CAPACITY, GPT_MINI_CAPACITY,
+#      CLAUDE_CAPACITY).
 #   5. Stores the crew's GitHub fine-grained token in the Key Vault as
 #      GitHubToken — from GITHUB_CREW_TOKEN in the environment (or a
 #      repo-root .env, never committed). Warns and skips when the token
@@ -35,8 +39,12 @@
 #      supplied. Without it the reviewer cannot post formal GitHub
 #      reviews, so the merger cannot merge without a human approval.
 #
-# Re-running is safe: the deployment is incremental. It WILL reset the
-# deploy SP credential each run and update the repo secret to match.
+# Re-running is safe: the deployment is incremental, and it keeps the
+# crew running — the image is the sha-tagged image for the current
+# checkout, not the placeholder, and capacities come from the
+# environment, so a re-run never downgrades a capacity raised live by
+# CLI. It WILL reset the deploy SP credential each run and update the
+# repo secret to match.
 set -euo pipefail
 
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-agent-crew}"
@@ -60,14 +68,23 @@ echo "Tenant: $TENANT_ID"
 
 # Local .env (repo root, never committed): CLAUDE_ORGANIZATION_NAME,
 # CLAUDE_COUNTRY_CODE, CLAUDE_INDUSTRY, BUDGET_NOTIFY_EMAIL,
-# GITHUB_CREW_TOKEN, REVIEWER_GITHUB_TOKEN. The bicepparam file reads
-# the Claude values from the environment.
+# GITHUB_CREW_TOKEN, REVIEWER_GITHUB_TOKEN, GPT_SOL_CAPACITY,
+# GPT_MINI_CAPACITY, CLAUDE_CAPACITY, CREW_CONTAINER_IMAGE,
+# CREW_CONTAINER_REVISION_SUFFIX. The bicepparam file reads the Claude
+# values, the capacities, and the image from the environment.
 if [ -f ../.env ]; then
     set -a
     # shellcheck disable=SC1091
     source ../.env
     set +a
 fi
+
+# A blank value in .env must not override a bicepparam default:
+# readEnvironmentVariable treats a set-but-empty variable as '' and
+# int('') fails the deployment. Unset the empties so the defaults apply.
+for _var in GPT_SOL_CAPACITY GPT_MINI_CAPACITY CLAUDE_CAPACITY CREW_CONTAINER_IMAGE CREW_CONTAINER_REVISION_SUFFIX; do
+  if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
+done
 
 echo "Creating resource group $RESOURCE_GROUP in $LOCATION ..."
 az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
@@ -137,6 +154,31 @@ if [ -z "${CLAUDE_ORGANIZATION_NAME:-}" ]; then
 fi
 
 echo "Deploying infra/main.bicep ..."
+# Container image: deploy the crew image for the current checkout, so a
+# re-run keeps the crew running instead of restoring the placeholder.
+# CREW_CONTAINER_IMAGE overrides it (deploy a different sha). The image
+# must already exist in GHCR: the merge deploy pushes sha-<commit> for
+# every main commit, so the HEAD image exists for any main checkout.
+# Without git or an override, the placeholder applies and the script
+# says so loudly. The revision suffix is left unset unless
+# CREW_CONTAINER_REVISION_SUFFIX is set, so Azure generates the
+# revision name (a fixed suffix could collide with an existing
+# revision of the same sha).
+if [ -z "${CREW_CONTAINER_IMAGE:-}" ]; then
+  if HEAD_SHA="$(git -C .. rev-parse HEAD 2>/dev/null)"; then
+    CURRENT_BRANCH="$(git -C .. branch --show-current 2>/dev/null || true)"
+    if [ -n "$CURRENT_BRANCH" ] && [ "$CURRENT_BRANCH" != "main" ]; then
+      echo "warning: current branch is '$CURRENT_BRANCH', not main; the HEAD image may not exist in GHCR (only main commits get a sha image)" >&2
+    fi
+    CREW_CONTAINER_IMAGE="ghcr.io/warni001/agent-crew:sha-$HEAD_SHA"
+  else
+    echo "warning: cannot determine the crew image (no git HEAD and CREW_CONTAINER_IMAGE unset); deploying the placeholder image" >&2
+  fi
+fi
+if [ -n "${CREW_CONTAINER_IMAGE:-}" ]; then
+  export CREW_CONTAINER_IMAGE
+  echo "Container image: $CREW_CONTAINER_IMAGE"
+fi
 # Resolve the deploy SP's object ID for the ledger read grant. The
 # template's deployServicePrincipalId param is the object ID, not the
 # app ID. Exported as DEPLOY_SP_OID so main.bicepparam can read it.
@@ -220,11 +262,12 @@ echo "     fail — that is an eligibility question, not a template bug."
 echo "  2. If a model deployment failed on quota, request TPM quota in the"
 echo "     portal (Foundry -> Quotas) for that model in its region, then"
 echo "     re-run this script."
-echo "  3. The container app runs a placeholder image until the crew ships"
-echo "     its own image to GHCR and updates the app. Deploy the sha tag,"
-echo "     never :latest (an unchanged :latest string mints no new"
-echo "     revision, and a :latest pull can resolve stale):"
-echo "       az containerapp update -g $RESOURCE_GROUP -n <app> --image ghcr.io/warni001/agent-crew:sha-<commit-sha> --revision-suffix <suffix>"
+echo "  3. The container app now runs the sha-tagged image deployed above"
+echo "     (from the current checkout, or CREW_CONTAINER_IMAGE if set)."
+echo "     The placeholder applies only on a true bootstrap (no git"
+echo "     checkout, no image override). Never deploy :latest: an"
+echo "     unchanged :latest string mints no new revision, and a"
+echo "     :latest pull can resolve stale."
 echo "  4. Manual kill (there is no automatic kill — the kill switch was"
 echo "     removed Nov 21, 2026; you delete the group by hand when done):"
 echo "       az group delete --name $RESOURCE_GROUP --yes --no-wait"

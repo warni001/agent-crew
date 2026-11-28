@@ -74,12 +74,14 @@ Four things need you before (or right after) the deploy:
    resource group; its credential is reset on every re-run and set as
    `AZURE_DEPLOY_CREDENTIALS` in this repo), then the Bicep deploy.
    Re-running is safe for a fresh setup — the deployment is
-   incremental. **It is not safe against a live crew:** `main.bicep`
-   declares the container app with the placeholder image, so a
-   re-run resets the live app's image back to helloworld and mints a
-   new revision, killing the running crew until the next push. To add
-   infrastructure to a live crew, deploy a standalone template
-   instead.
+   incremental. It is also safe against a live crew: `deploy.sh`
+   passes the sha-tagged image for the current checkout (or
+   `CREW_CONTAINER_IMAGE` if set), so a re-run keeps the crew running
+   instead of resetting it to helloworld, and model capacities come
+   from the environment (`GPT_SOL_CAPACITY`, `GPT_MINI_CAPACITY`,
+   `CLAUDE_CAPACITY`) so a re-run never downgrades a capacity raised
+   live by CLI. The placeholder image applies only on a true
+   bootstrap (no git checkout, no image override).
 
 ## Spend cutoff (no automatic kill)
 
