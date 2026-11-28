@@ -225,6 +225,15 @@ required checks and stale-review dismissal enabled. Advisory review bots
 can report a blocker after GitHub has already merged; make their result
 a required check if it must block shipping.
 
+Before writing a plan, read every file you intend to modify from the
+checked-out task branch, even when the branch has not been pushed yet.
+A failed read or an unverified path in the plan stops the run as
+`planner_unverified` and names the path in the report. The builder does
+not run. Before review, the workflow checks that the clean task branch
+has a commit and that exactly one open PR to `main` matches its pushed
+head. If it cannot confirm that PR and its number, the run stalls as
+`builder_no_pr`. A missing PR number cannot count as done.
+
 If the builder makes
 no tool call even after its retries, the run stalls as
 `builder_no_action`. If the reviewer requests changes, or no

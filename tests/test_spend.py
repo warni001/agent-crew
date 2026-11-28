@@ -216,7 +216,7 @@ def test_module_helpers_round_trip(spend_mod):
 
 # --- wiring: tools and orchestration read the tracker -----------------
 
-def test_run_task_refuses_when_tracked_spend_over_line(spend_mod):
+def test_run_task_refuses_when_tracked_spend_over_line(spend_mod, monkeypatch):
     import asyncio
     from unittest import mock
 
@@ -242,6 +242,9 @@ def test_run_task_refuses_when_tracked_spend_over_line(spend_mod):
         agent = mock.MagicMock()
         agent.run = mock.AsyncMock(return_value=_resp("done"))
         roles[name] = agent
+    monkeypatch.setattr(orch_mod, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(orch_mod, "count_tool_calls", lambda response: 1)
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo: 42)
     # Under the line: runs.
     outputs = asyncio.run(orch_mod.run_task(roles, "do it", config))
     assert [str(o) for o in outputs] == ["done"] * 4

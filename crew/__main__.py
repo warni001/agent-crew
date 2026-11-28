@@ -35,7 +35,13 @@ from .feedback import (
 )
 from .blob_ledger import BlobLedger, build_ledger
 from .ledger import Ledger
-from .orchestration import builder_tool_calls, format_run_summary, run_task
+from .orchestration import (
+    TaskStalled,
+    builder_tool_calls,
+    format_run_summary,
+    pr_number_from_outputs,
+    run_task,
+)
 from .roles import build_roles
 from .spend import (
     TRACKER,
@@ -248,6 +254,7 @@ def _run_one_task(
     """
     log = logging.getLogger("crew")
     branch = None
+    stall = None
     try:
         with task_limits(config.task_cost_limit_usd, config.task_time_limit_minutes):
             try:
@@ -271,6 +278,9 @@ def _run_one_task(
                 "confirm with `git branch --show-current` if unsure)."
             )
             outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config))
+    except TaskStalled as exc:
+        stall = exc
+        outputs = exc.outputs
     except Exception as exc:  # noqa: BLE001 - report the failure, then exit 1
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
         _record(ledger, "task_failed", task=task, error=str(exc), **fields)
@@ -281,13 +291,26 @@ def _run_one_task(
         _settle_task_issue(config, issue_number, comment)
         return 1
 
-    # One summary for every settlement path: the header (agents ran,
-    # PR, review verdict, first tool failure) plus each agent's
-    # response text. The stalled issue for the Nov 20 #9 run carried
-    # only the merger's output and said nothing about why the run
-    # produced nothing — this is the fix for that.
+    # Use the same settlement report for an early gate and a review stall.
     sign_offs = _sign_offs_since(config, before) if before is not None else None
     summary = format_run_summary(outputs, sign_offs)
+    if stall is not None or (sign_offs and pr_number_from_outputs(outputs, sign_offs) is None):
+        reason = stall.reason if stall is not None else "builder_no_pr"
+        detail = str(stall) if stall is not None else "No valid PR number was recorded."
+        summary = f"{detail}\n\n{summary}"
+        _record(ledger, "task_stalled", task=task, reason=reason)
+        log.warning("task stalled (%s):\n%s", reason, summary)
+        try:
+            url = report_stalled(
+                config.repo, task, summary, reason=reason, issue_number=issue_number,
+            )
+            log.info("stalled issue posted: %s", url)
+        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
+            print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
+        _settle_task_issue(
+            config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True,
+        )
+        return 1
     if builder_tool_calls(outputs) == 0:
         # The builder made no tool call even after its retries, so
         # there is nothing for the reviewer to review. This stalls

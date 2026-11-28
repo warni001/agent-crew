@@ -51,8 +51,9 @@ def test_planner_names_existing_branch_or_states_none():
     # builder seized on the hedge to refuse the whole plan. A plan
     # names only paths the planner verified exist.
     assert "Name only file paths you verified exist" in text
-    assert "never write 'possibly" in text
-    assert "leave it out" in text
+    assert "If any file read fails, stop immediately" in text
+    assert "the exact path and error" in text
+    assert "Do not write a partial plan" in text
 
 
 def test_builder_is_told_the_branch_is_already_created():
@@ -86,9 +87,8 @@ def test_builder_must_call_a_tool_before_refusing():
 
     roles_mod = require_crew("roles")
     text = re.sub(r"\s+", " ", roles_mod._BUILDER_INSTRUCTIONS)
-    assert "Before concluding anything about the plan" in text
-    assert "read the files it names" in text
-    assert "not a reason to stop" in text
+    assert "Read the files it names" in text
+    assert "If any read fails, stop and name the path" in text
     assert "without first calling at least one tool" in text
     assert "Use the exact file paths the planner named" in text
 

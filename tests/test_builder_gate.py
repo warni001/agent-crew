@@ -15,6 +15,10 @@ from types import SimpleNamespace
 
 from agent_framework import AgentResponse, Content, Message
 
+import pytest
+
+from test_sequential import _pair_response
+
 from conftest import require_crew
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
@@ -84,12 +88,13 @@ def _roles(builder_replies, monkeypatch):
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
     roles = {
-        "planner": FakeAgent([_text_response("plan is ready")], name="planner"),
+        "planner": FakeAgent([_pair_response()], name="planner"),
         "builder": FakeAgent(builder_replies, name="builder"),
         "reviewer": FakeAgent([_text_response("ok")], name="reviewer"),
         "merger": FakeAgent([_text_response("done")], name="merger"),
     }
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo: 42)
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     return orch_mod, roles, config
 
@@ -101,7 +106,7 @@ def test_builder_retry_acts_on_second_attempt(monkeypatch):
     outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
     assert len(roles["builder"].calls) == 2
     assert [str(o) for o in outputs] == [
-        "plan is ready", "implemented it", "ok", "done",
+        'Files: ["crew/roles.py"]\nplan is ready', "implemented it", "ok", "done",
     ]
     # The retry input is the forced nudge, naming a concrete action.
     nudge = _contents(roles["builder"].calls[1])
@@ -114,19 +119,20 @@ def test_builder_retry_acts_on_second_attempt(monkeypatch):
 
 
 def test_builder_never_acts_stops_after_three_attempts(monkeypatch, caplog):
-    """A builder that never calls a tool is retried twice and then
-    left alone — the run returns normally with the empty builder
-    response, and __main__ stalls it as builder_no_action."""
+    """Two empty retries stall the attempt before review."""
     import logging
 
     orch_mod, roles, config = _roles(
         [_empty_response(), _empty_response(), _empty_response()], monkeypatch
     )
     with caplog.at_level(logging.WARNING, logger="crew.orchestration"):
-        outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+        with pytest.raises(orch_mod.TaskStalled) as stalled:
+            asyncio.run(orch_mod.run_task(roles, "do the thing", config))
     assert len(roles["builder"].calls) == 3  # first + 2 retries, then stop
-    assert len(outputs) == 4
-    assert orch_mod.count_tool_calls(outputs[1]) == 0
+    assert stalled.value.reason == "builder_no_action"
+    assert len(stalled.value.outputs) == 2
+    assert orch_mod.count_tool_calls(stalled.value.outputs[1]) == 0
+    assert not roles["reviewer"].calls
     assert "no tool calls after 3 attempts" in caplog.text
 
 

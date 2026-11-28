@@ -104,6 +104,59 @@ _BUILDER_RETRY_NUDGE = (
 )
 
 
+class TaskStalled(RuntimeError):
+    def __init__(self, reason: str, detail: str, outputs: list[Any]):
+        super().__init__(detail)
+        self.reason = reason
+        self.outputs = outputs
+
+
+def _plan_read_problem(response: Any) -> str | None:
+    contents = [c for m in response.messages for c in m.contents]
+    results = {c.call_id: c for c in contents if c.type == "function_result"}
+    verified = set()
+    for call in contents:
+        if call.type != "function_call" or call.name not in ("read_file", "read_repo_file"):
+            continue
+        arguments = call.parse_arguments()
+        path = arguments.get("path") if isinstance(arguments, dict) else None
+        result = results.get(call.call_id)
+        if (result is None or result.exception is not None
+                or not isinstance(result.result, str)
+                or result.result.startswith("Error: Function failed")):
+            return f"Could not verify {path!r} with {call.name}."
+        if call.name == "read_file" and isinstance(path, str):
+            verified.add(path)
+
+    first_line = str(response).partition("\n")[0]
+    if not first_line.startswith("Files: "):
+        return "Planner did not declare the files to change in a Files list."
+    try:
+        paths = json.loads(first_line.removeprefix("Files: "))
+    except ValueError:
+        return "Planner's Files list is not valid JSON."
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        return "Planner's Files list must contain the paths to change."
+    for path in paths:
+        if path not in verified:
+            return f"Planner did not verify {path!r} in the task checkout."
+    return None
+
+
+def _verify_builder_pr(repo: str) -> int:
+    branch = tools._run(["git", "branch", "--show-current"])
+    pr_number = _task_pr(repo, branch=branch)
+    tools._require_clean_checkout(branch)
+    if int(tools._run(["git", "rev-list", "--count", "origin/main..HEAD"])) == 0:
+        raise RuntimeError(f"No task commit on {branch}.")
+    pr = tools._pr_view(repo, pr_number, "headRefOid,headRefName,baseRefName,state,isCrossRepository")
+    head = tools._run(["git", "rev-parse", "HEAD"])
+    if (pr["headRefOid"] != head or pr["headRefName"] != branch or pr["baseRefName"] != "main"
+            or pr["state"] != "OPEN" or pr["isCrossRepository"]):
+        raise RuntimeError(f"PR #{pr_number} does not match the pushed task commit on {branch}.")
+    return pr_number
+
+
 def count_tool_calls(response: Any) -> int:
     """Function calls in one agent response, by its messages.
 
@@ -269,10 +322,10 @@ def pr_number_from_outputs(
     if sign_offs:
         for sign_off in reversed(sign_offs):
             pr_number = sign_off.get("pr_number")
-            if isinstance(pr_number, int):
+            if type(pr_number) is int and pr_number > 0:
                 return pr_number
     pattern = re.compile(
-        re.escape(f"github.com/{ALLOWED_REPO}/pull/") + r"(\d+)"
+        re.escape(f"https://github.com/{ALLOWED_REPO}/pull/") + r"([1-9][0-9]*)"
     )
     for output in outputs:
         messages = getattr(output, "messages", None) or []
@@ -292,7 +345,7 @@ def pr_number_from_outputs(
                     continue
                 result = getattr(content, "result", None)
                 if isinstance(result, str):
-                    match = pattern.search(result)
+                    match = pattern.fullmatch(result.strip())
                     if match:
                         return int(match.group(1))
     return None
@@ -355,14 +408,20 @@ def _user_message(text: str) -> Message:
     return Message(role="user", contents=[Content.from_text(text)])
 
 
-def _task_pr(repo: str) -> int:
-    branch = tools._run(["git", "branch", "--show-current"])
+def _task_pr(repo: str, *, branch: str | None = None) -> int:
+    if branch is None:
+        branch = tools._run(["git", "branch", "--show-current"])
     if not tools._BRANCH_RE.fullmatch(branch):
-        raise RuntimeError("shipping requires the current task branch")
+        raise RuntimeError("expected the current task branch")
     prs = json.loads(tools.list_open_prs(repo, head=branch))
+    if not isinstance(prs, list):
+        raise RuntimeError(f"GitHub did not return a PR list for {branch}.")
     if len(prs) != 1:
-        raise RuntimeError(f"shipping requires exactly one open PR for {branch}")
-    return prs[0]["number"]
+        raise RuntimeError(f"Expected exactly one open PR for {branch}; found {len(prs)}.")
+    number = prs[0].get("number") if isinstance(prs[0], dict) else None
+    if type(number) is not int or number <= 0:
+        raise RuntimeError(f"GitHub did not return a valid PR number for {branch}.")
+    return number
 
 
 async def _watch_auto_merge(config: CrewConfig, pr_number: int, pr_id: str, head: str) -> list[str]:
@@ -531,8 +590,16 @@ async def run_task(
             )
         outputs.append(response)
         previous = response
-    for name, text in agent_summaries(outputs):
-        log.info("%s response:\n%s", name, text or "(no text)")
+        log.info("%s response:\n%s", name, str(response) or "(no text)")
+        if name == "planner" and (problem := _plan_read_problem(response)):
+            raise TaskStalled("planner_unverified", problem, outputs)
+        if name == "builder":
+            if count_tool_calls(response) == 0:
+                raise TaskStalled("builder_no_action", "Builder made no tool calls.", outputs)
+            try:
+                _verify_builder_pr(config.repo)
+            except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                raise TaskStalled("builder_no_pr", str(exc), outputs) from exc
     return outputs
 
 

@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from agent_framework import AgentResponse, Content, Message
+import pytest
 
 from conftest import require_crew
 
@@ -55,7 +57,7 @@ class FakeAgent:
         return self.replies.pop(0)
 
 
-def _pair_response():
+def _pair_response(text="plan is ready", *, result="file contents", path="crew/roles.py"):
     """A tool-using agent's response: call + result + final text.
 
     This is what a real Agent returns after its client-side function
@@ -67,13 +69,13 @@ def _pair_response():
             Message(role="assistant", contents=[
                 Content.from_function_call(
                     call_id="call_1", name="read_file",
-                    arguments='{"path": "crew/roles.py"}',
+                    arguments={"path": path},
                 ),
             ]),
             Message(role="tool", contents=[
-                Content.from_function_result(call_id="call_1", result="file contents"),
+                Content.from_function_result(call_id="call_1", result=result),
             ]),
-            Message(role="assistant", contents=[Content.from_text("plan is ready")]),
+            Message(role="assistant", contents=[Content.from_text(f'Files: ["crew/roles.py"]\n{text}')]),
         ],
         response_id="resp-1",
     )
@@ -119,6 +121,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     builder."""
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", Mock(return_value=42))
     roles = {
         name: FakeAgent([_text_response(f"{name} did its part")], name=name)
         for name in ("planner", "reviewer", "merger")
@@ -129,10 +132,11 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
         [_tool_response("builder did its part")], name="builder"
     )
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
+    roles["planner"].replies = [_pair_response("planner did its part")]
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
     assert [str(o) for o in outputs] == [
-        "planner did its part",
+        'Files: ["crew/roles.py"]\nplanner did its part',
         "builder did its part",
         "reviewer did its part",
         "merger did its part",
@@ -144,7 +148,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     assert planner_input[0].role == "user"
     assert _contents(planner_input)[0].text == "do the thing"
     assert [c.text for c in _contents(roles["builder"].calls[0]) if c.type == "text"] == [
-        "planner did its part"
+        'Files: ["crew/roles.py"]\nplanner did its part'
     ]
     assert [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"] == [
         "builder did its part"
@@ -168,6 +172,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     """
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", Mock(return_value=42))
     roles = {
         "planner": FakeAgent([_pair_response()], name="planner"),
         "builder": FakeAgent([_tool_response("got it")], name="builder"),
@@ -177,7 +182,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
-    assert [str(o) for o in outputs] == ["plan is ready", "got it", "ok", "done"]
+    assert [str(o) for o in outputs] == ['Files: ["crew/roles.py"]\nplan is ready', "got it", "ok", "done"]
     assert len(roles["builder"].calls) == 1
     received = _contents(roles["builder"].calls[0])
     calls = {c.call_id for c in received if c.type == "function_call"}
@@ -185,7 +190,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     assert calls == {"call_1"}
     assert results == {"call_1"}
     assert results <= calls  # no orphan output: the 400 condition
-    assert any(c.type == "text" and c.text == "plan is ready" for c in received)
+    assert any(c.type == "text" and c.text.endswith("plan is ready") for c in received)
 
 
 def test_next_agent_gets_only_the_previous_response(monkeypatch):
@@ -193,6 +198,7 @@ def test_next_agent_gets_only_the_previous_response(monkeypatch):
     conversation: the receiver never sees the original task."""
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", Mock(return_value=42))
     roles = {
         "planner": FakeAgent([_pair_response()], name="planner"),
         "builder": FakeAgent([_tool_response("got it")], name="builder"),
@@ -218,3 +224,59 @@ def test_roles_are_four_chained_agents_no_manager():
     assert set(roles) == {"planner", "builder", "reviewer", "merger"}
     for name, agent in roles.items():
         assert agent.default_options.get("store") is not False, name
+
+
+@pytest.mark.parametrize("planner_reply, reason, detail", [
+    (_pair_response(result="Error: Function failed.", path="README.md"),
+     "planner_unverified", "README.md"),
+    (_pair_response(path="README.md"), "planner_unverified", "crew/roles.py"),
+    (_pair_response(), "builder_no_pr", "valid PR number"),
+])
+def test_gate_stalls_and_reports_without_running_later_agents(
+    monkeypatch, tmp_path, planner_reply, reason, detail,
+):
+    main = require_crew("__main__")
+    tools = require_crew("tools")
+    ledger = main.Ledger(tmp_path / "ledger.jsonl")
+    config = main.CrewConfig(ledger_path=str(ledger.path))
+    roles = {
+        "planner": FakeAgent([planner_reply]),
+        "builder": FakeAgent([_tool_response("I opened PR #123")]),
+        "reviewer": FakeAgent([]),
+        "merger": FakeAgent([]),
+    }
+    monkeypatch.setattr(main, "build_roles", Mock(return_value=roles))
+    monkeypatch.setattr(main, "ensure_task_branch", Mock(return_value="crew/task-126"))
+    monkeypatch.setattr(main, "report_stalled", stalled := Mock())
+    monkeypatch.setattr(main, "report_done", done := Mock())
+    monkeypatch.setattr(main, "close_task_issue", Mock())
+    monkeypatch.setattr(main, "tag_task_stalled", Mock())
+    monkeypatch.setattr(tools, "_run", Mock(return_value="crew/task-126"))
+    monkeypatch.setattr(tools, "list_open_prs", listing := Mock(return_value='[{"title":"No number"}]'))
+
+    assert main.run_one_task(config, ledger, "change the repo", issue_number=126) == 1
+    assert ledger.entries()[-2]["event"] == "task_stalled"
+    assert ledger.entries()[-2]["reason"] == reason
+    assert detail in stalled.call_args.args[2]
+    assert bool(roles["builder"].calls) == (reason == "builder_no_pr")
+    if reason == "builder_no_pr":
+        listing.assert_called_once_with(config.repo, head="crew/task-126")
+    else:
+        listing.assert_not_called()
+    assert not roles["reviewer"].calls and not roles["merger"].calls
+    done.assert_not_called()
+
+
+def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):
+    flow = require_crew("orchestration")
+    tools = require_crew("tools")
+    branch = "crew/task-126"
+    head = "a" * 40
+    monkeypatch.setattr(tools, "_run", Mock(side_effect=[branch, "", "1", head] * 2))
+    monkeypatch.setattr(tools, "list_open_prs", Mock(return_value='[{"number":42}]'))
+    pr = dict(headRefOid=head, headRefName=branch, baseRefName="main", state="OPEN", isCrossRepository=False)
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=pr))
+    assert flow._verify_builder_pr(tools.ALLOWED_REPO) == 42
+    pr["headRefOid"] = "b" * 40
+    with pytest.raises(RuntimeError, match="does not match the pushed task commit"):
+        flow._verify_builder_pr(tools.ALLOWED_REPO)

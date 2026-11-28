@@ -202,6 +202,8 @@ def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_l
 
 
 def test_unmarked_task_cannot_ship_via_body_or_agent_output(monkeypatch):
+    monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo: 42)
     monkeypatch.setattr(flow, "_ship_task", ship := AsyncMock())
     roles = {name: FakeAgent([_text_response("[ship] PR #42")], name=name)
              for name in ("planner", "reviewer", "merger")}
@@ -211,6 +213,8 @@ def test_unmarked_task_cannot_ship_via_body_or_agent_output(monkeypatch):
 
 
 def test_explicit_ship_reports_confirmed_merge_without_merger_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo: 42)
     config = CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"), deadline_iso=CONFIG.deadline_iso)
     ship = AsyncMock(return_value="GitHub confirmed PR #42 merged at approved head")
     monkeypatch.setattr(flow, "_ship_task", ship)
