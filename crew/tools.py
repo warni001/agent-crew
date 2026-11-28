@@ -55,6 +55,12 @@ def _child_env() -> dict[str, str]:
     return env
 
 
+class _CommandFailed(RuntimeError):
+    def __init__(self, message: str, stdout: str):
+        super().__init__(message)
+        self.stdout = stdout
+
+
 def _run(
     cmd: list[str],
     timeout: float = 120,
@@ -133,7 +139,7 @@ def _run(
             f"{out[:_MAX_OUTPUT]}"
         )
         logging.getLogger("crew.tools").warning("command failed: %s", message)
-        raise RuntimeError(message)
+        raise _CommandFailed(message, _decode(stdout))
     if raw_stdout:
         return _decode(stdout)
     out = _decode(stdout + stderr).strip()
@@ -513,6 +519,10 @@ def check_review_sign_off(pr_number: int) -> str:
     return f"YES: PR #{pr_number} has an approved latest reviewer sign-off for {head}."
 
 
+class AutoMergeAlreadyEligible(RuntimeError):
+    """GitHub rejected enabling auto-merge because the PR can already merge."""
+
+
 def _auto_merge(repo: str, pr_id: str, head: str | None = None) -> None:
     _check_repo(repo)
     # gh pr merge --auto can choose a direct merge for an immediately
@@ -525,12 +535,39 @@ def _auto_merge(repo: str, pr_id: str, head: str | None = None) -> None:
         declaration = ", $head: GitObjectID!"
         fields = ", expectedHeadOid: $head, mergeMethod: MERGE"
         args = ["-f", f"head={head}"]
-    _run([
-        "gh", "api", "graphql", "--hostname", "github.com", "-f",
-        f"query=mutation($id: ID!{declaration}) {{ {operation}(input: "
-        f"{{pullRequestId: $id{fields}}}) {{ clientMutationId }} }}",
-        "-f", f"id={pr_id}", *args,
-    ])
+    try:
+        _run([
+            "gh", "api", "graphql", "--hostname", "github.com", "-f",
+            f"query=mutation($id: ID!{declaration}) {{ {operation}(input: "
+            f"{{pullRequestId: $id{fields}}}) {{ clientMutationId }} }}",
+            "-f", f"id={pr_id}", *args,
+        ], raw_stdout=True)
+    except _CommandFailed as exc:
+        if head is not None:
+            try:
+                response = json.loads(exc.stdout)
+            except ValueError:
+                response = None
+            errors = response.get("errors") if isinstance(response, dict) else None
+            # shortcut: GitHub gives this rejection no dedicated code; update
+            # the exact message match if GitHub changes its GraphQL diagnostic.
+            if (isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict)
+                    and errors[0].get("path") == [operation]
+                    and errors[0].get("message") == "Pull request is in clean status"):
+                raise AutoMergeAlreadyEligible(errors[0]["message"]) from exc
+        raise
+
+
+def _armable_pr(repo: str, pr_number: int, head: str) -> dict:
+    pr = _pr_view(repo, pr_number, "id,headRefOid,state,baseRefName,isCrossRepository,isDraft,"
+                  "autoMergeRequest,statusCheckRollup")
+    if pr["headRefOid"] != head:
+        raise RuntimeError("PR head moved since approval; review the new head")
+    if pr["state"] != "OPEN" or pr["baseRefName"] != "main" or pr["isCrossRepository"] or pr["isDraft"]:
+        raise RuntimeError("auto-merge requires an open, non-draft PR to main from this repo")
+    if pr["autoMergeRequest"] is not None:
+        raise RuntimeError("auto-merge is already enabled; refusing to take over another request")
+    return pr
 
 
 def merge_pr(repo: str, pr_number: int, head: str) -> str:
@@ -538,13 +575,7 @@ def merge_pr(repo: str, pr_number: int, head: str) -> str:
     _check_repo(repo)
     if _approved_head(pr_number) != head:
         raise RuntimeError("latest approval is not for the requested head")
-    pr = _pr_view(repo, pr_number, "id,headRefOid,state,baseRefName,isCrossRepository,isDraft,autoMergeRequest")
-    if pr["headRefOid"] != head:
-        raise RuntimeError("PR head moved since approval; review the new head")
-    if pr["state"] != "OPEN" or pr["baseRefName"] != "main" or pr["isCrossRepository"] or pr["isDraft"]:
-        raise RuntimeError("auto-merge requires an open, non-draft PR to main from this repo")
-    if pr["autoMergeRequest"] is not None:
-        raise RuntimeError("auto-merge is already enabled; refusing to take over another request")
+    pr = _armable_pr(repo, pr_number, head)
     _auto_merge(repo, pr["id"], head)
     return pr["id"]
 

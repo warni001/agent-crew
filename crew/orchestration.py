@@ -30,8 +30,8 @@ chaining (store=True, the framework default) is safe again, so each
 call sends only new content instead of the whole history.
 
 Ordinary tasks prepare a reviewed PR without merging. An explicit ship
-request adds an auto-merge watch after review; blocking findings can send
-that PR back to the builder once for repair and a fresh review.
+request checks for blockers before arming and during the auto-merge watch.
+Findings can send the PR back to the builder once for repair and a fresh review.
 
 The builder also has a no-action retry (Nov 27, #75):
 its instructions say never to refuse without calling a tool first,
@@ -417,12 +417,25 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
         head = sign_off.get("head_sha")
         if sign_off.get("verdict") != "approved" or not tools._valid_sha(head) or head == previous_head:
             raise RuntimeError(f"PR #{pr_number} needs a fresh approval of its current commit")
-        pr_id = tools.merge_pr(repo, pr_number, head)
-        log.info("armed auto-merge for PR #%s at %s (not merged yet)", pr_number, head)
-        findings = await _watch_auto_merge(config, pr_number, pr_id, head)
+        pr = tools._armable_pr(repo, pr_number, head)
+        findings = tools._ship_findings(repo, pr_number, pr)
         if not findings:
-            return f"GitHub confirmed PR #{pr_number} merged at approved head {head}."
-        log.warning("PR #%s blocked after arming: %s", pr_number, findings)
+            try:
+                pr_id = tools.merge_pr(repo, pr_number, head)
+            except tools.AutoMergeAlreadyEligible:
+                # Don't claim it was left open if its state or head changed.
+                tools._armable_pr(repo, pr_number, head)
+                return (
+                    f"GitHub reported PR #{pr_number} was already eligible to merge. "
+                    "Auto-merge was not armed and the crew did not merge it. "
+                    f"PR #{pr_number} is still open at approved head {head}; "
+                    "the repository owner can take over on GitHub."
+                )
+            log.info("armed auto-merge for PR #%s at %s (not merged yet)", pr_number, head)
+            findings = await _watch_auto_merge(config, pr_number, pr_id, head)
+            if not findings:
+                return f"GitHub confirmed PR #{pr_number} merged at approved head {head}."
+        log.warning("PR #%s blocked: %s", pr_number, findings)
         if attempt:
             raise RuntimeError(f"PR #{pr_number} still has blockers after one repair; left open")
         before = len(ledger.sign_offs())

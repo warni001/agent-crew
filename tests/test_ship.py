@@ -1,4 +1,4 @@
-"""The watch and rework use GitHub state, not a merger model's claims."""
+"""Ship preflight, watch, and rework use GitHub state, not model claims."""
 
 import asyncio
 import json
@@ -15,11 +15,118 @@ HEAD = "a" * 40
 NEW = "b" * 40
 REPO = tools.ALLOWED_REPO
 CONFIG = CrewConfig(deadline_iso="2099-01-01T00:00:00+00:00")
+CLEAN = "Pull request is in clean status"
 
 
-def snapshot(head=HEAD, state="OPEN"):
-    return dict(headRefOid=head, state=state, autoMergeRequest={} if state == "OPEN" else None,
+def snapshot(head=HEAD, state="OPEN", *, armed=True):
+    return dict(id="PR_node", headRefOid=head, state=state, baseRefName="main",
+                isCrossRepository=False, isDraft=False,
+                autoMergeRequest={} if state == "OPEN" and armed else None,
                 statusCheckRollup=[])
+
+
+@pytest.fixture
+def ship_ledger(monkeypatch, tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    monkeypatch.setenv("CREW_LEDGER_PATH", str(ledger.path))
+    ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
+    return ledger
+
+
+@pytest.mark.parametrize(("error", "verified", "failure"), [
+    (CLEAN, snapshot(armed=False), None),
+    (CLEAN, snapshot(state="MERGED"), "requires an open"),
+    (CLEAN, snapshot(NEW, armed=False), "head moved"),
+    ("Head SHA changed", None, "Head SHA changed"),
+    ("Resource not accessible by personal access token", None, "Resource not accessible"),
+    ("Unexpected error", None, "Unexpected error"),
+])
+def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, error, verified, failure):
+    calls = []
+
+    def gh(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:4] == ["gh", "pr", "view", "42"]:
+            data = verified if len(calls) == 7 else snapshot(armed=False)
+            assert data is not None, "unexpected PR read after enable failure"
+        elif cmd[:3] == ["gh", "api", "graphql"]:
+            assert len(calls) == 6
+            assert f"head={HEAD}" in cmd
+            assert any("enablePullRequestAutoMerge" in arg and "expectedHeadOid: $head" in arg for arg in cmd)
+            data = {"data": {"enablePullRequestAutoMerge": None}, "errors": [{
+                "type": "UNPROCESSABLE", "path": ["enablePullRequestAutoMerge"], "message": error,
+            }]}
+            return Mock(returncode=1, communicate=Mock(return_value=(json.dumps(data).encode(),
+                                                                     f"gh: {error}\n".encode())))
+        else:
+            assert cmd[:4] == ["gh", "api", "--hostname", "github.com"]
+            data = [[]]
+        return Mock(returncode=0, communicate=Mock(return_value=(json.dumps(data).encode(), b"")))
+
+    monkeypatch.setattr(flow, "_task_pr", Mock(return_value=42))
+    monkeypatch.setattr(tools.subprocess, "Popen", gh)
+    monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock())
+    ship = flow._ship_task(CONFIG, {}, None, [], ship_ledger, 0)
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            asyncio.run(ship)
+    else:
+        result = asyncio.run(ship)
+        assert "Auto-merge was not armed and the crew did not merge it" in result
+        assert f"PR #42 is still open at approved head {HEAD}" in result
+        assert "the repository owner can take over" in result
+    watch.assert_not_called()
+    assert len(calls) == (7 if verified else 6)
+
+
+@pytest.mark.parametrize("blocker", ["bot", "ci"])
+def test_ship_repairs_preflight_blocker_before_first_enable(monkeypatch, ship_ledger, blocker):
+    head = HEAD
+    events = []
+    old = snapshot(armed=False)
+    if blocker == "ci":
+        old["statusCheckRollup"] = [dict(name="test", conclusion="FAILURE")]
+    new = snapshot(NEW, armed=False)
+
+    def gh(cmd, **kwargs):
+        if cmd[:4] == ["gh", "pr", "view", "42"]:
+            return json.dumps(old if head == HEAD else new)
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            assert events == ["scan old", "repair", "review", "scan new"]
+            assert any("enablePullRequestAutoMerge" in arg and "expectedHeadOid: $head" in arg for arg in cmd)
+            assert f"head={NEW}" in cmd
+            events.append("enable")
+            return "{}"
+        assert cmd[:4] == ["gh", "api", "--hostname", "github.com"]
+        if cmd[4] == f"repos/{REPO}/pulls/42/comments":
+            events.append("scan old" if head == HEAD else "scan new")
+            if blocker == "bot":
+                return json.dumps([[{"user": {"type": "Bot"}, "body": "**Critical:** fix this", "commit_id": HEAD}]])
+        return "[[]]"
+
+    async def repair(messages, *, session):
+        nonlocal head
+        assert events == ["scan old"]
+        assert ("fix this" if blocker == "bot" else "CI FAILURE: test") in messages[0].text
+        assert "Do not open a new PR" in messages[0].text
+        events.append("repair")
+        head = NEW
+        return _tool_response("updated PR #42")
+
+    async def review(**kw):
+        events.append("review")
+        ship_ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=NEW)
+        return _text_response("Reviewed PR #42 again")
+
+    monkeypatch.setattr(flow, "_task_pr", task_pr := Mock(return_value=42))
+    monkeypatch.setattr(tools, "_run", gh)
+    monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
+    roles = {"builder": Mock(run=repair), "reviewer": Mock(run=review)}
+    result = asyncio.run(flow._ship_task(CONFIG, roles, object(), [], ship_ledger, 0))
+    assert "GitHub confirmed PR #42 merged" in result
+    assert events == ["scan old", "repair", "review", "scan new", "enable"]
+    assert task_pr.call_count == 2
+    watch.assert_awaited_once_with(CONFIG, 42, "PR_node", NEW)
 
 
 def test_watch_polls_then_disarms_on_failed_ci_or_bot_finding(monkeypatch):
@@ -67,23 +174,23 @@ def test_watch_disarms_when_cancelled(monkeypatch):
 
 
 @pytest.mark.parametrize("second_blocker", [False, True])
-def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, tmp_path, second_blocker):
-    ledger = Ledger(tmp_path / "ledger.jsonl")
-    ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
+def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_ledger, second_blocker):
     monkeypatch.setattr(flow, "_task_pr", Mock(return_value=42))
+    monkeypatch.setattr(tools, "_armable_pr", Mock(side_effect=[snapshot(armed=False), snapshot(NEW, armed=False)]))
+    monkeypatch.setattr(tools, "_ship_findings", Mock(return_value=[]))
     monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
     monkeypatch.setattr(flow, "_watch_auto_merge", AsyncMock(
         side_effect=[["High: fix this"], ["still broken"] if second_blocker else []],
     ))
 
     async def review(**kw):
-        ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=NEW)
+        ship_ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=NEW)
         return _text_response("Reviewed PR #42 again")
 
     builder = FakeAgent([_tool_response("updated PR #42")], name="builder")
     roles = {"builder": builder, "reviewer": Mock(run=review)}
     session = builder.create_session()
-    ship = flow._ship_task(CONFIG, roles, session, [], ledger, 0)
+    ship = flow._ship_task(CONFIG, roles, session, [], ship_ledger, 0)
     if second_blocker:
         with pytest.raises(RuntimeError, match="after one repair"):
             asyncio.run(ship)
