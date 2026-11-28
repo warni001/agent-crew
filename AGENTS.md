@@ -49,10 +49,11 @@ Planner, Builder, Reviewer, Merger. Read this file first, then
   not attempt a direct GHCR push with your token — your token stays
   Actions read-only. Full flow in `docs/crew-instructions.md` and
   the README.
-- **Stop rules:** stop work at $190 of the $200 budget or past the
-  hard deadline, Sat Dec 26 3:08:36pm ET. There is no kill switch
-  (removed Nov 21, 2026) — nothing in Azure stops you or deletes
-  the resource group; stop yourself first.
+- **Stop rules:** stop work at 95% of `CREW_BUDGET_LIMIT_USD` or at
+  `CREW_DEADLINE`, whichever comes first. See `CrewConfig` in
+  `crew/config.py` for the defaults. Per-task limits stop only the
+  current attempt. There is no kill switch; no limit automatically
+  deletes a resource group.
 - **Pin:** `agent-framework==1.26.0` exactly. Versions 1.26.1/1.26.2
   were hijacked and removed — never install them.
 - **Tests:** offline only. Mock the chat clients and the `gh`

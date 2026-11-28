@@ -1,8 +1,7 @@
-"""Credit / budget guard. Env-based stub for v1 — no live Azure Cost
-Management calls, in tests or in the loop.
+"""Credit / budget guard. No Azure Cost Management calls.
 
-Stop rules: spent reaches 95% of the limit (~$190 of $200), or the hard
-deadline passes. Pure functions, so they are trivially testable offline.
+Stop when tracked spend reaches 95% of the configured budget or the
+configured deadline is reached.
 """
 
 from __future__ import annotations

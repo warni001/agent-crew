@@ -170,17 +170,20 @@ az containerapp update -g rg-agent-crew -n ca-agent-crew \
 
 ## Stop rules (spend and deadline)
 
-- **Budget:** $200. Stop work at **$190 (95%)**. There is no
-  automatic kill — no Cost Management budget, no Action Group, no
-  Logic App, no $40 metric alert (the Nov 20 kill switch and its
-  template were removed Nov 21, 2026). The only enforcement is the
-  crew itself: it counts every call from API-reported usage
-  (`crew/spend.py`, `crew/clients.py`) and refuses the next call
-  once tracked spend reaches $190. One call can still cross the
-  line — the overshoot is bounded by a single call's cost. Stop
-  yourself first; nothing in Azure stops you.
-- **Hard deadline:** Sat Dec 26 3:08:36pm ET. The crew refuses to
-  start past it. It deletes nothing. Stop before it.
+See `CrewConfig` in `crew/config.py` for the defaults. Set overrides
+in your runtime environment:
+
+- `CREW_BUDGET_LIMIT_USD`: the crew stops at 95% of this amount. The
+  client prices calls from API-reported usage and refuses the next call
+  once tracked spend reaches the threshold. An in-flight call can still
+  cross it.
+- `CREW_DEADLINE`: a timezone-aware ISO 8601 timestamp. The crew stops
+  taking new tasks at or after this deadline.
+- `CREW_TASK_COST_LIMIT_USD` and `CREW_TASK_TIME_LIMIT_MINUTES`: a
+  per-task limit stops only the current attempt.
+
+Crew-wide limits stop agent work. There is no kill switch, and reaching
+any limit does not automatically delete a resource group.
 
 ## Models
 
@@ -260,9 +263,9 @@ in the same PR.
   `key_vault_url`, `foundry_gpt_endpoint`, `github_token`;
   `crew.config.ConfigError(ValueError)` raised naming any missing
   variable; never reads `.env`.
-- `crew.budget.BUDGET_USD = 200.0`, `STOP_THRESHOLD_USD = 190.0`,
-  `HARD_DEADLINE` = Sat Dec 26 2026 3:08:36pm America/New_York;
-  `crew.budget.should_stop(spent_usd, now) -> bool`.
+- `crew.config.CrewConfig.from_env(env=None)` supplies `budget_limit_usd`
+  and `deadline_iso` to `crew.credit.should_stop(spent_usd, limit_usd,
+  deadline_iso, now=None) -> bool`.
 - `crew.gates.REVIEWER_ROLE = "reviewer"`;
   `crew.gates.can_merge(reviews) -> bool` — true only with a
   reviewer approval.

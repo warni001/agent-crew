@@ -21,7 +21,7 @@
 //   Container Apps environment + one container app (minReplicas 1) that
 //     runs the crew. It starts on a public placeholder image; shipping
 //     the crew's own image is the crew's first task (see README).
-//   Log Analytics workspace (shared by Container Apps + the Logic App).
+//   Log Analytics workspace for Container Apps.
 //   Storage account (Hot, LRS) holding the run ledger as an append
 //     blob, so a deploy restart no longer wipes it. The container
 //     app's identity gets Storage Blob Data Contributor on it; the
@@ -32,8 +32,9 @@
 //     the crew's runtime identity (Key Vault Secrets User on the vault,
 //     Cognitive Services User on both Foundry accounts so models are
 //     called with Entra ID, Contributor on the crew resource group).
-//     The Logic App's SystemAssigned identity gets a narrow custom role
-//     with exactly one permission: delete a resource group.
+//
+// Crew limits stop agent work in code; there is no kill switch or
+// automatic resource-group deletion.
 //
 // Every model name and version below was checked against a real source
 // (see README for the list). Nothing here is guessed. Quota is the
