@@ -222,3 +222,18 @@ def test_task_limit_env(config_mod, var, attr, default):
     for invalid in ("nan", "inf", "-inf", "0", "-1"):
         with pytest.raises(ValueError, match=var):
             config_mod.CrewConfig.from_env({**env, var: invalid}).validate()
+
+
+def test_max_tasks_per_poll_default_and_override(config_mod):
+    env = {"AZURE_OPENAI_ENDPOINT": CLASSIC_ENDPOINT}
+    assert config_mod.CrewConfig.from_env(env).max_tasks_per_poll == 1
+    cfg = config_mod.CrewConfig.from_env({**env, "CREW_MAX_TASKS_PER_POLL": "2"})
+    cfg.validate()
+    assert cfg.max_tasks_per_poll == 2
+
+
+@pytest.mark.parametrize("value", ["", "no", "1.5", "0", "-1"])
+def test_invalid_max_tasks_per_poll(config_mod, value):
+    env = {"AZURE_OPENAI_ENDPOINT": CLASSIC_ENDPOINT, "CREW_MAX_TASKS_PER_POLL": value}
+    with pytest.raises(ValueError, match="CREW_MAX_TASKS_PER_POLL"):
+        config_mod.CrewConfig.from_env(env).validate()
