@@ -50,6 +50,12 @@ param baseName string = 'agent-crew'
 @description('Azure region for the resource group and most resources.')
 param location string = resourceGroup().location
 
+@description('Container image. The placeholder default is for bootstrap; CI supplies the commit SHA-tagged image.')
+param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@description('Optional unique Container Apps revision suffix. CI sets it so retries can create a new revision for the same image.')
+param containerRevisionSuffix string = ''
+
 @description('Azure region for the Claude Foundry account. eastus2 hosts all three Claude families, so the families live in different regions; the GPT account stays in westus3, where its quota was verified.')
 param claudeLocation string = 'eastus2'
 
@@ -352,10 +358,11 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
       ]
     }
     template: {
+      revisionSuffix: empty(containerRevisionSuffix) ? null : containerRevisionSuffix
       containers: [
         {
           name: 'crew'
-          image: 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+          image: containerImage
           resources: {
             cpu: json('0.5')
             memory: '1Gi'

@@ -35,8 +35,9 @@
 #      supplied. Without it the reviewer cannot post formal GitHub
 #      reviews, so the merger cannot merge without a human approval.
 #
-# Re-running is safe: the deployment is incremental. It WILL reset the
-# deploy SP credential each run and update the repo secret to match.
+# Bootstrap only: a re-run against the live app can restore the placeholder.
+# This script resets the deploy SP credential and updates the repo secret
+# to match on every re-run.
 set -euo pipefail
 
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-agent-crew}"
@@ -220,11 +221,8 @@ echo "     fail — that is an eligibility question, not a template bug."
 echo "  2. If a model deployment failed on quota, request TPM quota in the"
 echo "     portal (Foundry -> Quotas) for that model in its region, then"
 echo "     re-run this script."
-echo "  3. The container app runs a placeholder image until the crew ships"
-echo "     its own image to GHCR and updates the app. Deploy the sha tag,"
-echo "     never :latest (an unchanged :latest string mints no new"
-echo "     revision, and a :latest pull can resolve stale):"
-echo "       az containerapp update -g $RESOURCE_GROUP -n <app> --image ghcr.io/warni001/agent-crew:sha-<commit-sha> --revision-suffix <suffix>"
+echo "  3. The container app uses a placeholder for bootstrap. See README"
+echo "     for Bicep auto-deploy preflight and SHA-tagged image rollout."
 echo "  4. Manual kill (there is no automatic kill — the kill switch was"
 echo "     removed Nov 21, 2026; you delete the group by hand when done):"
 echo "       az group delete --name $RESOURCE_GROUP --yes --no-wait"

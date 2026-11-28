@@ -62,23 +62,14 @@ all. The flow is:
    `GITHUB_TOKEN` (`packages: write`):
    `ghcr.io/warni001/agent-crew:sha-<commit-sha>` — the sha tag only,
    never `:latest`.
-4. The Container App is updated to the sha-tagged image automatically:
-   the deploy job in `crew-image.yml` waits for CI to pass on the
-   commit, verifies the sha-tagged manifest resolves, then updates
-   the app with a unique revision suffix and verifies the new
-   revision reports ready — a push to main deploys automatically.
-   Never deploy `:latest`: updating with an unchanged `:latest`
-   string mints no new revision, and a `:latest` pull can resolve to
-   a stale cached manifest. A sha tag can only ever point at one
-   digest. The image for a commit is
-   `crew.tools.image_for_commit(<sha>)`. A deploy restarts the
-   container, so an in-flight task restarts — finished work is never
-   re-run (the "[crew] Done:" issue guard). The manual fallback, if
-   the deploy job ever needs bypassing, is:
-
-   ```bash
-   az containerapp update -g rg-agent-crew -n ca-agent-crew --image ghcr.io/warni001/agent-crew:sha-<commit-sha> --revision-suffix <suffix>
-   ```
+4. After [Bicep rollout setup](../README.md#before-enabling-bicep-auto-deploy),
+   a push to main deploys automatically, including Bicep-only changes.
+   The deploy job waits for CI to pass, verifies the manifest, and
+   applies `infra/main.bicep` in Incremental mode using
+   `infra/main.bicepparam` and that commit's `containerImage`. The job
+   verifies the image on the new ready revision reported by Azure and
+   passes that revision to the rollback watch. A deploy restarts the
+   container, so an in-flight task restarts — finished work is not re-run.
 
 You must not attempt a direct GHCR push with your token. A direct
 `docker push` with the crew PAT will fail (no Packages permission)
@@ -129,8 +120,8 @@ apply it. The rest of the task still ships without it.
 - `GITHUB_TOKEN` — the crew PAT, set from the vault by the Container App
   secret ref (the `gh` CLI reads the same secret as `GH_TOKEN`)
 - `REVIEWER_GITHUB_TOKEN` — the separate `muse-code-agent` PAT, used
-  only for `gh pr review`. Set up the Container App secret reference
-  below before relying on formal reviews. If the variable is missing at
+  only for `gh pr review`. Provision the Key Vault secret below before
+  relying on formal reviews. If the variable is missing at
   review time, sign-off fails without falling back to the crew PAT.
 - `CREW_GITHUB_USER_ID` — optional positive numeric GitHub user ID for your
   dedicated crew account. Set this in the crew runtime environment and use
@@ -147,19 +138,9 @@ error naming the variable.
 
 Store the separate `muse-code-agent` PAT in Key Vault as
 `ReviewerGitHubToken` (you can use `infra/deploy.sh` when provisioning the
-vault). As the Azure operator, add a vault-backed reference to the existing
-Container App. Set `VAULT_URL` to the app's `KEY_VAULT_URL` value; these
-commands pass the secret URI, not the PAT. The env update creates a revision;
-subsequent image-only deploys retain the reference.
-
-```bash
-az containerapp secret set -g rg-agent-crew -n ca-agent-crew \
-  --secrets "reviewergithubtoken=keyvaultref:${VAULT_URL%/}/secrets/ReviewerGitHubToken,identityref:system" \
-  --output none
-az containerapp update -g rg-agent-crew -n ca-agent-crew \
-  --set-env-vars REVIEWER_GITHUB_TOKEN=secretref:reviewergithubtoken \
-  --output none
-```
+vault, but do not re-run it against a live crew). The Bicep deploy wires
+the `reviewergithubtoken` Key Vault reference into the Container App and
+sets `REVIEWER_GITHUB_TOKEN` to that secret reference, not to a PAT value.
 
 ## Stop rules (spend and deadline)
 

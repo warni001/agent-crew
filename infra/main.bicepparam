@@ -14,6 +14,11 @@ param gptSolCapacity = 100
 param claudeCapacity = 10
 param claudeModelVersion = '1'
 
+// CI supplies the verified commit image and a unique suffix. Bootstrap
+// callers without these inputs use the placeholder and no custom suffix.
+param containerImage = readEnvironmentVariable('CREW_CONTAINER_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
+param containerRevisionSuffix = readEnvironmentVariable('CREW_CONTAINER_REVISION_SUFFIX', '')
+
 // Empty means the Claude deployment is skipped (warn-and-skip). The
 // attestation has to name the real organization — set
 // CLAUDE_ORGANIZATION_NAME before deploying if Claude is wanted.

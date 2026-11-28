@@ -4,14 +4,11 @@ These tests run standalone — no ``crew/`` code needed — and must pass
 now. They pin the two rules the repo owner set:
 
 1. GHCR flow: crew writes code and opens PRs; CI merges; Actions
-   builds and pushes ``ghcr.io/warni001/agent-crew:latest`` and a
-   sha-tagged image with ``GITHUB_TOKEN`` (``packages: write``); the
-   deploy job in ``crew-image.yml`` then updates the Container App to
-   the sha-tagged image automatically once CI passes on the commit,
-   with a unique revision suffix — never ``:latest`` (an unchanged
-   string mints no new revision, and a ``:latest`` pull can resolve
-   stale). The crew PAT stays Actions read-only and the crew must
-   never attempt a direct GHCR push with it. The package must be made
+   builds and pushes only the SHA-tagged image with ``GITHUB_TOKEN``
+   (``packages: write``). Once enabled, the Bicep deploy job applies
+   the template with the commit image after CI passes, then watches
+   the new ready revision. The crew PAT stays Actions read-only; never
+   attempt a direct GHCR push with it. The package must be made
    public after the first push so the Container App can pull
    anonymously.
 2. Ponytail: the full rules live in ``ponytail.md``, ``AGENTS.md``
@@ -26,11 +23,6 @@ from __future__ import annotations
 import re
 
 GHCR_IMAGE = "ghcr.io/warni001/agent-crew"
-UPDATE_CMD = (
-    "az containerapp update -g rg-agent-crew -n ca-agent-crew "
-    "--image ghcr.io/warni001/agent-crew:sha-<commit-sha> "
-    "--revision-suffix <suffix>"
-)
 
 
 def _read(repo_root, path):
@@ -57,8 +49,10 @@ def test_readme_states_first_task_is_building_itself(repo_root):
 
 def test_readme_has_ghcr_flow(repo_root):
     text = _read(repo_root, "README.md")
-    assert GHCR_IMAGE in text
-    assert UPDATE_CMD in text
+    assert f"{GHCR_IMAGE}:sha-<commit-sha>" in text
+    assert "infra/main.bicepparam" in text
+    assert "containerImage" in text
+    assert "rollback watch" in text
     assert "packages: write" in text
     assert "GITHUB_TOKEN" in text
 
@@ -84,12 +78,28 @@ def test_readme_notes_package_must_be_public(repo_root):
 
 def test_crew_instructions_has_ghcr_flow(repo_root):
     text = _read(repo_root, "docs/crew-instructions.md")
-    assert GHCR_IMAGE in text
-    assert UPDATE_CMD in text
+    assert f"{GHCR_IMAGE}:sha-<commit-sha>" in text
+    assert "infra/main.bicepparam" in text
+    assert "containerImage" in text
+    assert "rollback watch" in text
     assert "packages: write" in text
     lower = text.lower()
     assert "must not attempt a direct ghcr push" in lower
     assert "actions read-only" in lower or "actions read" in lower
+
+
+def test_bicep_wires_deploy_image_and_revision_suffix(repo_root):
+    template = _read(repo_root, "infra/main.bicep")
+    params = _read(repo_root, "infra/main.bicepparam")
+    placeholder = "mcr.microsoft.com/azuredocs/containerapps-helloworld:latest"
+    assert f"param containerImage string = '{placeholder}'" in template
+    assert "image: containerImage" in template
+    assert "revisionSuffix: empty(containerRevisionSuffix) ? null : containerRevisionSuffix" in template
+    assert (
+        f"param containerImage = readEnvironmentVariable('CREW_CONTAINER_IMAGE', '{placeholder}')"
+        in params
+    )
+    assert "param containerRevisionSuffix = readEnvironmentVariable('CREW_CONTAINER_REVISION_SUFFIX', '')" in params
 
 
 def test_crew_instructions_forbids_workflow_edits(repo_root):

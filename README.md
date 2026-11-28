@@ -21,9 +21,8 @@ person.
 infra/
   main.bicep            Azure resources (Foundry accounts, Container Apps,
                         Key Vault, Log Analytics, ledger storage)
-  main.bicepparam       parameter file (reads CLAUDE_* and DEPLOY_SP_OID
-                        from the environment)
-  deploy.sh             deploy from your Mac (where `az` lives)
+  main.bicepparam       parameter file (reads deploy inputs from the environment)
+  deploy.sh             bootstrap from your Mac (where `az` lives)
 scripts/
   crew-diag.sh          container revisions, logs, PRs, issues, token usage
   crew-spend.sh         live spend from the blob ledger (guard: $190)
@@ -35,7 +34,7 @@ scripts/
 
 ## Deploy
 
-Prereqs: Azure CLI signed in (`az login`), Bicep (the script installs
+Bootstrap prereqs: Azure CLI signed in (`az login`), Bicep (the script installs
 it if missing), `gh` authenticated (optional — without it the script
 prints the deploy credential for manual copy).
 
@@ -73,13 +72,39 @@ Four things need you before (or right after) the deploy:
    principal `github-agent-crew-deploy` (Contributor on the crew
    resource group; its credential is reset on every re-run and set as
    `AZURE_DEPLOY_CREDENTIALS` in this repo), then the Bicep deploy.
-   Re-running is safe for a fresh setup — the deployment is
-   incremental. **It is not safe against a live crew:** `main.bicep`
-   declares the container app with the placeholder image, so a
-   re-run resets the live app's image back to helloworld and mints a
-   new revision, killing the running crew until the next push. To add
-   infrastructure to a live crew, deploy a standalone template
-   instead.
+   The default `containerImage` is helloworld for bootstrap only.
+   **Do not re-run `infra/deploy.sh` against a live crew:** it uses the
+   default image and can replace the running crew with the placeholder.
+
+### Before enabling Bicep auto-deploy
+
+- Provision both `GitHubToken` and `ReviewerGitHubToken` in Key Vault.
+  The deploy job applies the Container App references; it does not
+  create or copy the PATs. See [reviewer credential setup](docs/crew-instructions.md#one-time-reviewer-credential-setup).
+- Use `AZURE_DEPLOY_CREDENTIALS` for provider-level validation
+  (`az deployment group validate --validation-level Provider`) with
+  the same inputs as the deploy job. Contributor alone does not grant
+  `Microsoft.Authorization/roleAssignments/write`, which is needed
+  for the role assignments declared in the full template. If validation
+  fails, have an Azure Owner review the denied action and scope and
+  resolve it outside CI before enabling the workflow. Also confirm the
+  deploy identity has Storage Blob Data Reader on the ledger account.
+- If CI should manage Sonnet, set the real `CLAUDE_ORGANIZATION_NAME`
+  in Actions secrets and set `CLAUDE_COUNTRY_CODE` and `CLAUDE_INDUSTRY`
+  in Actions variables if they differ from `US` and `technology`.
+  Otherwise leave the organization empty: Incremental mode skips the
+  Sonnet deployment without deleting it, but still reapplies the Claude
+  account and project. Set the optional `DEPLOY_SP_OID` Actions variable
+  only if the template should manage the ledger-reader assignment; use
+  the service principal's object ID, not its client ID. Leaving it empty
+  preserves any existing grant but does not create one.
+- Run `az deployment group what-if` in Incremental mode against
+  `rg-agent-crew` with `infra/main.bicepparam` and the intended image in
+  `CREW_CONTAINER_IMAGE` and suffix in `CREW_CONTAINER_REVISION_SUFFIX`.
+  Review Claude resources and app config
+  managed outside Bicep, not just the image diff. Stop on unintended or
+  unresolved changes. The health watch can roll back a revision, not
+  other infrastructure or app-level configuration changes.
 
 ## Spend cutoff (no automatic kill)
 
@@ -269,22 +294,14 @@ GHCR push never uses the crew token. The flow is:
    `GITHUB_TOKEN` (`packages: write`):
    `ghcr.io/warni001/agent-crew:sha-<commit-sha>` — the sha tag only,
    never `:latest`.
-4. The Container App is updated to the sha-tagged image automatically:
-   the deploy job in `crew-image.yml` waits for CI to pass on the
-   commit, verifies the sha-tagged manifest resolves, then updates
-   the app with a unique revision suffix and verifies the new
-   revision reports ready — a push to main deploys automatically.
-   Never deploy `:latest`: updating with an unchanged `:latest`
-   string mints no new revision, and a `:latest` pull can resolve to
-   a stale cached manifest. A sha tag can only ever point at one
-   digest. A deploy restarts the container, so an in-flight task
-   restarts — finished work is never re-run (the "[crew] Done:"
-   issue guard). The manual fallback, if the deploy job ever needs
-   bypassing, is:
-
-   ```bash
-   az containerapp update -g rg-agent-crew -n ca-agent-crew --image ghcr.io/warni001/agent-crew:sha-<commit-sha> --revision-suffix <suffix>
-   ```
+4. Once the [Bicep rollout](#before-enabling-bicep-auto-deploy) is enabled,
+   a push to main deploys automatically, including Bicep-only changes.
+   The deploy job in `crew-image.yml` waits for CI to pass, verifies
+   the manifest, then applies `infra/main.bicep` in Incremental mode
+   using `infra/main.bicepparam` and that commit's `containerImage`.
+   The job discovers the new ready revision from Azure, verifies its
+   image, and passes its name to the rollback watch. A deploy restarts
+   the container and any in-flight task; finished work is not re-run.
 
 The crew must not attempt a direct GHCR push with its token — a
 direct `docker push` with the crew PAT will fail (no Packages
