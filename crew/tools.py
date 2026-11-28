@@ -402,28 +402,32 @@ def pr_checks(repo: str, pr_number: int) -> str:
     ])
 
 
-def read_pr(repo: str, pr_number: int) -> str:
-    """Read a pull request's title, description, and diff.
-
-    The reviewer needs the PR description and diff to verify the
-    change against the task and the Ponytail checklist, but no tool
-    returned them — read_repo_file reads repo files, pr_checks
-    reports CI only. Without this, the reviewer can only ask for
-    the description to be provided and never approves. `gh` is not
-    in run_shell's allowlist, so this check cannot be done with
-    run_shell — it needs a tool.
-    """
+def _pr_view(repo: str, pr_number: int, fields: str) -> dict:
     _check_repo(repo)
-    header = _run([
-        "gh", "pr", "view", str(pr_number), "--repo", repo,
-        "--json", "title,body",
-        "--jq", '"Title: " + .title + "\\n\\n" + (.body // "")',
-    ])
-    diff = _run(
-        ["gh", "pr", "diff", str(pr_number), "--repo", repo],
-        max_output=_READ_MAX_OUTPUT,
-    )
-    return f"{header}\n\nDiff:\n{diff}"
+    if type(pr_number) is not int or pr_number <= 0:
+        raise ValueError("expected a positive integer PR number")
+    return json.loads(_run([
+        "gh", "pr", "view", str(pr_number), "--repo", repo, "--json", fields,
+    ], raw_stdout=True))
+
+
+def _valid_sha(sha: object) -> bool:
+    return isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) is not None
+
+
+def read_pr(repo: str, pr_number: int) -> str:
+    """Read a PR's title and description and its diff at a pinned head SHA."""
+    pr = _pr_view(repo, pr_number, "title,body,baseRefOid,headRefOid")
+    base, head = pr["baseRefOid"], pr["headRefOid"]
+    if not (_valid_sha(base) and _valid_sha(head)):
+        raise RuntimeError("GitHub did not return valid PR commit IDs")
+    diff = _run([
+        "gh", "api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff",
+        f"repos/{repo}/compare/{base}...{head}",
+    ], raw_stdout=True)
+    if len(diff) > _READ_MAX_OUTPUT:
+        raise RuntimeError("PR diff is too large to review with read_pr")
+    return f"Head SHA: {head}\nTitle: {pr['title']}\n\n{pr['body'] or ''}\n\nDiff:\n{diff}"
 
 
 def open_pr(repo: str, title: str, body: str, head: str, base: str = "main") -> str:
@@ -443,73 +447,143 @@ def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
     )
 
 
-def merge_pr(repo: str, pr_number: int) -> str:
-    """Merge a pull request (gh default merge). Only after reviewer sign-off.
+def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "") -> str:
+    """Post a formal GitHub review for the exact head SHA returned by read_pr.
 
-    gh requires an explicit strategy in non-interactive mode, so --merge
-    is passed (the merge commit, gh's default); without it the command
-    fails and an approved PR never merges.
-    """
-    _check_repo(repo)
-    if (reason := _review_blocker(pr_number)) is not None:
-        raise RuntimeError(f"refusing to merge PR #{pr_number}: {reason}")
-    return _run(["gh", "pr", "merge", str(pr_number), "--merge", "--repo", repo])
-
-
-def record_sign_off(pr_number: int, verdict: str, notes: str = "") -> str:
-    """Post a formal GitHub review, then record the sign-off in the ledger.
-
-    verdict is 'approved' or 'changes_requested'. Only 'approved' lets
-    the merger proceed. Pass the review body as notes. Requires the
-    dedicated REVIEWER_GITHUB_TOKEN; never uses the crew token.
+    Verdict is 'approved' or 'changes_requested'. Requires the dedicated
+    REVIEWER_GITHUB_TOKEN; never uses the crew token to post a review.
     """
     if type(pr_number) is not int or pr_number <= 0:
         raise ValueError("expected a positive integer PR number")
     if verdict not in ("approved", "changes_requested"):
         raise ValueError(f"verdict must be 'approved' or 'changes_requested', got {verdict!r}")
+    if not _valid_sha(head_sha):
+        raise ValueError("expected a full reviewed head SHA from read_pr")
     token = os.environ.get("REVIEWER_GITHUB_TOKEN", "").strip()
     if not token:
         message = "missing REVIEWER_GITHUB_TOKEN: cannot post a formal GitHub review"
         logging.getLogger("crew.tools").warning(message)
         raise RuntimeError(message)
+    if _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
+        raise RuntimeError("PR head moved since the diff was read; review the new head")
+
     from .ledger import Ledger
 
-    flag = "--approve" if verdict == "approved" else "--request-changes"
-    _run(
-        ["gh", "pr", "review", str(pr_number), "--repo", ALLOWED_REPO,
-         flag, f"--body={notes.strip() or verdict}"],
-        review_token=token,
-    )
+    # The explicit commit_id also handles a push between the read and POST.
+    _run([
+        "gh", "api", "--hostname", "github.com", "--method", "POST",
+        f"repos/{ALLOWED_REPO}/pulls/{pr_number}/reviews",
+        "-f", f"commit_id={head_sha}",
+        "-f", "event=" + ("APPROVE" if verdict == "approved" else "REQUEST_CHANGES"),
+        "-f", f"body={notes.strip() or verdict}",
+    ], review_token=token)
     entry = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")).record(
-        "review_sign_off", pr_number=pr_number, verdict=verdict, notes=notes
+        "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
     )
     return f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
 
 
-def _review_blocker(pr_number: int) -> str | None:
-    """Return why the latest sign-off does not permit a merge, if blocked."""
+def _approved_head(pr_number: int) -> str:
     from .ledger import Ledger
 
     if type(pr_number) is not int or pr_number <= 0:
-        return "expected a positive integer PR number"
+        raise RuntimeError("expected a positive integer PR number")
     try:
         sign_offs = Ledger(
             os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")
         ).sign_offs(pr_number)
-    except (OSError, ValueError, AttributeError):
-        return "reviewer sign-off ledger is unreadable"
+    except (OSError, ValueError, AttributeError) as exc:
+        raise RuntimeError("reviewer sign-off ledger is unreadable") from exc
     if not sign_offs:
-        return "no reviewer sign-off recorded"
+        raise RuntimeError("no reviewer sign-off recorded")
     if sign_offs[-1].get("verdict") != "approved":
-        return "latest reviewer sign-off is not approved"
-    return None
+        raise RuntimeError("latest reviewer sign-off is not approved")
+    head = sign_offs[-1].get("head_sha")
+    if not _valid_sha(head):
+        raise RuntimeError("latest approval has no valid head SHA; review the PR again")
+    return head
 
 
 def check_review_sign_off(pr_number: int) -> str:
-    """Report whether the latest reviewer sign-off permits a merge."""
-    if (reason := _review_blocker(pr_number)) is not None:
-        return f"NO: PR #{pr_number}: {reason}."
-    return f"YES: PR #{pr_number} has an approved latest reviewer sign-off."
+    """Report the latest ledger sign-off for this PR, without checking its live head."""
+    try:
+        head = _approved_head(pr_number)
+    except RuntimeError as exc:
+        return f"NO: PR #{pr_number}: {exc}."
+    return f"YES: PR #{pr_number} has an approved latest reviewer sign-off for {head}."
+
+
+def _auto_merge(repo: str, pr_id: str, head: str | None = None) -> None:
+    _check_repo(repo)
+    # gh pr merge --auto can choose a direct merge for an immediately
+    # mergeable PR. Call the enable-only mutation instead, with a server-side pin.
+    if head is None:
+        operation = "disablePullRequestAutoMerge"
+        declaration, fields, args = "", "", []
+    else:
+        operation = "enablePullRequestAutoMerge"
+        declaration = ", $head: GitObjectID!"
+        fields = ", expectedHeadOid: $head, mergeMethod: MERGE"
+        args = ["-f", f"head={head}"]
+    _run([
+        "gh", "api", "graphql", "--hostname", "github.com", "-f",
+        f"query=mutation($id: ID!{declaration}) {{ {operation}(input: "
+        f"{{pullRequestId: $id{fields}}}) {{ clientMutationId }} }}",
+        "-f", f"id={pr_id}", *args,
+    ])
+
+
+def merge_pr(repo: str, pr_number: int, head: str) -> str:
+    """Arm auto-merge for a ship request; return the PR node ID, never merge directly."""
+    _check_repo(repo)
+    if _approved_head(pr_number) != head:
+        raise RuntimeError("latest approval is not for the requested head")
+    pr = _pr_view(repo, pr_number, "id,headRefOid,state,baseRefName,isCrossRepository,isDraft,autoMergeRequest")
+    if pr["headRefOid"] != head:
+        raise RuntimeError("PR head moved since approval; review the new head")
+    if pr["state"] != "OPEN" or pr["baseRefName"] != "main" or pr["isCrossRepository"] or pr["isDraft"]:
+        raise RuntimeError("auto-merge requires an open, non-draft PR to main from this repo")
+    if pr["autoMergeRequest"] is not None:
+        raise RuntimeError("auto-merge is already enabled; refusing to take over another request")
+    _auto_merge(repo, pr["id"], head)
+    return pr["id"]
+
+
+_SEVERITY = re.compile(
+    r"\b(?:critical|high)[ -](?:severity|priority|risk|impact)\b|"
+    r"\bseverity\s*:\s*(?:critical|high)\b|"
+    r"^\s*(?:[-#*]+\s*)?(?:critical|high)\*{0,2}\s*[:—-]",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FAILED_CHECKS = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
+
+
+def _ship_findings(repo: str, pr_number: int, pr: dict) -> list[str]:
+    findings = []
+    for check in pr["statusCheckRollup"]:
+        outcome = check.get("conclusion") or check.get("state")
+        if outcome in _FAILED_CHECKS:
+            name = check.get("name") or check.get("context")
+            url = check.get("detailsUrl") or check.get("targetUrl") or ""
+            findings.append(f"CI {outcome}: {name} {url}")
+    # shortcut: severity is text-based; use required bot checks when findings
+    # must block merge. gh pr view omits inline review comments. Read all three
+    # REST collections and use GitHub's account type, not a display name.
+    for endpoint in (f"pulls/{pr_number}/reviews", f"pulls/{pr_number}/comments",
+                     f"issues/{pr_number}/comments"):
+        pages = json.loads(_run([
+            "gh", "api", "--hostname", "github.com", f"repos/{repo}/{endpoint}",
+            "--paginate", "--slurp",
+        ], raw_stdout=True))
+        for page in pages:
+            for item in page:
+                body = item.get("body") or ""
+                if ((item.get("user") or {}).get("type") == "Bot"
+                        and item.get("state") != "DISMISSED"
+                        and item.get("commit_id", pr["headRefOid"]) == pr["headRefOid"]
+                        and _SEVERITY.search(body)):
+                    findings.append(f"Review bot: {item.get('html_url', '')}\n{body}")
+    return findings
 
 
 def read_file(path: str) -> str:
@@ -575,10 +649,10 @@ REVIEW_TOOLS = [tool(f) for f in (
     read_pr, list_open_prs, check_review_sign_off,
 )]
 MERGE_TOOLS = [tool(f) for f in (
-    merge_pr, comment_on_pr, check_review_sign_off, pr_checks,
+    comment_on_pr, check_review_sign_off, pr_checks,
 )]
 ALL_TOOLS = [tool(f) for f in (
-    read_repo_file, open_pr, comment_on_pr, merge_pr,
+    read_repo_file, open_pr, comment_on_pr,
     read_file, write_file, run_pytest, run_shell,
     record_sign_off, check_review_sign_off,
     list_branches, list_open_prs, pr_checks, read_pr,

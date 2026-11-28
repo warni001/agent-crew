@@ -12,7 +12,7 @@ and `ponytail.md` alongside this file.
 | Planner | GPT-6.2 Sol | Breaks a task into small, ordered steps. Writes the plan into the task issue. |
 | Builder | GPT-6.2 Sol | Implements one step at a time, smallest change that works, with a test. Opens the PR. |
 | Reviewer | GPT-6.2 Sol | Reviews the PR against Ponytail and the plan. Sign-off is the merge gate — see below. |
-| Merger | GPT-6.2 Sol | Merges only after Reviewer sign-off, only when tests and CI are green. |
+| Merger | GPT-6.2 Sol | Reports delivery status. The workflow arms auto-merge only for an explicit ship request. |
 
 One model for all roles (gpt-6-2-sol), no human review. Roles do not blur:
 the Builder never approves its own PR, the Merger never merges
@@ -22,14 +22,12 @@ without sign-off.
 
 1. **Tests green.** `pytest` offline, mocked chat/`gh`. Failed
    tests do not push, and do not merge.
-2. **Reviewer sign-off.** `merge_pr` requires the latest reviewer ledger
-   verdict for that PR to be `approved`. A later `changes_requested`
-   verdict supersedes an earlier approval. No sign-off, an unreadable
-   ledger, or approval for another PR leaves the gate closed.
-   `record_sign_off` posts a formal GitHub review before appending the
-   same verdict to the ledger. A failed GitHub review does not add a
-   sign-off.
-   This check does not replace the separate CI gate.
+2. **Reviewer sign-off.** `record_sign_off` posts a formal review for
+   the exact SHA returned with the diff, then records that SHA and verdict
+   in the ledger. `merge_pr` only arms auto-merge, and only for the current
+   head with a matching latest approval. A later rejection, moved head,
+   missing or unreadable ledger, or legacy approval without a SHA blocks it.
+   GitHub separately enforces required reviews and CI.
 3. **Ponytail check.** The Reviewer checks the PR against
    `ponytail.md`: first rung that works, no abstraction for later,
    one small test for non-trivial logic, shortcuts marked
@@ -136,7 +134,7 @@ apply it. The rest of the task still ships without it.
 - `GITHUB_TOKEN` — the crew PAT, set from the vault by the Container App
   secret ref (the `gh` CLI reads the same secret as `GH_TOKEN`)
 - `REVIEWER_GITHUB_TOKEN` — the separate `muse-code-agent` PAT, used
-  only for `gh pr review`. Set up the Container App secret reference
+  only for the GitHub review API. Set up the Container App secret reference
   below before relying on formal reviews. If the variable is missing at
   review time, sign-off fails without falling back to the crew PAT.
 - `CREW_GITHUB_USER_ID` — optional positive numeric GitHub user ID for your
@@ -212,10 +210,22 @@ the interval) and takes the oldest one it has not already finished
 or failed. A task that failed is not retried automatically — it needs
 a new issue to re-queue it.
 
-A run is a single pass: planner, builder, reviewer, merger, in
-that order, each seeing only the previous agent's response. There
-is no round cap and no replanning. The reviewer is the gate: the
-merger merges only on an approved sign-off. If the builder makes
+A normal run prepares and reviews a PR, then leaves it open. To
+request shipping explicitly, start the task issue title (or the first
+line of the local task argument) with `[ship] `. The workflow arms
+GitHub auto-merge for the current task branch's PR and polls immediately
+and about every five minutes. It disarms on failed CI or Critical/High
+bot feedback, gives the builder one fix attempt on the same branch and
+PR, and requires a fresh approval before rearming. A moved head stops
+shipping. Only GitHub-confirmed merge counts as shipped.
+
+The repository owner must enable `allow_auto_merge`; the crew does not
+change repository settings or fall back to a direct merge. Keep strict
+required checks and stale-review dismissal enabled. Advisory review bots
+can report a blocker after GitHub has already merged; make their result
+a required check if it must block shipping.
+
+If the builder makes
 no tool call even after its retries, the run stalls as
 `builder_no_action`. If the reviewer requests changes, or no
 review is recorded at all, the run settles as stalled, not

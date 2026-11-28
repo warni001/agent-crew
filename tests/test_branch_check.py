@@ -306,18 +306,15 @@ def test_listing_tools_are_in_planner_and_builder_toolsets():
         assert "list_open_prs" in names, name
 
 
-def test_approved_pr_merges_despite_sibling_changes_requested(monkeypatch, tmp_path):
-    """The #36 case, at the tool level: changes_requested on #34/#35
-    does not change the verdict for #36, so the merger's per-PR check
-    returns YES for it and NO for the siblings. The merge itself goes
-    through merge_pr with --merge (pinned by test_merge_pr.py)."""
+def test_approval_is_per_pr(monkeypatch, tmp_path):
+    """The #36 case: changes_requested on #34/#35 does not block #36."""
+    from crew.ledger import Ledger
+
     tools_mod = require_crew("tools")
-    monkeypatch.setenv("CREW_LEDGER_PATH", str(tmp_path / "ledger.jsonl"))
-    monkeypatch.setenv("REVIEWER_GITHUB_TOKEN", "reviewer-fixture")
-    _fake_run(monkeypatch, [])
-    tools_mod.record_sign_off(34, "changes_requested", "gate hole")
-    tools_mod.record_sign_off(35, "changes_requested", "error URL")
-    tools_mod.record_sign_off(36, "approved", "docs-only, tests pass")
+    path = tmp_path / "ledger.jsonl"
+    monkeypatch.setenv("CREW_LEDGER_PATH", str(path))
+    for number, verdict in ((34, "changes_requested"), (35, "changes_requested"), (36, "approved")):
+        Ledger(path).record("review_sign_off", pr_number=number, verdict=verdict, head_sha="a" * 40)
     assert tools_mod.check_review_sign_off(36).startswith("YES")
     assert tools_mod.check_review_sign_off(34).startswith("NO")
     assert tools_mod.check_review_sign_off(35).startswith("NO")
