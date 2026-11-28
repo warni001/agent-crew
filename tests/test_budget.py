@@ -1,78 +1,53 @@
-"""Credit-check stop threshold: stop at >= $190 of $200, or past deadline.
+"""Offline checks for the configured credit guard."""
 
-Contract under test (see docs/crew-instructions.md, "Module contract")::
-
-    crew.budget.BUDGET_USD == 200.0
-    crew.budget.STOP_THRESHOLD_USD == 190.0   # 95% of the $200 budget
-    crew.budget.HARD_DEADLINE  # Sat Dec 26 2026, 3:08:36pm America/New_York
-    crew.budget.should_stop(spent_usd: float, now: datetime) -> bool
-
-Stop when spent >= $190 OR now >= deadline. The $10 headroom exists
-because Cost Management evaluates budgets roughly every 24h on cost
-data 8–24h late — the threshold is a backstop, not a real-time cutoff.
-The Recurrence trigger at the deadline is the hard stop that does not
-depend on cost data at all.
-
-Blocked until ``crew/budget.py`` is merged; these tests skip until then.
-"""
-
-from __future__ import annotations
-
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from conftest import require_crew
+from crew.config import CrewConfig
+from crew.credit import should_stop, stop_threshold_usd
 
-ET = ZoneInfo("America/New_York")
-DEADLINE = datetime(2026, 12, 26, 15, 8, 36, tzinfo=ET)
-BEFORE = datetime(2026, 11, 19, 12, 0, tzinfo=ET)
-
-
-@pytest.fixture
-def budget_mod():
-    return require_crew("budget")
+DEADLINE = datetime(2026, 12, 26, 20, 8, 36, tzinfo=timezone.utc)
+BEFORE = DEADLINE - timedelta(seconds=1)
 
 
-def test_budget_and_threshold_constants(budget_mod):
-    assert budget_mod.BUDGET_USD == 200.0
-    assert budget_mod.STOP_THRESHOLD_USD == 190.0
-    assert budget_mod.STOP_THRESHOLD_USD == 0.95 * budget_mod.BUDGET_USD
+def test_default_budget_and_deadline():
+    config = CrewConfig.from_env({})
+    assert config.budget_limit_usd == 200.0
+    assert stop_threshold_usd(config.budget_limit_usd) == 190.0
+    assert config.deadline_iso == "2026-12-26T20:08:36Z"
 
 
-def test_hard_deadline_is_sat_dec_26_308pm_et(budget_mod):
-    deadline = budget_mod.HARD_DEADLINE
-    assert (deadline.year, deadline.month, deadline.day) == (2026, 12, 26)
-    assert (deadline.hour, deadline.minute, deadline.second) == (15, 8, 36)
-    assert deadline.strftime("%A") == "Saturday"
-    assert str(deadline.tzinfo) in ("America/New_York", "EST") or deadline.utcoffset().total_seconds() == -18000
+@pytest.mark.parametrize(
+    "spent, now, expected",
+    [
+        (189.99, BEFORE, False),
+        (190.0, BEFORE, True),
+        (250.0, BEFORE, True),
+        (0.0, BEFORE, False),
+        (0.0, DEADLINE, True),
+        (0.0, DEADLINE + timedelta(seconds=1), True),
+        (-5.0, BEFORE, False),
+        (-5.0, DEADLINE, True),
+    ],
+)
+def test_default_stop_boundaries(spent, now, expected):
+    config = CrewConfig.from_env({})
+    assert should_stop(spent, config.budget_limit_usd, config.deadline_iso, now) is expected
 
 
-def test_no_stop_well_under_threshold_before_deadline(budget_mod):
-    assert budget_mod.should_stop(0.0, BEFORE) is False
-    assert budget_mod.should_stop(189.99, BEFORE) is False
-
-
-def test_stop_at_exactly_190(budget_mod):
-    assert budget_mod.should_stop(190.0, BEFORE) is True
-
-
-def test_stop_above_threshold(budget_mod):
-    assert budget_mod.should_stop(199.99, BEFORE) is True
-    assert budget_mod.should_stop(250.0, BEFORE) is True
-
-
-def test_stop_past_deadline_even_at_zero_spend(budget_mod):
-    assert budget_mod.should_stop(0.0, datetime(2026, 12, 26, 15, 8, 36, tzinfo=ET)) is True
-    assert budget_mod.should_stop(0.0, datetime(2026, 12, 27, 9, 0, tzinfo=ET)) is True
-
-
-def test_no_stop_one_minute_before_deadline_at_zero_spend(budget_mod):
-    assert budget_mod.should_stop(0.0, datetime(2026, 12, 26, 15, 7, 36, tzinfo=ET)) is False
-
-
-def test_negative_spend_never_stops_on_money_alone(budget_mod):
-    # A credit/refund cannot mask a blown deadline.
-    assert budget_mod.should_stop(-5.0, BEFORE) is False
-    assert budget_mod.should_stop(-5.0, datetime(2026, 12, 26, 15, 8, 36, tzinfo=ET)) is True
+@pytest.mark.parametrize(
+    "var, value, spent, now",
+    [
+        ("CREW_BUDGET_LIMIT_USD", "100", 95.0, BEFORE),
+        ("CREW_DEADLINE", BEFORE.isoformat(), 0.0, BEFORE),
+    ],
+)
+def test_env_override_changes_stop_decision(monkeypatch, var, value, spent, now):
+    monkeypatch.delenv("CREW_BUDGET_LIMIT_USD", raising=False)
+    monkeypatch.delenv("CREW_DEADLINE", raising=False)
+    default = CrewConfig.from_env()
+    assert not should_stop(spent, default.budget_limit_usd, default.deadline_iso, now)
+    monkeypatch.setenv(var, value)
+    config = CrewConfig.from_env()
+    assert should_stop(spent, config.budget_limit_usd, config.deadline_iso, now)

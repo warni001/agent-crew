@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Any
 
+from .config import CrewConfig
 from .credit import stop_threshold_usd
 
 log = logging.getLogger(__name__)
@@ -172,7 +173,7 @@ class SpendTracker:
 
     def __init__(
         self,
-        limit_usd: float = 200.0,
+        limit_usd: float = CrewConfig.budget_limit_usd,
         milestone_usd: float = MILESTONE_USD,
         on_milestone: Callable[[float, dict[str, Any]], None] | None = None,
     ) -> None:
@@ -285,7 +286,7 @@ def spent_usd() -> float:
 
 def reset_spend(
     starting_usd: float = 0.0,
-    limit_usd: float = 200.0,
+    limit_usd: float = CrewConfig.budget_limit_usd,
     on_milestone: Callable[[float, dict[str, Any]], None] | None = None,
 ) -> None:
     """(Re)start tracking: seed from the manual offset, set the limit."""

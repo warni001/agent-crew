@@ -26,7 +26,7 @@ infra/
   deploy.sh             deploy from your Mac (where `az` lives)
 scripts/
   crew-diag.sh          container revisions, logs, PRs, issues, token usage
-  crew-spend.sh         live spend from the blob ledger (guard: $190)
+  crew-spend.sh         tracked spend from the blob ledger
   rollback_watch.py     post-deploy health watch: rolls the new revision
                         back to the last good one on crash-loop or silence
   v1-probe.py           frozen Nov 19 probe that proved api-version=preview
@@ -83,21 +83,17 @@ Four things need you before (or right after) the deploy:
    live by CLI. The placeholder image applies only on a true
    bootstrap (no git checkout, no image override).
 
-## Spend cutoff (no automatic kill)
+## Crew-wide stop rules
 
-Azure has no native spend cap on pay-as-you-go — budgets only alert.
-There is no automatic kill in this deployment: no Cost Management
-budget, no Action Group, no Logic App. The Nov 20 kill switch
-(a $40-per-metric alert that deleted the whole resource group) was
-removed Nov 21, 2026, along with its template (`infra/alerts.bicep`
-is deleted in this change) — nothing in Azure will delete the group
-on its own. The cutoff is in code, not wired:
+See [`CrewConfig`](crew/config.py) for the defaults. To override them,
+set `CREW_BUDGET_LIMIT_USD` (USD) or `CREW_DEADLINE` (a timezone-aware
+ISO 8601 timestamp) in your runtime environment.
 
-- **$190 in-code stop.** The crew stops itself at $190 of the $200
-  budget (see below). Nothing else enforces it.
-- **Hard deadline, Sat Dec 26 3:08:36pm ET.** The crew refuses to
-  start past it. It does not delete anything.
-- **Manual kill, any time:** `az group delete --name rg-agent-crew --yes --no-wait`
+The crew stops agent work when tracked spend reaches 95% of the
+configured budget or the configured deadline is reached. Per-task
+limits stop only the current attempt. There is no kill switch: neither
+kind of limit automatically deletes a resource group or caps your
+Azure bill.
 
 ## Real-time cost guard
 
@@ -111,10 +107,10 @@ tracker and the deadline.
   input, cached-input, and output tokens per model — and accumulates
   it in `crew/spend.py`. The running total persists as `spend`
   events in the run ledger, so a restart picks up where the last run
-  left off. When the total reaches $190 the client refuses the next
-  call before it is made, and the loop stops itself. One call can
-  still cross the line (the check runs before the call, not after),
-  so the overshoot past $190 is bounded by a single call's cost.
+  left off. When the total reaches the stop threshold, the client
+  refuses the next call, and the loop stops itself. One call can
+  still cross the threshold because the client checks spend before
+  sending the call.
 
 Each task attempt also has its own tracked model spend limit
 (`CREW_TASK_COST_LIMIT_USD`, default `$3.00`) and elapsed time limit
@@ -128,9 +124,9 @@ the provider stops processing or billing it.
 Honest limit: the tracker prices calls from API-reported usage, so
 it sees spend in minutes, not hours — but it only runs while the
 crew runs, and it prices at assumed per-token rates, not from
-billing. A slow drip is still caught by the $190 stop and the
-deadline, and by `scripts/crew-spend.sh`, which reads the ledger's
-live spend total.
+billing. Use `scripts/crew-spend.sh` to read the most recent tracked
+spend from the ledger. The script does not read the deployed budget
+or deadline settings.
 
 ## Compute: Container Apps, not a VM
 
@@ -183,8 +179,7 @@ Checked before this push (Nov 19):
 - Compiled ARM JSON inspected: all 19 resources present (vault,
   Log Analytics, 2 Foundry accounts, 2 projects, 3 deployments,
   Container Apps environment + app, 6 role assignments, storage
-  account + ledger container). No Logic App, Action Group, or
-  budget — there is no automatic kill.
+  account + ledger container).
 - `shellcheck` clean on `deploy.sh`.
 - Model names, versions, and regions checked against Microsoft Learn
   and the Claude on Foundry starter kit (see the table above).
@@ -200,10 +195,6 @@ and nothing here has touched Azure yet):
   verified live Nov 27, trial deployment provisioned and answered).
 - Claude subscription eligibility (Enterprise / MCA-E).
 - The Claude version/hosting question above.
-- The Logic App end-to-end: budget → Action Group → callback URL →
-  resource-group delete. The `listCallbackUrl` wiring follows
-  Microsoft's documented pattern, but only a live fire proves it.
-- The subscription-scoped module (custom role + assignment).
 
 ## How to run locally
 

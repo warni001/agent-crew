@@ -89,10 +89,9 @@ class CrewConfig:
     # is added later. The framework default is None (unlimited); the
     # cap existed for stall detection plus bounded burn: a stuck task
     # must stop and be re-queued by a human instead of burning the
-    # whole $200 budget. 10 was an arbitrary scaffold default and too
+    # whole budget. 10 was an arbitrary scaffold default and too
     # small: the first self-build hit it and terminated with zero PRs.
-    # 30 fits real tasks; the $190 credit guard and the Saturday
-    # deadline still cap total spend.
+    # 30 fits real tasks; the credit guard and deadline still apply.
     max_rounds: int = 30
 
     @property
@@ -126,11 +125,11 @@ class CrewConfig:
             builder_model=env.get("CREW_MODEL_BUILDER", "gpt-6-2-sol"),
             merger_model=env.get("CREW_MODEL_MERGER", "gpt-6-2-sol"),
             manager_model=env.get("CREW_MODEL_MANAGER", "gpt-6-2-sol"),
-            budget_limit_usd=float(env.get("CREW_BUDGET_LIMIT_USD", "200")),
+            budget_limit_usd=float(env.get("CREW_BUDGET_LIMIT_USD", str(cls.budget_limit_usd))),
             task_cost_limit_usd=float(env.get("CREW_TASK_COST_LIMIT_USD", "3.00")),
             task_time_limit_minutes=float(env.get("CREW_TASK_TIME_LIMIT_MINUTES", "59")),
             budget_spent_usd=float(env.get("CREW_BUDGET_SPENT_USD", "0")),
-            deadline_iso=env.get("CREW_DEADLINE", "2026-12-26T20:08:36Z"),
+            deadline_iso=env.get("CREW_DEADLINE", cls.deadline_iso),
             ledger_path=env.get("CREW_LEDGER_PATH", "crew-ledger.jsonl"),
             ledger_blob_url=env.get("CREW_LEDGER_BLOB_URL", ""),
             max_rounds=int(env.get("CREW_MAX_ROUNDS", "30")),

@@ -19,7 +19,6 @@ for line in open('/tmp/crew-ledger.jsonl'):
 if spend:
     usd = spend['usd']
     print(f"spent: ${usd:.2f} (as of {spend['ts']})")
-    print(f"guard: $190.00, remaining: ${190 - usd:.2f}")
 else:
     print('no spend entries in ledger')
 PY
