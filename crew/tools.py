@@ -24,6 +24,8 @@ import shlex
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -456,6 +458,21 @@ def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
     )
 
 
+_review_task_issue: ContextVar[int | None] = ContextVar("review_task_issue", default=None)
+
+
+@contextmanager
+def review_task_issue(issue_number: int | None):
+    """Bind review tools to the source issue selected by the loop, not model text."""
+    if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
+        raise ValueError("issue number must be a positive integer")
+    token = _review_task_issue.set(issue_number)
+    try:
+        yield
+    finally:
+        _review_task_issue.reset(token)
+
+
 def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "") -> str:
     """Post a formal GitHub review for the exact head SHA returned by read_pr.
 
@@ -474,8 +491,18 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         message = "missing REVIEWER_GITHUB_TOKEN: cannot post a formal GitHub review"
         logging.getLogger("crew.tools").warning(message)
         raise RuntimeError(message)
-    if _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
+    issue_number = _review_task_issue.get()
+    fields = "headRefOid"
+    if issue_number is not None:
+        fields += ",headRefName,state,isCrossRepository"
+    pr = _pr_view(ALLOWED_REPO, pr_number, fields)
+    if pr["headRefOid"] != head_sha:
         raise RuntimeError("PR head moved since the diff was read; review the new head")
+    if issue_number is not None and (
+        pr["headRefName"] != task_branch_name(issue_number, "")
+        or pr["state"] != "OPEN" or pr["isCrossRepository"]
+    ):
+        raise RuntimeError("review requires the open PR on the source issue's task branch")
 
     from .ledger import Ledger
 
@@ -485,10 +512,11 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         f"repos/{ALLOWED_REPO}/pulls/{pr_number}/reviews",
         "-f", f"commit_id={head_sha}",
         "-f", "event=" + ("APPROVE" if verdict == "approved" else "REQUEST_CHANGES"),
-        "-f", f"body={notes.strip() or verdict}",
+        "-f", f"body={notes if notes.strip() else verdict}",
     ], review_token=token)
     entry = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")).record(
         "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
+        **({"issue_number": issue_number} if issue_number is not None else {}),
     )
     result = f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
     if verdict == "approved":
@@ -501,6 +529,22 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
             _run(["gh", "pr", "ready", str(pr_number), "--repo", ALLOWED_REPO])
             result += "; marked ready for review"
     return result
+
+
+def update_task_issue(review_timestamp: str) -> str:
+    """Re-queue the current source issue using the timestamp of its latest rejection."""
+    from .feedback import requeue_task_issue
+    from .ledger import Ledger
+
+    issue_number = _review_task_issue.get()
+    if issue_number is None:
+        raise RuntimeError("no source task issue for this run")
+    ledger = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl"))
+    sign_off = next((row for row in reversed(ledger.sign_offs())
+                     if row.get("issue_number") == issue_number), {})
+    if sign_off.get("ts") != review_timestamp:
+        raise ValueError("timestamp must match the latest review for the source issue")
+    return requeue_task_issue(ALLOWED_REPO, issue_number, sign_off)
 
 
 def _approved_head(pr_number: int) -> str:
@@ -691,7 +735,7 @@ BUILD_TOOLS = [tool(f) for f in (
 )]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
-    read_pr, list_open_prs, check_review_sign_off,
+    read_pr, list_open_prs, check_review_sign_off, update_task_issue,
 )]
 MERGE_TOOLS = [tool(f) for f in (
     comment_on_pr, check_review_sign_off, pr_checks,
@@ -699,14 +743,14 @@ MERGE_TOOLS = [tool(f) for f in (
 ALL_TOOLS = [tool(f) for f in (
     read_repo_file, open_pr, comment_on_pr,
     read_file, write_file, run_pytest, run_shell,
-    record_sign_off, check_review_sign_off,
+    record_sign_off, check_review_sign_off, update_task_issue,
     list_branches, list_open_prs, pr_checks, read_pr,
 )]
 
 __all__ = [
     "read_repo_file", "open_pr", "comment_on_pr", "merge_pr",
     "read_file", "write_file", "run_pytest", "run_shell",
-    "record_sign_off", "check_review_sign_off",
+    "record_sign_off", "check_review_sign_off", "update_task_issue",
     "list_branches", "list_open_prs", "pr_checks", "read_pr",
     "task_branch_name", "ensure_task_branch",
     "ALLOWED_REPOS", "GHCR_IMAGE", "image_for_commit", "assert_repo_allowed",

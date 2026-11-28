@@ -391,3 +391,71 @@ def test_lookup_failure_does_not_create_report(feedback_mod, monkeypatch):
     with pytest.raises(RuntimeError, match="lookup failed"):
         feedback_mod.report_done("warni001/agent-crew", "Fix X", "Finished")
     assert calls == ["api"]
+
+
+def test_review_tool_requeues_only_the_source_issue(feedback_mod, monkeypatch, tmp_path):
+    tools = require_crew("tools")
+    ledger = require_crew("ledger").Ledger(tmp_path / "ledger.jsonl")
+    monkeypatch.setenv("CREW_LEDGER_PATH", str(ledger.path))
+    monkeypatch.setenv("GH_TOKEN", "crew-fixture")
+    monkeypatch.setenv("REVIEWER_GITHUB_TOKEN", "reviewer-fixture")
+    repo, head = tools.ALLOWED_REPO, "a" * 40
+    notes, original = "  Fix the test.\n\nKeep this detail.  ", "  Original\r\nbody\n"
+    url = f"https://github.com/{repo}/issues/42"
+    issue = {"body": original, "state": "closed", "html_url": url,
+             "labels": [{"name": label} for label in ("crew-task", "stalled", "bug")]}
+    writes = []
+
+    def popen(cmd, *, env, **kwargs):
+        assert "REVIEWER_GITHUB_TOKEN" not in env
+        if cmd[:3] == ["gh", "pr", "view"]:
+            assert env["GH_TOKEN"] == "crew-fixture"
+            data = {"headRefOid": head, "headRefName": "crew/task-42",
+                    "state": "OPEN", "isCrossRepository": False}
+        elif "POST" in cmd:
+            assert env["GH_TOKEN"] == "reviewer-fixture"
+            assert cmd[6] == f"repos/{repo}/pulls/7/reviews"
+            assert "event=REQUEST_CHANGES" in cmd and f"body={notes}" in cmd
+            data = {}
+        else:
+            assert env["GH_TOKEN"] == "crew-fixture"
+            assert cmd[:5] == ["gh", "api", "--hostname", "github.com", f"repos/{repo}/issues/42"]
+            if "PATCH" in cmd:
+                writes.append("patch")
+                issue["body"] = next(arg.removeprefix("body=") for arg in cmd if arg.startswith("body="))
+                assert "state=open" in cmd
+                issue["state"] = "open"
+            data = issue
+        return Mock(returncode=0, communicate=Mock(return_value=(json.dumps(data), "")))
+
+    def run(cmd, *, env, **kwargs):
+        assert env["GH_TOKEN"] == "crew-fixture"
+        assert "REVIEWER_GITHUB_TOKEN" not in env
+        assert cmd == ["gh", "issue", "edit", "42", "--remove-label", "stalled", "--repo", repo]
+        writes.append("remove label")
+        issue["labels"].remove({"name": "stalled"})
+        return CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(feedback_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(feedback_mod.subprocess, "run", run)
+    with tools.review_task_issue(41), pytest.raises(RuntimeError, match="source issue's task branch"):
+        tools.record_sign_off(7, "changes_requested", head, notes)
+    with tools.review_task_issue(42):
+        result = tools.record_sign_off(7, "changes_requested", head, notes)
+        [review] = ledger.sign_offs(7)
+        timestamp = review["ts"]
+        assert result.endswith(timestamp) and review["issue_number"] == 42
+        with pytest.raises(ValueError, match="latest review"):
+            tools.update_task_issue("not the recorded timestamp")
+        assert tools.update_task_issue(timestamp) == url
+        assert tools.update_task_issue(timestamp) == url
+
+    with pytest.raises(RuntimeError, match="no source task issue"):
+        tools.update_task_issue(timestamp)
+    assert writes == ["patch", "remove label"]
+    assert issue["state"] == "open"
+    assert issue["labels"] == [{"name": "crew-task"}, {"name": "bug"}]
+    assert issue["body"] == (
+        f"## Re-queue notes\n\n- Verdict: CHANGES_REQUESTED\n- Reviewed at: {timestamp}\n"
+        f"- PR: https://github.com/{repo}/pull/7\n- Head SHA: `{head}`\n\n{notes}\n\n{original}"
+    )

@@ -229,7 +229,7 @@ def _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, notes=""
 def _run_task_recording_sign_off(ledger_mod, path, outputs, verdict="approved", **kw):
     """A mocked run_task that records a sign-off mid-run, like the
     real reviewer tool does, then returns the workflow outputs."""
-    async def _run(workflow, task, config):
+    async def _run(workflow, task, config, **context):
         _record_sign_off(ledger_mod, path, verdict=verdict, **kw)
         return outputs
     return mock.AsyncMock(side_effect=_run)
@@ -289,7 +289,8 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
         return mock.Mock()
 
     monkeypatch.setattr(main_mod, "build_roles", build_roles)
-    async def _run(workflow, task, config):
+    async def _run(workflow, task, config, *, issue_number):
+        assert issue_number == 7
         seen.append(task)
         _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1)
         return ["merged PR #1"]
@@ -562,25 +563,58 @@ def test_stalled_run_closes_and_tags_original_issue(main_mod, config_mod, ledger
     main_mod.report_done.assert_not_called()
 
 
-def test_review_stalled_run_closes_with_review_reason(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_rejection_requeues_original_issue(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, interrupted,
+):
     path = str(tmp_path / "ledger.jsonl")
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
+    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
-    monkeypatch.setattr(
-        main_mod, "run_task",
-        _run_task_recording_sign_off(
-            ledger_mod, path, ["merged nothing"], verdict="changes_requested",
-            pr_number=7, notes="fix the test",
-        ),
-    )
+    queued = [issue(42, "do the thing", "Original body")]
+    head = "a" * 40
+
+    async def run(roles, task, config, *, issue_number):
+        assert issue_number == 42
+        assert "Work on branch: crew/task-42" in task
+        if "Re-queue notes" in task:
+            ledger.record("review_sign_off", issue_number=42, pr_number=7,
+                          verdict="approved", head_sha="b" * 40)
+            return ["fixed PR #7"]
+        ledger.record("review_sign_off", issue_number=42, pr_number=7,
+                      verdict="approved", head_sha=head)
+        ledger.record("review_sign_off", issue_number=42, pr_number=7,
+                      verdict="changes_requested", head_sha=head, notes="fix the test")
+        if interrupted:
+            raise RuntimeError("workflow interrupted after review")
+        return ["reviewed PR #7"]
+
+    def requeue(repo, number, sign_off):
+        assert (repo, number) == (config.repo, 42)
+        assert sign_off == ledger.sign_offs(7)[-1]
+        queued[0] = issue(42, queued[0]["title"], "Re-queue notes: fix the test\n\nOriginal body")
+        return "https://example/issues/42"
+
+    monkeypatch.setattr(main_mod, "run_task", run)
+    monkeypatch.setattr(main_mod, "requeue_task_issue", requeue)
+    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
-    assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=42) == 1
-    stalled.assert_called_once()
-    summary = stalled.call_args.args[2]
-    assert "fix the test" in summary
-    close.assert_called_once_with(config.repo, 42, f"Stalled: review\n\n{summary}")
-    tag.assert_called_once_with(config.repo, 42)
+    first = main_mod.next_task_issue(config, ledger)
+    assert main_mod.run_one_task(config, ledger, first["task"], first["number"]) == 1
+    assert [row["event"] for row in ledger.entries()][-2:] == ["task_rework", "spend"]
+    for feedback in (stalled, close, tag, main_mod.report_done):
+        feedback.assert_not_called()
+
+    retry = main_mod.next_task_issue(config, ledger)
+    assert retry["number"] == first["number"] == 42
+    assert "fix the test" in retry["task"]
+    assert main_mod.run_one_task(config, ledger, retry["task"], retry["number"]) == 0
+    close.assert_called_once_with(config.repo, 42, "Done: the task finished.")
+    assert [row["branch"] for row in ledger.entries() if row["event"] == "task_started"] == [
+        "crew/task-42", "crew/task-42",
+    ]
 
 
 def test_review_unavailable_stall_closes_source_issue_once(

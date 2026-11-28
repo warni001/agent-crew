@@ -5,9 +5,8 @@ no argument, runs the default self-build task first, then polls GitHub
 issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
 between polls, until the credit/deadline stop rule fires. The loop
 never re-runs a task the ledger or a "[crew] Done:" issue says is
-finished, failed, or stalled — a stalled task hit the review gate
-or produced nothing shippable and is not retried automatically;
-open a new issue to re-queue it.
+finished, failed, or stalled. A formal rejection of an issue task's PR
+re-queues that issue instead of settling it as stalled.
 
 Loads config from env, validates it, builds the sequential workflow, runs
 one task, records the run in the ledger, and posts a "done" issue update.
@@ -29,6 +28,7 @@ from .feedback import (
     close_task_issue,
     list_done_tasks,
     list_task_issues,
+    requeue_task_issue,
     report_done,
     report_stalled,
     tag_task_stalled,
@@ -206,11 +206,32 @@ def _settle_task_issue(
             log.warning("could not tag task issue #%s: %s", issue_number, exc)
 
 
-async def _run_with_deadline(roles, task, config):
+def _requeue_after_review(config, ledger, task, issue_number, sign_offs) -> bool:
+    if issue_number is None:
+        return False
+    # Issue-bound sign-offs are validated against the task branch at posting.
+    latest = next((row for row in reversed(sign_offs or [])
+                   if row.get("issue_number") == issue_number), {})
+    if latest.get("verdict") != "changes_requested":
+        return False
+    log = logging.getLogger("crew")
+    try:
+        # Idempotent even if the reviewer tool already updated the issue.
+        url = requeue_task_issue(config.repo, issue_number, latest)
+        log.info("re-queued task issue: %s", url)
+    except Exception as exc:  # noqa: BLE001 - never close the task on feedback failure
+        log.warning("could not update re-queue notes for issue #%s: %s", issue_number, exc)
+    _record(ledger, "task_rework", task=task, issue_number=issue_number,
+            pr_number=latest["pr_number"], head_sha=latest["head_sha"])
+    return True
+
+
+async def _run_with_deadline(roles, task, config, issue_number=None):
     timer = asyncio.timeout(remaining_task_seconds())
     try:
         async with timer:
-            outputs = await run_task(roles, task, config)
+            context = {"issue_number": issue_number} if issue_number is not None else {}
+            outputs = await run_task(roles, task, config, **context)
             # A synchronous tool can return before the event loop gets to
             # deliver cancellation. Check the monotonic deadline too.
             remaining_task_seconds()
@@ -239,8 +260,8 @@ def _run_one_task(
 
     The reviewer is the gate: after the run finishes, the run
     settles as stalled — not finished — when the builder made no
-    tool call even after its retries (`builder_no_action`), when
-    the reviewer requested changes and nothing was approved, when
+    tool call even after its retries (`builder_no_action`), when a
+    one-shot review requested changes and nothing was approved, when
     no review was recorded, or when the sign-off ledger could not
     be read. A run that records task_finished with zero PRs is the
     Nov 19 hollow-done mistake; the gate exists to stop it
@@ -253,6 +274,7 @@ def _run_one_task(
     """
     log = logging.getLogger("crew")
     branch = None
+    before = None
     try:
         with task_limits(config.task_cost_limit_usd, config.task_time_limit_minutes):
             try:
@@ -275,8 +297,13 @@ def _run_one_task(
                 "checked out for this task — do not create another branch; "
                 "confirm with `git branch --show-current` if unsure)."
             )
-            outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config))
+            outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config, issue_number))
     except Exception as exc:  # noqa: BLE001 - report the failure, then exit 1
+        if issue_number is not None and before is not None and _requeue_after_review(
+            config, ledger, task, issue_number, _sign_offs_since(config, before),
+        ):
+            log.warning("workflow stopped after changes were requested: %s", exc)
+            return 1
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
         _record(ledger, "task_failed", task=task, error=str(exc), **fields)
         log.error("task failed: %s", exc)
@@ -292,6 +319,8 @@ def _run_one_task(
     # only the merger's output and said nothing about why the run
     # produced nothing — this is the fix for that.
     sign_offs = _sign_offs_since(config, before) if before is not None else None
+    if _requeue_after_review(config, ledger, task, issue_number, sign_offs):
+        return 1
     summary = format_run_summary(outputs, sign_offs)
     if builder_tool_calls(outputs) == 0:
         # The builder made no tool call even after its retries, so

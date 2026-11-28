@@ -12,8 +12,9 @@ import json
 import logging
 import os
 import subprocess
+from datetime import datetime
 
-from .tools import _check_repo, _child_env, _run
+from .tools import _check_repo, _child_env, _run, _valid_sha
 
 # Label an issue carries when it is a task for the crew to pick up.
 TASK_LABEL = "crew-task"
@@ -123,6 +124,45 @@ def close_task_issue(repo: str, issue_number: int, comment: str) -> str:
     if type(issue_number) is not int or issue_number < 1:
         raise ValueError("issue number must be a positive integer")
     return _gh(repo, ["issue", "close", str(issue_number), "--comment", comment])
+
+
+def requeue_task_issue(repo: str, issue_number: int, sign_off: dict) -> str:
+    """Apply a recorded rejection to its source task issue, preserving existing text."""
+    _check_repo(repo)
+    if type(issue_number) is not int or issue_number < 1:
+        raise ValueError("issue number must be a positive integer")
+    pr, head = sign_off.get("pr_number"), sign_off.get("head_sha")
+    timestamp, notes = sign_off.get("ts"), sign_off.get("notes")
+    if (
+        sign_off.get("issue_number") != issue_number
+        or sign_off.get("verdict") != "changes_requested"
+        or type(pr) is not int or pr < 1 or not _valid_sha(head)
+        or not isinstance(timestamp, str) or not isinstance(notes, str)
+        or datetime.fromisoformat(timestamp).tzinfo is None
+    ):
+        raise ValueError("expected a recorded changes_requested review for the source issue")
+
+    cmd = ["gh", "api", "--hostname", "github.com", f"repos/{repo}/issues/{issue_number}"]
+    issue = json.loads(_run(cmd, raw_stdout=True))
+    labels = {label["name"] for label in issue["labels"]}
+    if "pull_request" in issue or TASK_LABEL not in labels:
+        raise ValueError("source issue must be labelled crew-task and not be a PR")
+
+    prefix = (
+        f"## Re-queue notes\n\n- Verdict: CHANGES_REQUESTED\n- Reviewed at: {timestamp}\n"
+        f"- PR: https://github.com/{repo}/pull/{pr}\n- Head SHA: `{head}`\n\n{notes}\n\n"
+    )
+    body = issue["body"] or ""
+    fields = []
+    if not body.startswith(prefix):
+        fields += ["-f", f"body={prefix}{body}"]
+    if issue["state"] == "closed":
+        fields += ["-f", "state=open"]
+    if fields:
+        _run([*cmd, "--method", "PATCH", *fields], raw_stdout=True)
+    if STALLED_LABEL in labels:
+        _gh(repo, ["issue", "edit", str(issue_number), "--remove-label", STALLED_LABEL])
+    return issue["html_url"]
 
 
 def ensure_label(repo: str, label: str, description: str, color: str) -> None:

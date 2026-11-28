@@ -99,7 +99,7 @@ _BUILDER_MAX_ATTEMPTS = 3
 _BUILDER_RETRY_NUDGE = (
     "Your previous response made no tool calls. Call read_file on "
     "the first file the planner named in the plan above, then "
-    "implement it, run the tests, commit, push, and open the PR. "
+    "implement it, run the tests, commit and push; reuse the task PR if open. "
     "Do not answer in prose without calling a tool first."
 )
 
@@ -355,6 +355,18 @@ def _user_message(text: str) -> Message:
     return Message(role="user", contents=[Content.from_text(text)])
 
 
+async def _run_reviewer(agent, previous, session, issue_number):
+    messages = _input_messages(previous)
+    if issue_number is not None:
+        messages.append(_user_message(
+            f"Workflow source: issue #{issue_number}, task branch crew/task-{issue_number}. "
+            "Review only the open PR for that branch. If you record changes_requested, "
+            "call update_task_issue with the timestamp returned by record_sign_off."
+        ))
+    with tools.review_task_issue(issue_number):
+        return await agent.run(messages=messages, session=session)
+
+
 def _task_pr(repo: str) -> int:
     branch = tools._run(["git", "branch", "--show-current"])
     if not tools._BRANCH_RE.fullmatch(branch):
@@ -406,7 +418,7 @@ async def _watch_auto_merge(config: CrewConfig, pr_number: int, pr_id: str, head
 
 
 async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session: Any,
-                     outputs: list[Any], ledger: Ledger, before: int) -> str:
+                     outputs: list[Any], ledger: Ledger, before: int, issue_number=None) -> str:
     repo = config.repo
     pr_number = _task_pr(repo)
     previous_head = None
@@ -415,6 +427,8 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
         fresh = ledger.sign_offs()[before:]
         sign_off = next((row for row in reversed(fresh) if row.get("pr_number") == pr_number), {})
         head = sign_off.get("head_sha")
+        if issue_number is not None and sign_off.get("verdict") == "changes_requested":
+            return f"PR #{pr_number} needs rework; the crew did not merge it."
         if sign_off.get("verdict") != "approved" or not tools._valid_sha(head) or head == previous_head:
             raise RuntimeError(f"PR #{pr_number} needs a fresh approval of its current commit")
         pr = tools._armable_pr(repo, pr_number, head)
@@ -453,14 +467,14 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
         if not count_tool_calls(response) or _task_pr(repo) != pr_number:
             raise RuntimeError(f"repair did not update the same PR #{pr_number}")
         reviewer = roles["reviewer"]
-        outputs.append(await reviewer.run(
-            messages=_input_messages(response), session=reviewer.create_session(),
+        outputs.append(await _run_reviewer(
+            reviewer, response, reviewer.create_session(), issue_number,
         ))
     raise AssertionError("unreachable")
 
 
 async def run_task(
-    roles: dict[str, Any], task: str, config: CrewConfig
+    roles: dict[str, Any], task: str, config: CrewConfig, *, issue_number: int | None = None
 ) -> list[Any]:
     """Run one task through the crew, planner -> builder -> reviewer
     -> merger, in that order. `roles` is the dict `build_roles`
@@ -517,11 +531,15 @@ async def run_task(
             )
         else:
             if name == "merger" and ship:
-                status = await _ship_task(config, roles, builder_session, outputs, ledger, before)
+                status = await _ship_task(
+                    config, roles, builder_session, outputs, ledger, before, issue_number,
+                )
                 # Report the observed result without another model call after merge.
                 response = AgentResponse(messages=[Message(
                     role="assistant", author_name="merger", contents=[Content.from_text(status)],
                 )])
+            elif name == "reviewer":
+                response = await _run_reviewer(agent, previous, session, issue_number)
             else:
                 response = await agent.run(messages=_input_messages(previous), session=session)
         if name == "builder":

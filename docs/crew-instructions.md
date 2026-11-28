@@ -229,14 +229,16 @@ required checks and stale-review dismissal enabled. Advisory review bots
 can report a blocker after GitHub has already merged; make their result
 a required check if it must block shipping.
 
-If the builder makes
-no tool call even after its retries, the run stalls as
-`builder_no_action`. If the reviewer requests changes, or no
-review is recorded at all, the run settles as stalled, not
-finished — the crew records `task_stalled` and posts a `[crew]
-Stalled:` issue, and the loop does not re-run the task on its own.
-Re-queue a stalled task with a refined issue that addresses the
-review notes.
+When the reviewer formally requests changes on an issue task's PR,
+the crew records `task_rework` and prepends `Re-queue notes` to the
+original issue. The issue stays open (or is reopened), keeps `crew-task`,
+and loses `stalled` if present. A later poll picks it up and the builder
+fixes the same PR on the same task branch. Shipping still requires a
+fresh approval. One-shot runs have no source issue to re-queue.
+
+If the builder makes no tool call after its retries, or no review is
+recorded, the run still stalls and posts a `[crew] Stalled:` report.
+Re-queue a genuine stall with a refined issue.
 
 ## Orchestration (sequential — verified against agent-framework 1.26.0)
 
