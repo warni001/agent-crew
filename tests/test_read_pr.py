@@ -11,6 +11,7 @@ following pr_checks.
 
 from __future__ import annotations
 
+import json
 from unittest import mock
 
 from conftest import require_crew
@@ -32,18 +33,20 @@ def test_read_pr_returns_title_body_and_diff(monkeypatch):
     tools_mod = require_crew("tools")
     calls: list[list[str]] = []
     _fake_run(monkeypatch, calls, [
-        "Title: Fix X\n\nThe change does Y.",
+        json.dumps(dict(title="Fix X", body="The change does Y.",
+                        baseRefOid="b" * 40, headRefOid="a" * 40)),
         "diff --git a/crew/x.py b/crew/x.py\n+fixed",
     ])
     out = tools_mod.read_pr("warni001/agent-crew", 35)
     assert calls == [
         [
             "gh", "pr", "view", "35", "--repo", "warni001/agent-crew",
-            "--json", "title,body",
-            "--jq", '"Title: " + .title + "\\n\\n" + (.body // "")',
+            "--json", "title,body,baseRefOid,headRefOid",
         ],
-        ["gh", "pr", "diff", "35", "--repo", "warni001/agent-crew"],
+        ["gh", "api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff",
+         f"repos/warni001/agent-crew/compare/{'b' * 40}...{'a' * 40}"],
     ]
+    assert f"Head SHA: {'a' * 40}" in out
     assert "Title: Fix X" in out
     assert "The change does Y." in out
     assert "Diff:" in out

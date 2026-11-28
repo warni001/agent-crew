@@ -1,105 +1,70 @@
-"""merge_pr must pass an explicit merge strategy to gh, and must agree
-with the latest reviewer sign-off.
+"""Ship requests only arm auto-merge on the latest approved commit."""
 
-Regression (Nov 20, 2026): the merger had an approved PR (#36) but
-could not merge it — `gh pr merge` in non-interactive mode requires
-an explicit --merge / --rebase / --squash flag, and merge_pr passed
-none, so the command failed and the PR stayed open.
-
-The merge action and status check also agree on the latest reviewer
-sign-off: a newer rejection blocks the merge even when an earlier
-approval exists, and a missing or unreadable ledger blocks it too.
-"""
-
-from __future__ import annotations
-
-from unittest import mock
+import json
+from unittest.mock import Mock
 
 import pytest
-from conftest import require_crew
 
 from crew import tools
 from crew.ledger import Ledger
 
-
-def _fake_run(monkeypatch, calls):
-    def fake_run(cmd, *args, **kwargs):
-        calls.append(list(cmd))
-        result = mock.Mock()
-        result.returncode = 0
-        result.communicate.return_value = ("Merged pull request #36", "")
-        return result
-
-    monkeypatch.setattr("subprocess.Popen", fake_run)
+REPO = tools.ALLOWED_REPO
+HEAD = "a" * 40
 
 
-def test_merge_pr_passes_explicit_merge_strategy(monkeypatch, tmp_path):
-    tools_mod = require_crew("tools")
-    # merge_pr refuses without an approved latest sign-off, so record
-    # one for PR #36 first; the test is about the gh call, not gating.
+@pytest.fixture
+def ledger(monkeypatch, tmp_path):
     path = tmp_path / "ledger.jsonl"
     monkeypatch.setenv("CREW_LEDGER_PATH", str(path))
-    Ledger(path).record("review_sign_off", pr_number=36, verdict="approved")
-    calls: list[list[str]] = []
-    _fake_run(monkeypatch, calls)
-    tools_mod.merge_pr("warni001/agent-crew", 36)
-    assert calls == [
-        ["gh", "pr", "merge", "36", "--merge", "--repo", "warni001/agent-crew"]
-    ]
+    return Ledger(path)
 
 
-@pytest.mark.parametrize(
-    ("verdicts", "blocker"),
-    [
-        (["approved", "changes_requested"], "latest reviewer sign-off is not approved"),
-        ([], "no reviewer sign-off recorded"),
-        (None, "reviewer sign-off ledger is unreadable"),
-        (["changes_requested", "approved"], None),
-    ],
-)
-def test_merge_requires_latest_approval_for_requested_pr(
-    monkeypatch, tmp_path, mock_gh, verdicts, blocker
-):
-    repo = "warni001/agent-crew"
-    path = tmp_path / "ledger.jsonl"
-    monkeypatch.setenv("CREW_LEDGER_PATH", str(path))
-    ledger = Ledger(path)
-    if verdicts is None:
-        path.write_text("not JSON\n", encoding="utf-8")
+@pytest.mark.parametrize("already_mergeable", [False, True])
+def test_arm_uses_only_enable_mutation_with_server_side_pin(monkeypatch, ledger, already_mergeable):
+    ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
+    snapshot = dict(id="PR_node", headRefOid=HEAD, state="OPEN", baseRefName="main",
+                    isCrossRepository=False, isDraft=False, autoMergeRequest=None,
+                    mergeStateStatus="CLEAN" if already_mergeable else "BLOCKED")
+    run = Mock(side_effect=[json.dumps(snapshot), RuntimeError("already mergeable")] if already_mergeable
+               else [json.dumps(snapshot), '{}'])
+    monkeypatch.setattr(tools, "_run", run)
+    if already_mergeable:
+        with pytest.raises(RuntimeError, match="already mergeable"):
+            tools.merge_pr(REPO, 42, HEAD)
     else:
-        for verdict in verdicts:
-            ledger.record("review_sign_off", pr_number=42, verdict=verdict)
-        ledger.record("review_sign_off", pr_number=43, verdict="approved")
+        assert tools.merge_pr(REPO, 42, HEAD) == "PR_node"
+    read, write = [call.args[0] for call in run.call_args_list]
+    assert read[:4] == ["gh", "pr", "view", "42"]
+    assert write[:3] == ["gh", "api", "graphql"]
+    assert any("enablePullRequestAutoMerge" in arg and "expectedHeadOid: $head" in arg for arg in write)
+    assert f"head={HEAD}" in write
 
-    status = tools.check_review_sign_off(42)
-    if blocker:
-        assert status.startswith("NO:") and blocker in status
-        with pytest.raises(RuntimeError, match=blocker):
-            tools.merge_pr(repo, 42)
-        assert mock_gh == []
+
+def test_moved_head_refuses_to_arm(monkeypatch, ledger):
+    ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
+    run = Mock(return_value=json.dumps({"headRefOid": "b" * 40}))
+    monkeypatch.setattr(tools, "_run", run)
+    with pytest.raises(RuntimeError, match="head moved"):
+        tools.merge_pr(REPO, 42, HEAD)
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize(("rows", "blocker"), [
+    ([], "no reviewer sign-off recorded"),
+    (None, "reviewer sign-off ledger is unreadable"),
+    ([dict(pr_number=True, verdict="approved", head_sha=HEAD)], "no reviewer sign-off recorded"),
+    ([dict(pr_number=1, verdict="approved")], "no valid head SHA"),
+    ([dict(pr_number=1, verdict="approved", head_sha=HEAD),
+      dict(pr_number=1, verdict="changes_requested", head_sha=HEAD)], "latest reviewer sign-off is not approved"),
+])
+def test_gate_refuses_missing_or_invalid_approval(ledger, mock_gh, rows, blocker):
+    if rows is None:
+        ledger.path.write_text("not JSON\n")
     else:
-        assert status.startswith("YES:")
-        assert tools.merge_pr(repo, 42) == "{}"
-        assert mock_gh == [["gh", "pr", "merge", "42", "--merge", "--repo", repo]]
-
-
-def test_merge_without_ledger_does_not_call_gh(monkeypatch, tmp_path, mock_gh):
-    monkeypatch.setenv("CREW_LEDGER_PATH", str(tmp_path / "missing.jsonl"))
-    with pytest.raises(RuntimeError, match="no reviewer sign-off recorded"):
-        tools.merge_pr("warni001/agent-crew", 42)
-    assert mock_gh == []
-
-
-def test_boolean_pr_number_does_not_match_pr_1(monkeypatch, tmp_path, mock_gh):
-    """A malformed approval with pr_number true must not count for
-    PR #1: True == 1 in Python, so a plain equality match would let
-    it through the merge gate."""
-    repo = "warni001/agent-crew"
-    path = tmp_path / "ledger.jsonl"
-    monkeypatch.setenv("CREW_LEDGER_PATH", str(path))
-    Ledger(path).record("review_sign_off", pr_number=True, verdict="approved")
-    status = tools.check_review_sign_off(1)
-    assert status.startswith("NO:") and "no reviewer sign-off recorded" in status
-    with pytest.raises(RuntimeError, match="no reviewer sign-off recorded"):
-        tools.merge_pr(repo, 1)
+        for row in rows:
+            ledger.record("review_sign_off", **row)
+        ledger.record("review_sign_off", pr_number=2, verdict="approved", head_sha=HEAD)
+    assert blocker in tools.check_review_sign_off(1)
+    with pytest.raises(RuntimeError, match=blocker):
+        tools.merge_pr(REPO, 1, HEAD)
     assert mock_gh == []
