@@ -9,10 +9,20 @@ param baseName = 'agent-crew'
 param location = 'westus3'
 param claudeLocation = 'eastus2'
 param deployModels = true
-param gptMiniCapacity = 200
-param gptSolCapacity = 100
-param claudeCapacity = 10
+// Model capacities (thousands of TPM) come from the environment so a
+// re-run never downgrades a capacity raised live by CLI: GPT_SOL_CAPACITY
+// default 250 is the live Sol capacity (raised Nov 28); GPT_MINI_CAPACITY
+// default 200; CLAUDE_CAPACITY default 10. readEnvironmentVariable only
+// returns strings, so the defaults are string literals wrapped in int().
+param gptMiniCapacity = int(readEnvironmentVariable('GPT_MINI_CAPACITY', '200'))
+param gptSolCapacity = int(readEnvironmentVariable('GPT_SOL_CAPACITY', '250'))
+param claudeCapacity = int(readEnvironmentVariable('CLAUDE_CAPACITY', '10'))
 param claudeModelVersion = '1'
+
+// deploy.sh supplies the verified commit image and a unique suffix.
+// Without these inputs the placeholder image and no custom suffix apply.
+param containerImage = readEnvironmentVariable('CREW_CONTAINER_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
+param containerRevisionSuffix = readEnvironmentVariable('CREW_CONTAINER_REVISION_SUFFIX', '')
 
 // Empty means the Claude deployment is skipped (warn-and-skip). The
 // attestation has to name the real organization — set

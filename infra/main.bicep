@@ -59,7 +59,7 @@ param deployModels bool = true
 @description('Data Zone Standard capacity (thousands of TPM) for the gpt-5.4-mini deployment.')
 param gptMiniCapacity int = 10
 
-@description('Global Standard capacity (thousands of TPM) for the gpt-6.2-sol deployment. 100 fits the 1M TPM pool verified live Nov 27.')
+@description('Global Standard capacity (thousands of TPM) for the gpt-6.2-sol deployment. The bicepparam default is the live capacity (250, raised by CLI Nov 28).')
 param gptSolCapacity int = 10
 
 @description('Global Standard capacity (thousands of TPM) for the Sonnet deployment.')
@@ -79,6 +79,12 @@ param claudeIndustry string = 'technology'
 
 @description('Object ID of the deploy service principal (github-agent-crew-deploy). When set, it gets Storage Blob Data Reader on the ledger storage account, so the deploy workflow can read the run ledger for the post-deploy health watch (scripts/rollback_watch.py). Empty means no assignment is created — grant the role once with az role assignment create instead.')
 param deployServicePrincipalId string = ''
+
+@description('Container image for the crew app. Default is the public placeholder (bootstrap only); deploy.sh passes the sha-tagged crew image so a re-run keeps the crew running instead of restoring the placeholder.')
+param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@description('Revision suffix for the crew app. Empty means Azure generates the revision name; set it to name the revision.')
+param containerRevisionSuffix string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${replace(baseName, '-', '')}-${take(suffix, 8)}'
@@ -352,10 +358,11 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
       ]
     }
     template: {
+      revisionSuffix: empty(containerRevisionSuffix) ? null : containerRevisionSuffix
       containers: [
         {
           name: 'crew'
-          image: 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+          image: containerImage
           resources: {
             cpu: json('0.5')
             memory: '1Gi'

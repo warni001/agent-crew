@@ -84,6 +84,13 @@ You must not attempt a direct GHCR push with your token. A direct
 `docker push` with the crew PAT will fail (no Packages permission)
 and is forbidden regardless — the push belongs to Actions.
 
+`infra/deploy.sh` (run by a human, not the crew) now deploys the
+sha-tagged image for the current checkout by default, so a re-run
+keeps the crew running instead of restoring the placeholder; model
+capacities come from the environment (`GPT_SOL_CAPACITY`,
+`GPT_MINI_CAPACITY`, `CLAUDE_CAPACITY`). The workflow still owns the
+automatic image-only redeploy on merge.
+
 ## Ledger (persists across restarts)
 
 The run ledger (task_started / task_finished / task_failed, reviewer
