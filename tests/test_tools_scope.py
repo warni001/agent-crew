@@ -22,6 +22,8 @@ Blocked-until-merge parts skip until ``crew/tools.py`` exists.
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 from conftest import require_crew
@@ -106,3 +108,28 @@ def test_no_direct_ghcr_push_in_crew_instructions(repo_root):
     text = (repo_root / "docs" / "crew-instructions.md").read_text().lower()
     assert "must not attempt a direct ghcr push" in text
     assert "packages: write" in text
+
+
+def test_run_shell_passes_quoted_regex_as_one_argument(tools_mod, monkeypatch):
+    run = Mock(return_value="matches")
+    monkeypatch.setattr(tools_mod, "_run", run)
+
+    assert tools_mod.run_shell("git grep -E 'a|b' -- tests") == "matches"
+    run.assert_called_once_with(["git", "grep", "-E", "a|b", "--", "tests"], timeout=300)
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        ("git status | cat tests/test_tools_scope.py", r"shell metacharacters.*tests/test_tools_scope\.py"),
+        ("echo hello", "outside the allowlist"),
+    ],
+)
+def test_run_shell_refuses_disallowed_commands(tools_mod, monkeypatch, command, message):
+    run = Mock()
+    monkeypatch.setattr(tools_mod, "_run", run)
+
+    with pytest.raises(ValueError, match=message):
+        tools_mod.run_shell(command)
+
+    run.assert_not_called()
