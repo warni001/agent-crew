@@ -100,7 +100,7 @@ def test_stalled_payload_no_review_reason(feedback_mod):
         "Fix X", "merged nothing", reason="no_review"
     )
     assert "not done" in payload["body"]
-    assert "No PR was opened" in payload["body"]
+    assert "No fresh matching review was recorded" in payload["body"]
     assert "round/reset cap" not in payload["body"]
 
 
@@ -393,7 +393,7 @@ def test_lookup_failure_does_not_create_report(feedback_mod, monkeypatch):
     assert calls == ["api"]
 
 
-def test_review_tool_requeues_only_the_source_issue(feedback_mod, monkeypatch, tmp_path):
+def test_requeue_preserves_issue_after_bound_review(feedback_mod, monkeypatch, tmp_path):
     tools = require_crew("tools")
     ledger = require_crew("ledger").Ledger(tmp_path / "ledger.jsonl")
     monkeypatch.setenv("CREW_LEDGER_PATH", str(ledger.path))
@@ -411,7 +411,7 @@ def test_review_tool_requeues_only_the_source_issue(feedback_mod, monkeypatch, t
         if cmd[:3] == ["gh", "pr", "view"]:
             assert env["GH_TOKEN"] == "crew-fixture"
             data = {"headRefOid": head, "headRefName": "crew/task-42",
-                    "state": "OPEN", "isCrossRepository": False}
+                    "state": "OPEN", "isCrossRepository": False, "baseRefName": "main"}
         elif "POST" in cmd:
             assert env["GH_TOKEN"] == "reviewer-fixture"
             assert cmd[6] == f"repos/{repo}/pulls/7/reviews"
@@ -438,20 +438,19 @@ def test_review_tool_requeues_only_the_source_issue(feedback_mod, monkeypatch, t
 
     monkeypatch.setattr(feedback_mod.subprocess, "Popen", popen)
     monkeypatch.setattr(feedback_mod.subprocess, "run", run)
-    with tools.review_task_issue(41), pytest.raises(RuntimeError, match="source issue's task branch"):
-        tools.record_sign_off(7, "changes_requested", head, notes)
-    with tools.review_task_issue(42):
+    target = tools.TaskPR("crew/task-42", 7, head)
+    with tools.review_task_issue(42, target):
+        with pytest.raises(RuntimeError, match="verified task PR and head"):
+            tools.record_sign_off(8, "changes_requested", head, notes)
+        with pytest.raises(RuntimeError, match="verified task PR and head"):
+            tools.record_sign_off(7, "changes_requested", "b" * 40, notes)
         result = tools.record_sign_off(7, "changes_requested", head, notes)
-        [review] = ledger.sign_offs(7)
-        timestamp = review["ts"]
-        assert result.endswith(timestamp) and review["issue_number"] == 42
-        with pytest.raises(ValueError, match="latest review"):
-            tools.update_task_issue("not the recorded timestamp")
-        assert tools.update_task_issue(timestamp) == url
-        assert tools.update_task_issue(timestamp) == url
-
-    with pytest.raises(RuntimeError, match="no source task issue"):
-        tools.update_task_issue(timestamp)
+    [review] = ledger.sign_offs(7)
+    timestamp = review["ts"]
+    assert result.endswith(timestamp) and review["issue_number"] == 42
+    assert not writes
+    assert feedback_mod.requeue_task_issue(repo, 42, review) == url
+    assert feedback_mod.requeue_task_issue(repo, 42, review) == url
     assert writes == ["patch", "remove label"]
     assert issue["state"] == "open"
     assert issue["labels"] == [{"name": "crew-task"}, {"name": "bug"}]

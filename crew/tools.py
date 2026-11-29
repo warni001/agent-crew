@@ -26,6 +26,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -423,6 +424,24 @@ def _valid_sha(sha: object) -> bool:
     return isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) is not None
 
 
+@dataclass(frozen=True)
+class TaskPR:
+    branch: str
+    number: int
+    head: str
+
+    def verify(self, repo: str, *, allow_merged: bool = False) -> None:
+        pr = _pr_view(repo, self.number, "headRefOid,headRefName,baseRefName,state,isCrossRepository")
+        if (not _valid_sha(self.head) or pr["headRefOid"] != self.head
+                or pr["headRefName"] != self.branch or pr["baseRefName"] != "main"
+                or pr["isCrossRepository"] is not False
+                or pr["state"] not in ({"OPEN", "MERGED"} if allow_merged else {"OPEN"})):
+            raise RuntimeError(f"PR #{self.number} does not match the pushed task commit on {self.branch}.")
+
+
+_review_target: ContextVar[TaskPR | None] = ContextVar("review_target", default=None)
+
+
 def read_pr(repo: str, pr_number: int) -> str:
     """Read a PR's title and description and its diff at a pinned head SHA."""
     pr = _pr_view(repo, pr_number, "title,body,baseRefOid,headRefOid")
@@ -462,14 +481,16 @@ _review_task_issue: ContextVar[int | None] = ContextVar("review_task_issue", def
 
 
 @contextmanager
-def review_task_issue(issue_number: int | None):
-    """Bind review tools to the source issue selected by the loop, not model text."""
+def review_task_issue(issue_number: int | None, target: TaskPR):
+    """Bind formal review to the workflow's verified PR and source issue."""
     if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
         raise ValueError("issue number must be a positive integer")
     token = _review_task_issue.set(issue_number)
+    target_token = _review_target.set(target)
     try:
         yield
     finally:
+        _review_target.reset(target_token)
         _review_task_issue.reset(token)
 
 
@@ -492,17 +513,13 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         logging.getLogger("crew.tools").warning(message)
         raise RuntimeError(message)
     issue_number = _review_task_issue.get()
-    fields = "headRefOid"
-    if issue_number is not None:
-        fields += ",headRefName,state,isCrossRepository"
-    pr = _pr_view(ALLOWED_REPO, pr_number, fields)
-    if pr["headRefOid"] != head_sha:
+    target = _review_target.get()
+    if target is not None:
+        if (pr_number, head_sha) != (target.number, target.head):
+            raise RuntimeError("review requires the verified task PR and head")
+        target.verify(ALLOWED_REPO)
+    elif _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
         raise RuntimeError("PR head moved since the diff was read; review the new head")
-    if issue_number is not None and (
-        pr["headRefName"] != task_branch_name(issue_number, "")
-        or pr["state"] != "OPEN" or pr["isCrossRepository"]
-    ):
-        raise RuntimeError("review requires the open PR on the source issue's task branch")
 
     from .ledger import Ledger
 
@@ -529,22 +546,6 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
             _run(["gh", "pr", "ready", str(pr_number), "--repo", ALLOWED_REPO])
             result += "; marked ready for review"
     return result
-
-
-def update_task_issue(review_timestamp: str) -> str:
-    """Re-queue the current source issue using the timestamp of its latest rejection."""
-    from .feedback import requeue_task_issue
-    from .ledger import Ledger
-
-    issue_number = _review_task_issue.get()
-    if issue_number is None:
-        raise RuntimeError("no source task issue for this run")
-    ledger = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl"))
-    sign_off = next((row for row in reversed(ledger.sign_offs())
-                     if row.get("issue_number") == issue_number), {})
-    if sign_off.get("ts") != review_timestamp:
-        raise ValueError("timestamp must match the latest review for the source issue")
-    return requeue_task_issue(ALLOWED_REPO, issue_number, sign_off)
 
 
 def _approved_head(pr_number: int) -> str:
@@ -735,7 +736,7 @@ BUILD_TOOLS = [tool(f) for f in (
 )]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
-    read_pr, list_open_prs, check_review_sign_off, update_task_issue,
+    read_pr, list_open_prs, check_review_sign_off,
 )]
 MERGE_TOOLS = [tool(f) for f in (
     comment_on_pr, check_review_sign_off, pr_checks,
@@ -743,14 +744,14 @@ MERGE_TOOLS = [tool(f) for f in (
 ALL_TOOLS = [tool(f) for f in (
     read_repo_file, open_pr, comment_on_pr,
     read_file, write_file, run_pytest, run_shell,
-    record_sign_off, check_review_sign_off, update_task_issue,
+    record_sign_off, check_review_sign_off,
     list_branches, list_open_prs, pr_checks, read_pr,
 )]
 
 __all__ = [
     "read_repo_file", "open_pr", "comment_on_pr", "merge_pr",
     "read_file", "write_file", "run_pytest", "run_shell",
-    "record_sign_off", "check_review_sign_off", "update_task_issue",
+    "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "pr_checks", "read_pr",
     "task_branch_name", "ensure_task_branch",
     "ALLOWED_REPOS", "GHCR_IMAGE", "image_for_commit", "assert_repo_allowed",

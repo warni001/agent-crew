@@ -236,9 +236,18 @@ and loses `stalled` if present. A later poll picks it up and the builder
 fixes the same PR on the same task branch. Shipping still requires a
 fresh approval. One-shot runs have no source issue to re-queue.
 
-If the builder makes no tool call after its retries, or no review is
-recorded, the run still stalls and posts a `[crew] Stalled:` report.
-Re-queue a genuine stall with a refined issue.
+The planner must read all declared files in the local task checkout.
+Any failed read stalls before the builder and reports its path and error.
+No builder tool calls after retries stalls as `builder_no_action`. A
+missing or mismatched committed PR stalls as `builder_no_pr` before review.
+
+Only the latest fresh verdict for the verified branch, PR, head SHA and
+source issue can settle the task. The workflow snapshots the ledger before
+review and checks the PR again at settlement. A matching approval can
+report Done; a matching rejection re-queues the original issue (one-shot
+runs stall instead). Missing or unverifiable review stalls without a Done
+report. After a ship repair, the same PR must have a new verified commit
+and a new review. The reviewer does not update the task issue directly.
 
 ## Orchestration (sequential — verified against agent-framework 1.26.0)
 

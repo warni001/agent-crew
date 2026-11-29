@@ -385,12 +385,7 @@ def report_done(
 def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
     """Pure payload for a "stalled" issue: title, body, labels. No gh call.
 
-    reason names why the run stalled: "cap" (the old Magentic
-    round/reset cap — kept for callers that still pass it), "review"
-    (the reviewer requested changes; the summary carries the review
-    notes), or "no_review" (no PR was opened and no review recorded,
-    so nothing shipped), or "review_unavailable" (the sign-off ledger
-    could not be read). The body always says the task is not done.
+    The reason describes the gate that stopped the attempt.
     """
     if not task:
         raise ValueError("task must not be empty")
@@ -402,15 +397,22 @@ def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
             "and is not retried automatically. Re-queue it with a new "
             "crew-task issue once the review notes below are addressed."
         )
+    elif reason in ("planner_unverified", "builder_no_pr", "builder_no_action"):
+        details = {
+            "planner_unverified": "The planner could not verify the files in its plan.",
+            "builder_no_pr": "The builder did not produce a verifiable committed PR.",
+            "builder_no_action": "The builder made no tool calls after its retries.",
+        }
+        why = f"{details[reason]} This task is not done and is not retried automatically."
     elif reason == "no_review":
         why = (
-            "No PR was opened and no review was recorded, so nothing "
+            "No fresh matching review was recorded, so nothing "
             "shipped and this task is not done. It is not retried "
             "automatically. Re-queue it with a refined crew-task issue."
         )
     elif reason == "review_unavailable":
         why = (
-            "The sign-off ledger could not be read, so the review status "
+            "The sign-off ledger or current PR could not be verified, so the review status "
             "is unknown and this task is not marked done. Check the ledger "
             "and any PR from this run before re-queuing the task."
         )

@@ -11,6 +11,7 @@ from crew.config import CrewConfig
 from crew.ledger import Ledger
 from test_sequential import FakeAgent, _text_response, _tool_response
 
+BRANCH = "crew/task-7"
 HEAD = "a" * 40
 NEW = "b" * 40
 REPO = tools.ALLOWED_REPO
@@ -29,6 +30,8 @@ def snapshot(head=HEAD, state="OPEN", *, armed=True):
 def ship_ledger(monkeypatch, tmp_path):
     ledger = Ledger(tmp_path / "ledger.jsonl")
     monkeypatch.setenv("CREW_LEDGER_PATH", str(ledger.path))
+    # Individual shipping tests provide their own GitHub responses for arming.
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
     ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
     return ledger
 
@@ -63,10 +66,11 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
             data = [[]]
         return Mock(returncode=0, communicate=Mock(return_value=(json.dumps(data).encode(), b"")))
 
-    monkeypatch.setattr(flow, "_task_pr", Mock(return_value=42))
     monkeypatch.setattr(tools.subprocess, "Popen", gh)
     monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock())
-    ship = flow._ship_task(CONFIG, {}, None, [], ship_ledger, 0)
+    config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
+    review = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
+    ship = flow._ship_task(config, {}, None, [], review)
     if failure:
         with pytest.raises(RuntimeError, match=failure):
             asyncio.run(ship)
@@ -118,15 +122,17 @@ def test_ship_repairs_preflight_blocker_before_first_enable(monkeypatch, ship_le
         ship_ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=NEW)
         return _text_response("Reviewed PR #42 again")
 
-    monkeypatch.setattr(flow, "_task_pr", task_pr := Mock(return_value=42))
+    monkeypatch.setattr(flow, "_verify_builder_pr", verify := Mock(return_value=tools.TaskPR(BRANCH, 42, NEW)))
     monkeypatch.setattr(tools, "_run", gh)
     monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
     roles = {"builder": Mock(run=repair), "reviewer": Mock(run=review)}
-    result = asyncio.run(flow._ship_task(CONFIG, roles, object(), [], ship_ledger, 0))
+    config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
+    attempt = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
+    result = asyncio.run(flow._ship_task(config, roles, object(), [], attempt))
     assert "GitHub confirmed PR #42 merged" in result
     assert events == ["scan old", "repair", "review", "scan new", "enable"]
-    assert task_pr.call_count == 2
-    watch.assert_awaited_once_with(CONFIG, 42, "PR_node", NEW)
+    verify.assert_called_once_with(REPO, BRANCH)
+    watch.assert_awaited_once_with(config, 42, "PR_node", NEW)
 
 
 def test_watch_polls_then_disarms_on_failed_ci_or_bot_finding(monkeypatch):
@@ -175,7 +181,6 @@ def test_watch_disarms_when_cancelled(monkeypatch):
 
 @pytest.mark.parametrize("second_blocker", [False, True])
 def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_ledger, second_blocker):
-    monkeypatch.setattr(flow, "_task_pr", Mock(return_value=42))
     monkeypatch.setattr(tools, "_armable_pr", Mock(side_effect=[snapshot(armed=False), snapshot(NEW, armed=False)]))
     monkeypatch.setattr(tools, "_ship_findings", Mock(return_value=[]))
     monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
@@ -190,7 +195,10 @@ def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_l
     builder = FakeAgent([_tool_response("updated PR #42")], name="builder")
     roles = {"builder": builder, "reviewer": Mock(run=review)}
     session = builder.create_session()
-    ship = flow._ship_task(CONFIG, roles, session, [], ship_ledger, 0)
+    config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
+    attempt = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
+    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=tools.TaskPR(BRANCH, 42, NEW)))
+    ship = flow._ship_task(config, roles, session, [], attempt)
     if second_blocker:
         with pytest.raises(RuntimeError, match="after one repair"):
             asyncio.run(ship)
@@ -202,6 +210,8 @@ def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_l
 
 
 def test_unmarked_task_cannot_ship_via_body_or_agent_output(monkeypatch):
+    monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo, branch: tools.TaskPR(branch, 42, HEAD))
     monkeypatch.setattr(flow, "_ship_task", ship := AsyncMock())
     roles = {name: FakeAgent([_text_response("[ship] PR #42")], name=name)
              for name in ("planner", "reviewer", "merger")}
@@ -211,6 +221,8 @@ def test_unmarked_task_cannot_ship_via_body_or_agent_output(monkeypatch):
 
 
 def test_explicit_ship_reports_confirmed_merge_without_merger_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo, branch: tools.TaskPR(branch, 42, HEAD))
     config = CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"), deadline_iso=CONFIG.deadline_iso)
     ship = AsyncMock(return_value="GitHub confirmed PR #42 merged at approved head")
     monkeypatch.setattr(flow, "_ship_task", ship)
@@ -224,7 +236,6 @@ def test_explicit_ship_reports_confirmed_merge_without_merger_model(monkeypatch,
 
 
 def test_issue_task_rejection_does_not_arm_shipping(monkeypatch, ship_ledger):
-    monkeypatch.setattr(flow, "_task_pr", Mock(return_value=42))
     monkeypatch.setattr(tools, "_armable_pr", preflight := Mock())
     monkeypatch.setattr(tools, "merge_pr", arm := Mock())
     ship_ledger.record(
@@ -232,7 +243,9 @@ def test_issue_task_rejection_does_not_arm_shipping(monkeypatch, ship_ledger):
         verdict="changes_requested", head_sha=HEAD,
     )
 
-    status = asyncio.run(flow._ship_task(CONFIG, {}, None, [], ship_ledger, 0, issue_number=7))
+    config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
+    attempt = flow.ReviewAttempt(BRANCH, 7, tools.TaskPR(BRANCH, 42, HEAD), before=1)
+    status = asyncio.run(flow._ship_task(config, {}, None, [], attempt))
 
     assert status == "PR #42 needs rework; the crew did not merge it."
     preflight.assert_not_called()

@@ -216,7 +216,7 @@ def test_module_helpers_round_trip(spend_mod):
 
 # --- wiring: tools and orchestration read the tracker -----------------
 
-def test_run_task_refuses_when_tracked_spend_over_line(spend_mod):
+def test_run_task_refuses_when_tracked_spend_over_line(spend_mod, monkeypatch):
     import asyncio
     from unittest import mock
 
@@ -242,6 +242,9 @@ def test_run_task_refuses_when_tracked_spend_over_line(spend_mod):
         agent = mock.MagicMock()
         agent.run = mock.AsyncMock(return_value=_resp("done"))
         roles[name] = agent
+    monkeypatch.setattr(orch_mod, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(orch_mod, "count_tool_calls", lambda response: 1)
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     # Under the line: runs.
     outputs = asyncio.run(orch_mod.run_task(roles, "do it", config))
     assert [str(o) for o in outputs] == ["done"] * 4
@@ -308,10 +311,16 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     assert checkpoint["usd"] == pytest.approx(total)
     spend_mod.check_task_cost()  # no failed attempt state leaked
 
-    async def next_workflow(roles, task, config):
+    async def next_workflow(roles, task, config, **kwargs):
         spend_mod.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
         spend_mod.check_task_cost()
-        ledger.record("review_sign_off", pr_number=1, verdict="approved")
+        from crew.tools import TaskPR
+
+        review = kwargs["review"]
+        review.target = TaskPR(review.branch, 1, "a" * 40)
+        review.before = len(ledger.sign_offs(1))
+        monkeypatch.setattr(TaskPR, "verify", lambda *args, **kwargs: None)
+        ledger.record("review_sign_off", pr_number=1, verdict="approved", head_sha="a" * 40)
         return ["done"]
 
     monkeypatch.setattr(main, "run_task", next_workflow)
@@ -325,7 +334,7 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     main, ledger = task_runner
     cancelled = []
 
-    async def pending(*args):
+    async def pending(*args, **kwargs):
         try:
             await asyncio.Future()
         except asyncio.CancelledError:
@@ -341,9 +350,15 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     assert ledger.entries()[-1]["event"] == "spend"
     assert spend_mod.remaining_task_seconds() is None
 
-    async def next_workflow(*args):
+    async def next_workflow(*args, **kwargs):
         assert spend_mod.remaining_task_seconds() > 0
-        ledger.record("review_sign_off", pr_number=1, verdict="approved")
+        from crew.tools import TaskPR
+
+        review = kwargs["review"]
+        review.target = TaskPR(review.branch, 1, "a" * 40)
+        review.before = len(ledger.sign_offs(1))
+        monkeypatch.setattr(TaskPR, "verify", lambda *args, **kwargs: None)
+        ledger.record("review_sign_off", pr_number=1, verdict="approved", head_sha="a" * 40)
         return ["done"]
 
     monkeypatch.setattr(main, "run_task", next_workflow)
