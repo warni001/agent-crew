@@ -538,6 +538,8 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", PROJECT_ENDPOINT)
     monkeypatch.setenv("KEY_VAULT_URL", "https://kv-example.vault.azure.net/")
     monkeypatch.setenv("CREW_LEDGER_PATH", path)
+    monkeypatch.delenv("CREW_LEDGER_BLOB_URL", raising=False)
+    done = mock.Mock(return_value="https://example/1")
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     # One-shot runs have no issue number: the branch is the task hash.
     monkeypatch.setattr(
@@ -545,8 +547,11 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     )
     run_task = _run_task_recording_sign_off(ledger_mod, path, ["done"])
     monkeypatch.setattr(main_mod, "run_task", run_task)
-    monkeypatch.setattr(main_mod, "report_done", lambda *a, **k: "https://example/1")
+    monkeypatch.setattr(main_mod, "report_done", done)
     assert main_mod.main(["do the thing"]) == 0
+    done.assert_called_once()
+    task_events = [e["event"] for e in ledger_mod.Ledger(path).entries() if e["event"].startswith("task_")]
+    assert task_events == ["task_started", "task_finished"]
     run_task.assert_awaited_once()
     assert run_task.await_args.args[1].startswith(
         "do the thing\n\nWork on branch: crew/task-"

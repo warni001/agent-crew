@@ -7,6 +7,12 @@ $0.09 cached / $4.95 out. All usage is faked; no network.
 
 from __future__ import annotations
 
+import os
+import shlex
+import subprocess
+import sys
+from unittest.mock import Mock
+
 import pytest
 
 from conftest import require_crew
@@ -259,14 +265,22 @@ def task_runner(tmp_path, monkeypatch):
     main = require_crew("__main__")
     ledger = main.Ledger(tmp_path / "ledger.jsonl")
     monkeypatch.setattr(main, "ensure_task_branch", lambda branch, ledger_path: branch)
-    monkeypatch.setattr(main, "report_done", lambda *args: None)
+    monkeypatch.setattr(main, "report_done", Mock(return_value="https://example/done"))
     return main, ledger
+
+
+def _approve_attempt(review, ledger, monkeypatch):
+    from crew.tools import TaskPR
+
+    head = "a" * 40
+    review.target = TaskPR(review.branch, 1, head)
+    review.before = len(ledger.sign_offs(1))
+    monkeypatch.setattr(TaskPR, "verify", Mock())
+    ledger.record("review_sign_off", pr_number=1, verdict="approved", head_sha=head)
 
 
 @pytest.mark.parametrize("followup_tokens", [200_000, 250_000])
 def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mod, followup_tokens):
-    from unittest.mock import Mock
-
     from agent_framework import Agent, ChatResponse, Content, Message, tool
     from agent_framework_openai import RawOpenAIChatClient
 
@@ -311,20 +325,16 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     assert checkpoint["usd"] == pytest.approx(total)
     spend_mod.check_task_cost()  # no failed attempt state leaked
 
-    async def next_workflow(roles, task, config, **kwargs):
+    async def next_workflow(roles, task, config, *, review):
         spend_mod.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
         spend_mod.check_task_cost()
-        from crew.tools import TaskPR
-
-        review = kwargs["review"]
-        review.target = TaskPR(review.branch, 1, "a" * 40)
-        review.before = len(ledger.sign_offs(1))
-        monkeypatch.setattr(TaskPR, "verify", lambda *args, **kwargs: None)
-        ledger.record("review_sign_off", pr_number=1, verdict="approved", head_sha="a" * 40)
+        _approve_attempt(review, ledger, monkeypatch)
         return ["done"]
 
+    main.report_done.assert_not_called()
     monkeypatch.setattr(main, "run_task", next_workflow)
     assert main.run_one_task(config, ledger, "next task") == 0
+    main.report_done.assert_called_once()
     assert ledger.entries()[-1]["usd"] == pytest.approx(total + 1)
 
 
@@ -350,19 +360,15 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     assert ledger.entries()[-1]["event"] == "spend"
     assert spend_mod.remaining_task_seconds() is None
 
-    async def next_workflow(*args, **kwargs):
+    async def next_workflow(*args, review):
         assert spend_mod.remaining_task_seconds() > 0
-        from crew.tools import TaskPR
-
-        review = kwargs["review"]
-        review.target = TaskPR(review.branch, 1, "a" * 40)
-        review.before = len(ledger.sign_offs(1))
-        monkeypatch.setattr(TaskPR, "verify", lambda *args, **kwargs: None)
-        ledger.record("review_sign_off", pr_number=1, verdict="approved", head_sha="a" * 40)
+        _approve_attempt(review, ledger, monkeypatch)
         return ["done"]
 
+    main.report_done.assert_not_called()
     monkeypatch.setattr(main, "run_task", next_workflow)
     assert main.run_one_task(config, ledger, "next task") == 0
+    main.report_done.assert_called_once()
 
 
 def test_task_deadline_bounds_branch_subprocess(task_runner, monkeypatch, spend_mod):
@@ -438,3 +444,76 @@ def test_command_timeout_kills_descendant_after_leader_exits(tmp_path):
                 os.killpg(int(pids.read_text().split()[0]), tools.signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def _fake_gh(directory):
+    reached = directory / "fake-gh-reached"
+    executable = directory / "gh"
+    executable.write_text(f"#!/bin/sh\n: > {shlex.quote(str(reached))}\nexit 42\n")
+    executable.chmod(0o700)
+    return executable, reached
+
+
+@pytest.mark.parametrize("launcher", ["tool", "pytest", "python -m pytest"])
+def test_pytest_launcher_blocks_gh_even_when_exit_is_ignored(tmp_path, monkeypatch, launcher):
+    tools = require_crew("tools")
+    tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+              "GITHUB_ENTERPRISE_TOKEN", "REVIEWER_GITHUB_TOKEN")
+    for name in tokens:
+        monkeypatch.setenv(name, "offline-placeholder")
+    inherited_config = tmp_path / "inherited-config"
+    inherited_config.mkdir()
+    (inherited_config / "hosts.yml").write_text("offline-placeholder")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(inherited_config))
+    _, reached = _fake_gh(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    parent_path = os.environ["PATH"]
+
+    # Use the launcher's PATH stub, not the suite's Popen fixture.
+    probe = tmp_path / "test_probe.py"
+    completed = tmp_path / "probe-completed"
+    probe.write_text(
+        "import os, subprocess\nfrom pathlib import Path\n"
+        "def test_probe():\n"
+        f"    assert all(name not in os.environ for name in {tokens!r})\n"
+        "    config = Path(os.environ['GH_CONFIG_DIR'])\n"
+        f"    assert config != Path({str(inherited_config)!r})\n"
+        "    assert config.is_dir() and not list(config.iterdir())\n"
+        "    subprocess.run(['gh', '--version'], check=False)\n"
+        f"    Path({str(completed)!r}).touch()\n"
+    )
+    args = f"--noconftest {shlex.quote(str(probe))}"
+    with pytest.raises(RuntimeError, match="pytest attempted to launch gh"):
+        if launcher == "tool":
+            tools.run_pytest(args)
+        else:
+            tools.run_shell(f"{launcher} {args}")
+    assert completed.exists()
+    assert not reached.exists()
+    assert all(os.environ[name] == "offline-placeholder" for name in tokens)
+    assert os.environ["GH_CONFIG_DIR"] == str(inherited_config)
+    assert os.environ["PATH"] == parent_path
+
+
+def test_offline_guard_fails_teardown_on_caught_gh_attempts(tmp_path, repo_root):
+    gh, reached = _fake_gh(tmp_path)
+    (tmp_path / "conftest.py").write_bytes((repo_root / "tests/conftest.py").read_bytes())
+    (tmp_path / "test_probe.py").write_text(
+        "import subprocess\n"
+        "def test_probe():\n"
+        "    for launch in (subprocess.Popen, subprocess.run):\n"
+        f"        for command in ('gh', {str(gh)!r}):\n"
+        "            try:\n"
+        "                launch([command, '--version'])\n"
+        "            except RuntimeError:\n"
+        "                pass\n"
+    )
+    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "test_probe.py"],
+        cwd=tmp_path, env=env, check=False, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1
+    assert "4 unmocked gh subprocess attempt(s) blocked" in result.stdout
+    assert "1 passed, 1 error" in result.stdout
+    assert not reached.exists()

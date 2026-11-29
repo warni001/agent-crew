@@ -24,6 +24,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -71,6 +72,7 @@ def _run(
     *,
     raw_stdout: bool = False,
     review_token: str = "",
+    env: dict[str, str] | None = None,
 ) -> str:
     """Run a command (no shell), raise on failure.
 
@@ -86,7 +88,7 @@ def _run(
     are decoded by hand below.
     """
     remaining_task_seconds()  # Don't start a child for an expired task.
-    env = _child_env()
+    env = _child_env() if env is None else env.copy()
     if review_token:
         env["GH_TOKEN"] = review_token
         env["GH_HOST"] = "github.com"
@@ -689,10 +691,43 @@ def write_file(path: str, content: str) -> str:
     return f"wrote {path} ({len(content)} bytes)"
 
 
+def _run_offline_pytest(cmd: list[str]) -> str:
+    """Contain accidental gh calls from pytest and its descendants."""
+    # shortcut: this catches accidental gh use, not arbitrary network
+    # access; use OS isolation before running untrusted tests.
+    with tempfile.TemporaryDirectory(prefix="crew-pytest-") as directory:
+        root = Path(directory).resolve()
+        config = root / "config"
+        config.mkdir()
+        attempted = root / "gh-attempted"
+        stub = root / "gh"
+        stub.write_text(
+            f"#!/bin/sh\n: > {shlex.quote(str(attempted))}\n"
+            "echo 'gh is disabled in offline crew tests' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        env = _child_env()
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            env.pop(key, None)
+        env["GH_CONFIG_DIR"] = str(config)
+        env["GH_PROMPT_DISABLED"] = "1"
+        env["PATH"] = str(root) + os.pathsep + env.get("PATH", os.defpath)
+        try:
+            result = _run(cmd, timeout=300, env=env)
+        except _CommandFailed as exc:
+            if attempted.exists():
+                raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests") from exc
+            raise
+        if attempted.exists():
+            raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests")
+        return result
+
+
 def run_pytest(extra_args: str = "") -> str:
     """Run the repo test suite. Returns pytest output; raises on failure."""
     cmd = [sys.executable, "-m", "pytest", "-q", *shlex.split(extra_args)]
-    return _run(cmd, timeout=300)
+    return _run_offline_pytest(cmd)
 
 
 def run_shell(command: str) -> str:
@@ -716,7 +751,10 @@ def run_shell(command: str) -> str:
             "refusing command outside the allowlist "
             f"(git/pytest/compileall/ls/cat/pwd): {command!r}"
         )
-    return _run(shlex.split(command), timeout=300)
+    cmd = shlex.split(command)
+    if cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"]:
+        return _run_offline_pytest(cmd)
+    return _run(cmd, timeout=300)
 
 
 # Framework wrappers. Plain functions above stay directly callable (and

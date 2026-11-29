@@ -18,6 +18,8 @@ Offline rules for the whole suite:
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -119,6 +121,30 @@ def require_crew(name: str):
         return importlib.import_module(f"crew.{name}")
     except ModuleNotFoundError as exc:
         pytest.skip(f"blocked: crew.{name} not merged yet ({exc.name})")
+
+
+@pytest.fixture(autouse=True)
+def no_unmocked_gh(monkeypatch):
+    """Block both subprocess.run and direct Popen before either launches gh."""
+    attempts = 0
+
+    class OfflinePopen(subprocess.Popen):
+        def __init__(self, args, *positional, **kwargs):
+            nonlocal attempts
+            executable = kwargs.get("executable", positional[1] if len(positional) > 1 else None)
+            if executable is None:
+                executable = args[0] if isinstance(args, (list, tuple)) and args else args
+            if isinstance(executable, (str, bytes, os.PathLike)) and (
+                os.path.basename(os.fsdecode(executable)).lower() in {"gh", "gh.exe"}
+            ):
+                attempts += 1
+                raise RuntimeError("unmocked gh subprocess blocked by offline test guard")
+            super().__init__(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", OfflinePopen)
+    yield
+    # Settlement can catch the immediate error; still fail the test.
+    assert not attempts, f"{attempts} unmocked gh subprocess attempt(s) blocked"
 
 
 @pytest.fixture
