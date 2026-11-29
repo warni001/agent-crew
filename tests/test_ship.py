@@ -21,9 +21,9 @@ CLEAN = "Pull request is in clean status"
 
 def snapshot(head=HEAD, state="OPEN", *, armed=True):
     return dict(id="PR_node", headRefOid=head, state=state, baseRefName="main",
-                isCrossRepository=False, isDraft=False,
+                isCrossRepository=False, isDraft=False, mergeable="MERGEABLE",
                 autoMergeRequest={} if state == "OPEN" and armed else None,
-                statusCheckRollup=[])
+                statusCheckRollup=[dict(name="test", status="COMPLETED", conclusion="SUCCESS")])
 
 
 @pytest.fixture
@@ -94,9 +94,12 @@ def test_ship_repairs_preflight_blocker_before_first_enable(monkeypatch, ship_le
 
     def gh(cmd, **kwargs):
         if cmd[:4] == ["gh", "pr", "view", "42"]:
+            if cmd[-1] == "headRefOid,state,autoMergeRequest,mergeable,statusCheckRollup":
+                assert head == NEW and events == ["scan old", "repair"]
+                events.append("CI green")
             return json.dumps(old if head == HEAD else new)
         if cmd[:3] == ["gh", "api", "graphql"]:
-            assert events == ["scan old", "repair", "review", "scan new"]
+            assert events == ["scan old", "repair", "CI green", "review", "scan new"]
             assert any("enablePullRequestAutoMerge" in arg and "expectedHeadOid: $head" in arg for arg in cmd)
             assert f"head={NEW}" in cmd
             events.append("enable")
@@ -130,15 +133,19 @@ def test_ship_repairs_preflight_blocker_before_first_enable(monkeypatch, ship_le
     attempt = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
     result = asyncio.run(flow._ship_task(config, roles, object(), [], attempt))
     assert "GitHub confirmed PR #42 merged" in result
-    assert events == ["scan old", "repair", "review", "scan new", "enable"]
+    assert events == ["scan old", "repair", "CI green", "review", "scan new", "enable"]
     verify.assert_called_once_with(REPO, BRANCH)
-    watch.assert_awaited_once_with(config, 42, "PR_node", NEW)
+    watch.assert_awaited_once_with(config, 42, "PR_node", NEW, review=attempt)
 
 
-def test_watch_polls_then_disarms_on_failed_ci_or_bot_finding(monkeypatch):
+@pytest.mark.parametrize("conflict", [False, True])
+def test_watch_polls_then_disarms_on_blockers(monkeypatch, conflict):
     pending = snapshot()
     blocked = snapshot()
-    blocked["statusCheckRollup"] = [dict(name="test", status="COMPLETED", conclusion="FAILURE")]
+    if conflict:
+        blocked["mergeable"] = "CONFLICTING"
+    else:
+        blocked["statusCheckRollup"] = [dict(name="test", status="COMPLETED", conclusion="FAILURE")]
     monkeypatch.setattr(tools, "_pr_view", Mock(side_effect=[pending, blocked]))
     monkeypatch.setattr(tools, "_auto_merge", disarm := Mock())
     monkeypatch.setattr(flow.asyncio, "sleep", sleep := AsyncMock())
@@ -157,7 +164,7 @@ def test_watch_polls_then_disarms_on_failed_ci_or_bot_finding(monkeypatch):
     sleep.assert_awaited_once_with(300)
     disarm.assert_called_once_with(REPO, "PR_node")
     assert len(calls) == 6
-    assert findings[0].startswith("CI FAILURE: test")
+    assert findings[0] == ("Merge conflict with main" if conflict else "CI FAILURE: test")
     assert len(findings) == 2 and "fix this" in findings[1]
 
 
@@ -187,6 +194,8 @@ def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_l
     monkeypatch.setattr(flow, "_watch_auto_merge", AsyncMock(
         side_effect=[["High: fix this"], ["still broken"] if second_blocker else []],
     ))
+
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=snapshot(NEW, armed=False)))
 
     async def review(**kw):
         ship_ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=NEW)
@@ -250,3 +259,90 @@ def test_issue_task_rejection_does_not_arm_shipping(monkeypatch, ship_ledger):
     assert status == "PR #42 needs rework; the crew did not merge it."
     preflight.assert_not_called()
     arm.assert_not_called()
+
+
+@pytest.mark.parametrize("end", ["green", "red", "timeout", "cost"])
+def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, end):
+    from crew import __main__ as main, spend
+
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso,
+                        task_time_limit_minutes=0.005 if end == "timeout" else 59)
+    pending = dict(snapshot(armed=False), mergeable="UNKNOWN", statusCheckRollup=[])
+    failure = dict(snapshot(armed=False), statusCheckRollup=[
+        dict(context="test", state="FAILURE", targetUrl="https://example.test/run/1"),
+    ])
+    queued = dict(snapshot(NEW, armed=False), statusCheckRollup=[dict(name="test", status="QUEUED")])
+    last = (snapshot(NEW, armed=False) if end == "green" else
+            dict(failure, headRefOid=NEW, statusCheckRollup=[
+                dict(name="test", conclusion="FAILURE", detailsUrl="https://example.test/run/2"),
+            ]))
+    snapshots = iter([pending, failure, queued, last])
+    observed = []
+
+    def gh(cmd, *, raw_stdout):
+        assert raw_stdout and cmd[:4] == ["gh", "pr", "view", "42"]
+        pr = next(snapshots)
+        observed.append(pr)
+        return json.dumps(pr)
+
+    async def sleep(seconds):
+        if end == "timeout" and observed[-1] is queued:
+            await asyncio.Future()  # Cancelled by the real attempt timeout.
+
+    builder = FakeAgent([_tool_response("pushed PR #42"), _tool_response("fixed PR #42")])
+    if end == "cost":
+        reply = builder.run
+
+        async def run_builder(*args, **kwargs):
+            # The initial build and repair each cost $2; they share the $3 cap.
+            spend.record_usage("gpt-6-2-sol", {"output_token_count": 200_000})
+            return await reply(*args, **kwargs)
+
+        builder.run = run_builder
+
+    async def approve(messages, *, session):
+        assert observed == [pending, failure, queued, last]
+        assert NEW in messages[-1].text
+        ledger.record("review_sign_off", issue_number=7, pr_number=42, verdict="approved", head_sha=NEW)
+        return _text_response("approved")
+
+    roles = {"planner": FakeAgent([_text_response("plan")]), "builder": builder,
+             "reviewer": Mock(run=AsyncMock(side_effect=approve)),
+             "merger": FakeAgent([_text_response("left open")])}
+    monkeypatch.setattr(main, "ensure_task_branch", lambda *args: BRANCH)
+    monkeypatch.setattr(main, "build_roles", lambda config: roles)
+    monkeypatch.setattr(main, "close_task_issue", Mock())
+    monkeypatch.setattr(main, "tag_task_stalled", Mock())
+    monkeypatch.setattr(main, "report_done", done := Mock())
+    monkeypatch.setattr(main, "report_stalled", stalled := Mock())
+    monkeypatch.setattr(flow, "spent_usd", lambda: 0)
+    monkeypatch.setattr(spend, "TRACKER", spend.SpendTracker())
+    monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(side_effect=[
+        tools.TaskPR(BRANCH, 42, HEAD), tools.TaskPR(BRANCH, 42, NEW),
+    ]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(tools, "_run", gh)
+    monkeypatch.setattr(flow.asyncio, "sleep", sleep)
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock())
+
+    assert main.run_one_task(config, ledger, "Prepare a PR", issue_number=7) == (end != "green")
+    assert len(builder.calls) == 2 and builder.sessions[0] is builder.sessions[1]
+    assert "CI FAILURE: test https://example.test/run/1" in builder.calls[1][0].text
+    arm.assert_not_called()
+    if end == "green":
+        done.assert_called_once()
+        stalled.assert_not_called()
+        return
+    done.assert_not_called()
+    roles["reviewer"].run.assert_not_awaited()
+    reason, detail = {
+        "red": ("pr_blocked", "https://example.test/run/2"),
+        "timeout": ("task_time_limit", "CI QUEUED: test"),
+        "cost": ("task_cost_limit", "https://example.test/run/1"),
+    }[end]
+    assert ledger.entries()[-2]["event"] == "task_stalled"
+    assert stalled.call_args.kwargs["reason"] == reason
+    summary = stalled.call_args.args[2]
+    assert detail in summary and f"PR #42 at {HEAD if end == 'cost' else NEW}" in summary

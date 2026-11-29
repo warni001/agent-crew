@@ -275,7 +275,11 @@ def _run_one_task(
     except TaskStalled as exc:
         stall, outputs = exc, exc.outputs
     except Exception as exc:  # noqa: BLE001 - settle after checking for a matching rejection
-        failure = exc
+        if review is not None and review.delivery_status:
+            reason = exc.reason if isinstance(exc, TaskLimitExceeded) else "pr_blocked"
+            stall, outputs = review.delivery_stall(reason, exc), review.outputs
+        else:
+            failure = exc
 
     latest = None if stall is not None and stall.reason == "review_unavailable" else {}
     if review is not None and stall is None:

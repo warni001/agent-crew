@@ -410,19 +410,12 @@ def ensure_task_branch(branch: str, ledger_path: str = "crew-ledger.jsonl") -> s
 
 
 def pr_checks(repo: str, pr_number: int) -> str:
-    """Report GitHub CI check status for a pull request, with its head SHA.
-
-    Returns JSON with the PR head SHA and each check's name, status,
-    and conclusion, so the caller can confirm CI is green on the exact
-    head SHA before merging. `gh` is not in run_shell's allowlist,
-    so this check cannot be done with run_shell — it needs a tool.
-    """
-    _check_repo(repo)
-    return _run([
-        "gh", "pr", "view", str(pr_number), "--repo", repo,
-        "--json", "headRefOid,statusCheckRollup",
-        "--jq", "{head: .headRefOid, checks: [(.statusCheckRollup // [])[] | {name: .name, status: .status, conclusion: .conclusion}]}",
-    ])
+    """Report the PR head, mergeability, and CI checks with diagnostic URLs."""
+    pr = _pr_view(repo, pr_number, "headRefOid,mergeable,statusCheckRollup")
+    return json.dumps({
+        "head": pr["headRefOid"], "mergeable": pr["mergeable"],
+        "checks": [_check_status(check) for check in pr["statusCheckRollup"] or []],
+    })
 
 
 def _pr_view(repo: str, pr_number: int, fields: str) -> dict:
@@ -633,7 +626,7 @@ def _auto_merge(repo: str, pr_id: str, head: str | None = None) -> None:
 
 def _armable_pr(repo: str, pr_number: int, head: str) -> dict:
     pr = _pr_view(repo, pr_number, "id,headRefOid,state,baseRefName,isCrossRepository,isDraft,"
-                  "autoMergeRequest,statusCheckRollup")
+                  "autoMergeRequest,mergeable,statusCheckRollup")
     if pr["headRefOid"] != head:
         raise RuntimeError("PR head moved since approval; review the new head")
     if pr["state"] != "OPEN" or pr["baseRefName"] != "main" or pr["isCrossRepository"] or pr["isDraft"]:
@@ -660,16 +653,42 @@ _SEVERITY = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _FAILED_CHECKS = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
+_PASSED_CHECKS = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+
+
+def _check_status(check: dict) -> dict:
+    return {
+        "name": check.get("name") or check.get("context") or "unnamed check",
+        "status": check.get("status"),
+        "conclusion": check.get("conclusion"),
+        "state": check.get("state"),
+        "url": check.get("detailsUrl") or check.get("targetUrl") or "",
+    }
+
+
+def _pr_check_state(pr: dict) -> tuple[list[str], list[str]]:
+    """Separate actionable failures from checks that are not green yet."""
+    blockers, waiting = [], []
+    if pr["mergeable"] == "CONFLICTING":
+        blockers.append("Merge conflict with main")
+    elif pr["mergeable"] != "MERGEABLE":
+        waiting.append("GitHub has not confirmed mergeability")
+    checks = pr["statusCheckRollup"] or []
+    if not checks:
+        waiting.append("No CI checks reported yet")
+    for raw in checks:
+        check = _check_status(raw)
+        outcome = check["conclusion"] or check["state"]
+        label = f"{check['name']} {check['url']}".rstrip()
+        if outcome in _FAILED_CHECKS:
+            blockers.append(f"CI {outcome}: {label}")
+        elif outcome not in _PASSED_CHECKS or check["status"] not in (None, "COMPLETED"):
+            waiting.append(f"CI {check['status'] or outcome or 'pending'}: {label}")
+    return blockers, waiting
 
 
 def _ship_findings(repo: str, pr_number: int, pr: dict) -> list[str]:
-    findings = []
-    for check in pr["statusCheckRollup"]:
-        outcome = check.get("conclusion") or check.get("state")
-        if outcome in _FAILED_CHECKS:
-            name = check.get("name") or check.get("context")
-            url = check.get("detailsUrl") or check.get("targetUrl") or ""
-            findings.append(f"CI {outcome}: {name} {url}")
+    findings, _ = _pr_check_state(pr)
     # shortcut: severity is text-based; use required bot checks when findings
     # must block merge. gh pr view omits inline review comments. Read all three
     # REST collections and use GitHub's account type, not a display name.
