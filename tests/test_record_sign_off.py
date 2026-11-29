@@ -97,6 +97,50 @@ def test_failed_review_does_not_record_or_leak_output(monkeypatch, review_env, c
     popen.assert_called_once()
 
 
+@pytest.mark.parametrize("verdict", ["approved", "changes_requested"])
+def test_workflow_review_requires_a_fresh_successful_diff_read(monkeypatch, review_env, verdict):
+    target = tools.TaskPR("crew/task-42", 42, HEAD)
+    pr = dict(title="Fix", body="Details", baseRefOid="b" * 40, headRefOid=HEAD,
+              state="OPEN", isDraft=False, headRefName=target.branch, baseRefName="main",
+              isCrossRepository=False)
+    monkeypatch.setattr(tools, "_pr_view", view := Mock(return_value=pr))
+    monkeypatch.setattr(tools, "_run", run := Mock(return_value="x" * (tools._READ_MAX_OUTPUT + 1)))
+
+    with tools.review_task_issue(42, target):
+        with pytest.raises(RuntimeError, match="complete read_pr"):
+            tools.record_sign_off(42, verdict, HEAD)
+        with pytest.raises(RuntimeError, match="verified task PR"):
+            tools.read_pr(tools.ALLOWED_REPO, 43)
+        view.assert_not_called()
+        pr["headRefOid"] = "c" * 40
+        with pytest.raises(RuntimeError, match="head moved"):
+            tools.read_pr(tools.ALLOWED_REPO, 42)
+        run.assert_not_called()
+        pr["headRefOid"] = HEAD
+        with pytest.raises(RuntimeError, match="too large"):
+            tools.read_pr(tools.ALLOWED_REPO, 42)
+        with pytest.raises(RuntimeError, match="complete read_pr"):
+            tools.record_sign_off(42, verdict, HEAD)
+        run.assert_called_once()
+        assert review_env.sign_offs(42) == []
+
+        run.return_value = "diff --git a/file b/file"
+        assert run.return_value in tools.read_pr(tools.ALLOWED_REPO, 42)
+        assert run.call_args.args[0][-1] == f"repos/{tools.ALLOWED_REPO}/compare/{'b' * 40}...{HEAD}"
+        tools.record_sign_off(42, verdict, HEAD)
+        assert f"commit_id={HEAD}" in run.call_args.args[0]
+
+    [entry] = review_env.sign_offs(42)
+    assert entry["issue_number"] == 42
+    assert entry["verdict"] == verdict
+    run.reset_mock()
+    with tools.review_task_issue(42, target):
+        with pytest.raises(RuntimeError, match="complete read_pr"):
+            tools.record_sign_off(42, verdict, HEAD)
+    run.assert_not_called()
+    assert review_env.sign_offs(42) == [entry]
+
+
 def test_moved_head_refuses_review(monkeypatch, review_env):
     monkeypatch.setattr(tools, "_pr_view", lambda *a: {"headRefOid": "b" * 40})
     run = Mock()

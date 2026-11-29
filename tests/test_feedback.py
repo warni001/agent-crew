@@ -410,8 +410,12 @@ def test_requeue_preserves_issue_after_bound_review(feedback_mod, monkeypatch, t
         assert "REVIEWER_GITHUB_TOKEN" not in env
         if cmd[:3] == ["gh", "pr", "view"]:
             assert env["GH_TOKEN"] == "crew-fixture"
-            data = {"headRefOid": head, "headRefName": "crew/task-42",
+            data = {"headRefOid": head, "headRefName": "crew/task-42", "baseRefOid": "b" * 40,
+                    "title": "Fix the test", "body": "",
                     "state": "OPEN", "isCrossRepository": False, "baseRefName": "main"}
+        elif cmd[-1] == f"repos/{repo}/compare/{'b' * 40}...{head}":
+            assert env["GH_TOKEN"] == "crew-fixture"
+            return Mock(returncode=0, communicate=Mock(return_value=(b"diff --git a/test b/test", b"")))
         elif "POST" in cmd:
             assert env["GH_TOKEN"] == "reviewer-fixture"
             assert cmd[6] == f"repos/{repo}/pulls/7/reviews"
@@ -444,6 +448,7 @@ def test_requeue_preserves_issue_after_bound_review(feedback_mod, monkeypatch, t
             tools.record_sign_off(8, "changes_requested", head, notes)
         with pytest.raises(RuntimeError, match="verified task PR and head"):
             tools.record_sign_off(7, "changes_requested", "b" * 40, notes)
+        tools.read_pr(repo, 7)
         result = tools.record_sign_off(7, "changes_requested", head, notes)
     [review] = ledger.sign_offs(7)
     timestamp = review["ts"]
