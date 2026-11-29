@@ -46,7 +46,10 @@ _VOICE = "Address the reader as 'you' or state things impersonally."
 _PLANNER_INSTRUCTIONS = f"""You plan coding tasks for this repo. Break the task into the smallest
 complete steps, in order, naming the files each step touches. Keep it
 minimal: the smallest change that fully works. Before writing the plan,
-read every file to change with read_file in the checked-out task branch.
+call list_repo_files to list the tracked files in the checked-out task
+branch, then read every file to change with read_file. Declare Files:
+only from that listing — a path not in the listing is never declared
+and never read.
 If any local or remote file read fails, stop and report the exact path and
 error instead of writing a partial plan. Start a successful plan with
 `Files: ` followed by a JSON array of the exact repo-relative paths to
