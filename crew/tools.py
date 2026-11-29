@@ -436,13 +436,16 @@ def read_pr(repo: str, pr_number: int) -> str:
     return f"Head SHA: {head}\nTitle: {pr['title']}\n\n{pr['body'] or ''}\n\nDiff:\n{diff}"
 
 
-def open_pr(repo: str, title: str, body: str, head: str, base: str = "main") -> str:
-    """Open a pull request. Returns the PR URL. Call only after tests pass."""
+def open_pr(
+    repo: str, title: str, body: str, head: str, base: str = "main", draft: bool = True,
+) -> str:
+    """Open a draft pull request by default. Returns the PR URL. Call only after tests pass."""
     _check_repo(repo)
-    return _run(
-        ["gh", "pr", "create", "--repo", repo, "--head", head,
-         "--base", base, "--title", title, "--body", body]
-    )
+    cmd = ["gh", "pr", "create", "--repo", repo, "--head", head,
+           "--base", base, "--title", title, "--body", body]
+    if draft:
+        cmd.append("--draft")
+    return _run(cmd)
 
 
 def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
@@ -458,6 +461,7 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
 
     Verdict is 'approved' or 'changes_requested'. Requires the dedicated
     REVIEWER_GITHUB_TOKEN; never uses the crew token to post a review.
+    After recording approval, mark an open draft at the approved head ready.
     """
     if type(pr_number) is not int or pr_number <= 0:
         raise ValueError("expected a positive integer PR number")
@@ -486,7 +490,17 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
     entry = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")).record(
         "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
     )
-    return f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
+    result = f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
+    if verdict == "approved":
+        pr = _pr_view(ALLOWED_REPO, pr_number, "headRefOid,state,isDraft")
+        if pr["state"] == "OPEN" and pr["isDraft"]:
+            if pr["headRefOid"] != head_sha:
+                return f"{result}; not marked ready because the head moved; review the new head"
+            # shortcut: ready has no expected-head argument; use a server-side
+            # pin if GitHub adds one. Shipping still requires the approved head.
+            _run(["gh", "pr", "ready", str(pr_number), "--repo", ALLOWED_REPO])
+            result += "; marked ready for review"
+    return result
 
 
 def _approved_head(pr_number: int) -> str:

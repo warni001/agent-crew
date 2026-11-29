@@ -70,6 +70,7 @@ class CrewConfig:
     # orchestration (there is no manager agent); retained so the env
     # knob stays valid if a coordinating agent is added back.
     budget_limit_usd: float = 200.0
+    max_tasks_per_poll: int = 1
     task_cost_limit_usd: float = 3.0
     task_time_limit_minutes: float = 59.0
     # Manual starting offset: spend incurred before the tracker existed.
@@ -114,7 +115,12 @@ class CrewConfig:
         endpoint = env.get("FOUNDRY_PROJECT_ENDPOINT") or env.get(
             "FOUNDRY_GPT_ENDPOINT", ""
         )
+        try:
+            max_tasks_per_poll = int(env.get("CREW_MAX_TASKS_PER_POLL", str(cls.max_tasks_per_poll)))
+        except ValueError as exc:
+            raise ConfigError("CREW_MAX_TASKS_PER_POLL must be a positive integer") from exc
         return cls(
+            max_tasks_per_poll=max_tasks_per_poll,
             repo=env.get("CREW_REPO", ALLOWED_REPO),
             foundry_project_endpoint=endpoint,
             azure_openai_endpoint=env.get("AZURE_OPENAI_ENDPOINT", ""),
@@ -161,6 +167,8 @@ class CrewConfig:
             )
         if self.budget_limit_usd <= 0:
             problems.append("CREW_BUDGET_LIMIT_USD must be > 0")
+        if type(self.max_tasks_per_poll) is not int or self.max_tasks_per_poll <= 0:
+            problems.append("CREW_MAX_TASKS_PER_POLL must be a positive integer")
         for var, value in (
             ("CREW_TASK_COST_LIMIT_USD", self.task_cost_limit_usd),
             ("CREW_TASK_TIME_LIMIT_MINUTES", self.task_time_limit_minutes),

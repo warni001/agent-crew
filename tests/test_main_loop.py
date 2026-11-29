@@ -701,3 +701,45 @@ def test_next_task_issue_default_task_has_no_number(main_mod, config_mod, ledger
     monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
     picked = main_mod.next_task_issue(config, ledger)
     assert picked == {"task": main_mod.DEFAULT_TASK, "number": None}
+
+
+@pytest.mark.parametrize(("cap", "stop_after_first", "expected"), [
+    (None, False, [1]),
+    ("2", False, [1, 3]),
+    ("2", True, [1]),
+])
+def test_main_limits_task_starts_per_poll(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, cap, stop_after_first, expected,
+):
+    ledger = make_ledger(ledger_mod, tmp_path)
+    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", PROJECT_ENDPOINT)
+    if cap is None:
+        monkeypatch.delenv("CREW_MAX_TASKS_PER_POLL", raising=False)
+    else:
+        monkeypatch.setenv("CREW_MAX_TASKS_PER_POLL", cap)
+    monkeypatch.setattr(main_mod, "build_ledger", lambda config: ledger)
+    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    queued = [issue(1, "Oldest"), issue(2, "Oldest"), issue(3, "Next"), issue(4, "Later")]
+    listing = mock.Mock(return_value=queued)
+    monkeypatch.setattr(main_mod, "list_task_issues", listing)
+    started = []
+    slept = []
+
+    def run(config, ledger, task, *, issue_number):
+        started.append(issue_number)
+        ledger.record("task_failed", task=task)
+        return 1
+
+    def stop(*args):
+        return "test stop" if slept or (stop_after_first and started) else None
+
+    monkeypatch.setattr(main_mod, "run_one_task", run)
+    monkeypatch.setattr(main_mod, "stop_reason", stop)
+    monkeypatch.setattr(main_mod.time, "sleep", slept.append)
+    assert main_mod.main([]) == 0
+    assert started == expected
+    listing.assert_called_once()
+    assert bool(slept) is not stop_after_first
+    next_issue = main_mod.next_task_issue(make_config(config_mod), ledger)
+    assert next_issue["number"] == (4 if expected == [1, 3] else 3)

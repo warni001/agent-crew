@@ -205,12 +205,16 @@ platform (a separate private repo) — it arrives through an issue
 when v1 is ready.
 
 Tasks arrive as GitHub issues labelled `crew-task` in this repo; the
-crew polls for them every 60 seconds (`CREW_POLL_SECONDS` overrides
-the interval) and takes the oldest one it has not already finished
-or failed. A task that failed is not retried automatically — it needs
-a new issue to re-queue it.
+crew waits 60 seconds between polls (`CREW_POLL_SECONDS` overrides
+the interval). Set `CREW_MAX_TASKS_PER_POLL` to a positive integer
+(default `1`) to cap how many tasks start per poll. Tasks run sequentially,
+oldest eligible issue first after the initial self-build. Failed attempts
+count toward the cap and are not retried automatically. Excess tasks
+stay queued. This cap does not affect an explicit local task argument.
 
-A normal run prepares and reviews a PR, then leaves it open. To
+A normal run opens a draft PR and leaves it open. After a formal approval
+is posted and recorded, the crew marks the draft ready if its head still
+matches the approval. Changes requested do not mark a draft ready. To
 request shipping explicitly, start the task issue title (or the first
 line of the local task argument) with `[ship] `. The workflow arms
 GitHub auto-merge for the current task branch's PR and polls immediately

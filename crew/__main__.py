@@ -2,7 +2,7 @@
 
 With a task argument, runs that one task and exits (local runs). With
 no argument, runs the default self-build task first, then polls GitHub
-issues labelled `crew-task` for the next task, sleeping POLL_SECONDS
+issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
 between polls, until the credit/deadline stop rule fires. The loop
 never re-runs a task the ledger or a "[crew] Done:" issue says is
 finished, failed, or stalled — a stalled task hit the review gate
@@ -108,33 +108,38 @@ def _sign_offs_since(config: CrewConfig, before: int) -> list[dict] | None:
         return None
 
 
-def next_task_issue(config: CrewConfig, ledger: Ledger) -> dict | None:
-    """Pick the next task, with its issue number — or None when there
-    is nothing to do.
-
-    Returns {"task": str, "number": int | None}: the number is the
-    original `crew-task` issue, None for the default task, which has
-    no issue. The loop needs the number to close the original issue
-    when the task settles. Picking and skipping are exactly
-    next_task's; this only also returns the number.
-    """
+def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
+    """Snapshot up to limit distinct eligible tasks, oldest issue first after self-build."""
     log = logging.getLogger("crew")
     done = _settled_task_texts(ledger)
     try:
         done |= list_done_tasks(config.repo)
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not list done issues: %s", exc)
+    batch = []
     if DEFAULT_TASK not in done:
-        return {"task": DEFAULT_TASK, "number": None}
+        batch.append({"task": DEFAULT_TASK, "number": None})
+        done.add(DEFAULT_TASK)
+        if len(batch) == limit:
+            return batch
     try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not list task issues: %s", exc)
-        return None
+        return batch
     for issue in issues:
-        if issue["task"] not in done:
-            return {"task": issue["task"], "number": issue["number"]}
-    return None
+        task = issue["task"]
+        if task not in done:
+            batch.append({"task": task, "number": issue["number"]})
+            done.add(task)
+            if len(batch) == limit:
+                break
+    return batch
+
+
+def next_task_issue(config: CrewConfig, ledger: Ledger) -> dict | None:
+    """Pick the next eligible task and source issue number (None for self-build)."""
+    return next(iter(_poll_tasks(config, ledger, 1)), None)
 
 
 def next_task(config: CrewConfig, ledger: Ledger) -> str | None:
@@ -431,13 +436,17 @@ def main(argv: list[str] | None = None) -> int:
         if reason:
             log.info("stopping: %s", reason)
             return 0
-        picked = next_task_issue(config, ledger)
-        if picked is None:
+        batch = _poll_tasks(config, ledger, config.max_tasks_per_poll)
+        if not batch:
             log.info("no task queued, sleeping %ss", interval)
-            time.sleep(interval)
-            continue
-        log.info("picked up task: %s", picked["task"][:120])
-        run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
+        for picked in batch:
+            if reason := stop_reason(
+                spent_usd(), config.budget_limit_usd, config.deadline_iso
+            ):
+                log.info("stopping: %s", reason)
+                return 0
+            log.info("picked up task: %s", picked["task"][:120])
+            run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
         time.sleep(interval)
 
 
