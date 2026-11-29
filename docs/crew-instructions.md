@@ -212,15 +212,23 @@ oldest eligible issue first after the initial self-build. Failed attempts
 count toward the cap and are not retried automatically. Excess tasks
 stay queued. This cap does not affect an explicit local task argument.
 
-A normal run opens a draft PR and leaves it open. After a formal approval
-is posted and recorded, the crew marks the draft ready if its head still
-matches the approval. Changes requested do not mark a draft ready. To
-request shipping explicitly, start the task issue title (or the first
+A normal run opens a draft PR and watches CI and mergeability on the
+verified pushed commit before review. Empty or pending checks and unknown
+mergeability are not green. Failed checks or a conflict with `main` get one
+repair attempt on the same branch and PR, followed by checks on the new
+commit. After formal approval, the crew marks the draft ready if the head
+still matches the approval and leaves the PR open. Changes requested do not
+mark a draft ready. Checks and repair share the original attempt limits
+($3 and 59 minutes by default); unsuccessful repairs or limits reached
+while watching or repairing produce a stall report with the last PR status.
+
+To request shipping explicitly, start the task issue title (or the first
 line of the local task argument) with `[ship] `. The workflow arms
 GitHub auto-merge for the current task branch's PR and polls immediately
-and about every five minutes. It disarms on failed CI or Critical/High
-bot feedback, gives the builder one fix attempt on the same branch and
-PR, and requires a fresh approval before rearming. A moved head stops
+and about every five minutes. It checks for conflicts, failed CI or
+Critical/High bot feedback before arming and while armed, disarming on
+blockers. The same one-repair limit applies, with green checks and fresh
+approval required on the repaired head before rearming. A moved head stops
 shipping. Only GitHub-confirmed merge counts as shipped.
 
 The repository owner must enable `allow_auto_merge`; the crew does not
