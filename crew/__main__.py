@@ -28,10 +28,12 @@ from .feedback import (
     close_task_issue,
     list_done_tasks,
     list_task_issues,
+    reconcile_blocked_tasks,
     requeue_task_issue,
     report_done,
     report_stalled,
     tag_task_stalled,
+    task_issue_runnable,
 )
 from .blob_ledger import BlobLedger, build_ledger
 from .ledger import Ledger
@@ -103,6 +105,10 @@ def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
         if len(batch) == limit:
             return batch
     try:
+        reconcile_blocked_tasks(config.repo)
+    except Exception as exc:  # noqa: BLE001 - reconcile again next poll
+        log.warning("could not reconcile blocked tasks: %s", exc)
+    try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not list task issues: %s", exc)
@@ -110,6 +116,12 @@ def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
     for issue in issues:
         task = issue["task"]
         if task not in done:
+            try:
+                if not task_issue_runnable(config.repo, issue["number"], task):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - fail closed until next poll
+                log.warning("could not check task #%s: %s", issue["number"], exc)
+                continue
             batch.append({"task": task, "number": issue["number"]})
             done.add(task)
             if len(batch) == limit:
@@ -168,14 +180,18 @@ def _record_spend(ledger: Ledger) -> None:
 
 
 def _settle_task_issue(
-    config: CrewConfig, issue_number: int | None, comment: str, *, stalled: bool = False
+    config: CrewConfig, issue_number: int | None, comment: str, *, stalled: bool = False,
+    failed: bool = False,
 ) -> None:
     """Close the original issue and, for stalls, tag it independently."""
     if issue_number is None:
         return
     log = logging.getLogger("crew")
     try:
-        close_task_issue(config.repo, issue_number, comment)
+        close_task_issue(
+            config.repo, issue_number, comment,
+            **({"not_planned": True} if stalled or failed else {}),
+        )
         log.info("closed task issue #%s", issue_number)
     except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
         log.warning("could not close task issue #%s: %s", issue_number, exc)
@@ -282,7 +298,7 @@ def _run_one_task(
         comment = f"Failed: {exc}." if fields else "Failed: the run raised an exception."
         if branch is None and not fields:
             comment = f"Failed to prepare the task workspace:\n\n{exc}"
-        _settle_task_issue(config, issue_number, comment)
+        _settle_task_issue(config, issue_number, comment, failed=True)
         return 1
 
     if stall is None:
@@ -381,6 +397,13 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 log.info("stopping: %s", reason)
                 return 0
+            if picked["number"] is not None:
+                try:
+                    if not task_issue_runnable(config.repo, picked["number"], picked["task"]):
+                        continue
+                except Exception as exc:  # noqa: BLE001 - fail closed until next poll
+                    log.warning("could not recheck task #%s: %s", picked["number"], exc)
+                    continue
             log.info("picked up task: %s", picked["task"][:120])
             run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
         time.sleep(interval)

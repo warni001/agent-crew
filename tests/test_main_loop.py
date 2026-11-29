@@ -51,6 +51,8 @@ def no_real_branch_setup(main_mod, monkeypatch):
     verify = target.verify
     monkeypatch.setattr(target, "verify", mock.Mock())
     monkeypatch.setattr(main_mod, "close_task_issue", mock.Mock())
+    monkeypatch.setattr(main_mod, "reconcile_blocked_tasks", mock.Mock())
+    monkeypatch.setattr(main_mod, "task_issue_runnable", mock.Mock(return_value=True))
     return verify
 
 
@@ -353,7 +355,9 @@ def test_run_one_task_stops_when_setup_fails(
     assert failed["error"] == error
     assert spend["event"] == "spend"
     assert error in caplog.text
-    close.assert_called_once_with(config.repo, 7, f"Failed to prepare the task workspace:\n\n{error}")
+    close.assert_called_once_with(
+        config.repo, 7, f"Failed to prepare the task workspace:\n\n{error}", not_planned=True,
+    )
 
 
 @pytest.mark.parametrize("failure", ["initial", "final"])
@@ -583,7 +587,7 @@ def test_stalled_run_closes_and_tags_original_issue(main_mod, config_mod, ledger
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=42) == 1
     stalled.assert_called_once()
     summary = stalled.call_args.args[2]
-    close.assert_called_once_with(config.repo, 42, f"Stalled: no_review\n\n{summary}")
+    close.assert_called_once_with(config.repo, 42, f"Stalled: no_review\n\n{summary}", not_planned=True)
     tag.assert_called_once_with("warni001/agent-crew", 42)
     main_mod.report_done.assert_not_called()
 
@@ -671,7 +675,7 @@ def test_review_unavailable_stall_closes_source_issue_once(
     assert stalled.call_args.kwargs["reason"] == "review_unavailable"
     summary = stalled.call_args.args[2]
     close.assert_called_once_with(
-        config.repo, 42, f"Stalled: review_unavailable\n\n{summary}"
+        config.repo, 42, f"Stalled: review_unavailable\n\n{summary}", not_planned=True,
     )
     tag.assert_called_once_with(config.repo, 42)
     main_mod.report_done.assert_not_called()
@@ -716,7 +720,9 @@ def test_done_or_failed_run_closes_only_source_issue(
     if issue_number is None:
         close.assert_not_called()
     else:
-        close.assert_called_once_with(config.repo, issue_number, comment)
+        close.assert_called_once_with(
+            config.repo, issue_number, comment, **({"not_planned": True} if failed else {}),
+        )
     if failed:
         main_mod.report_done.assert_not_called()
     else:
@@ -852,3 +858,134 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     assert ledger.entries()[-2]["event"] == (
         "task_stalled" if verdict == "approved" else "task_failed"
     )
+
+
+@pytest.fixture
+def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+    config = make_config(config_mod, CREW_LEDGER_PATH=str(tmp_path / "ledger.jsonl"))
+    ledger = make_ledger(ledger_mod, tmp_path)
+    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
+    ledger.record("task_stalled", task="Source\n\nOriginal body")
+    repo = config.repo
+    source = dict(number=113, title="Source", body="Original body", state="closed",
+                  labels=[{"name": name} for name in ("crew-task", "stalled", "bug")])
+    blocker = dict(number=130, state="open", state_reason=None, labels=[{"name": "crew-task"}],
+                   repository_url=f"https://api.github.com/repos/{repo}")
+    report = dict(number=200, title="[crew] Stalled: Source", state="open", labels=[],
+                  body="<!-- crew-settlement: issue:113 -->\n\nTask stalled: Source", user={"id": 1})
+    foreign = dict(report, number=201, user={"id": 2})
+    settings = {"linked": True, "pr": "OPEN", "fail_patch": False}
+    comments = []
+
+    def gh(cmd, *, raw_stdout):
+        assert raw_stdout and cmd[:2] == ["gh", "api"]
+        if cmd[2] == "graphql":
+            return json.dumps([{"data": {"repository": {"issue": {
+                "closedByPullRequestsReferences": {"nodes": []},
+            }}}}])
+        assert cmd[2:4] == ["--hostname", "github.com"]
+        path = next(arg.removeprefix(f"repos/{repo}/issues") for arg in cmd
+                    if arg.startswith(f"repos/{repo}/issues"))
+        if path == "?state=all&labels=crew-task,stalled&per_page=100":
+            result = [[source]] if {"name": "stalled"} in source["labels"] else [[]]
+        elif path == "?state=open&per_page=100":
+            result = [[row for row in (report, foreign) if row["state"] == "open"]]
+        elif path == "/113/dependencies/blocked_by?per_page=100":
+            result = [[blocker]] if settings["linked"] else [[]]
+        elif path == "/200/comments?per_page=100":
+            result = [[{"user": {"id": 1}, "body": text} for text in comments]]
+        elif path == f"/{blocker['number']}":
+            result = blocker
+        else:
+            assert path == "/113"
+            if "PATCH" in cmd:
+                if "state=open" in cmd:
+                    if settings["fail_patch"]:
+                        raise RuntimeError("source update failed")
+                    source["state"] = "open"
+                    source["labels"] = [{"name": arg.split("=", 1)[1]} for arg in cmd
+                                        if arg.startswith("labels[]=")]
+                source["body"] = next(arg[5:] for arg in cmd if arg.startswith("body="))
+            result = source
+        return json.dumps(result)
+
+    def list_json(repo, args):
+        if args[:2] == ["pr", "list"]:
+            assert args[args.index("--head") + 1] == f"crew/task-{blocker['number']}"
+            return [{"number": 202, "state": settings["pr"], "baseRefName": "main",
+                     "isCrossRepository": False}]
+        return [source] if source["state"] == "open" else []
+
+    def close(repo, number, comment):
+        assert number == 200 and report["state"] == "open"
+        assert "Superseded" in comment and "/issues/113" in comment
+        report["state"] = "closed"
+
+    def comment(repo, number, text):
+        assert number == 200
+        comments.append(text)
+
+    monkeypatch.setenv("CREW_GITHUB_USER_ID", "1")
+    monkeypatch.setattr(feedback_mod, "_run", gh)
+    monkeypatch.setattr(feedback_mod, "_gh_json", list_json)
+    monkeypatch.setattr(feedback_mod, "close_task_issue", close)
+    monkeypatch.setattr(feedback_mod, "comment_on_task_issue", comment)
+    monkeypatch.setattr(main_mod, "reconcile_blocked_tasks", feedback_mod.reconcile_blocked_tasks)
+    monkeypatch.setattr(main_mod, "task_issue_runnable", feedback_mod.task_issue_runnable)
+    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    return config, ledger, source, blocker, report, foreign, settings, comments
+
+
+def test_blocked_task_resumes_after_merge_and_partial_update(main_mod, blocked_queue, monkeypatch):
+    config, ledger, source, blocker, report, foreign, settings, comments = blocked_queue
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert source["body"] == "blocked-by: #130\nOriginal body"
+    assert report["state"] == "open"
+
+    blocker.update(state="closed", state_reason="completed")
+    settings.update(pr="MERGED", fail_patch=True)
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert report["state"] == "closed" and foreign["state"] == "open"
+    assert source["state"] == "closed" and "crew-unblock:" not in source["body"]
+
+    settings["fail_patch"] = False
+    retry = main_mod.next_task_issue(config, ledger)
+    assert retry["number"] == 113
+    assert "https://github.com/warni001/agent-crew/issues/130" in retry["task"]
+    assert source["body"].startswith("## Re-queue notes")
+    assert source["body"].endswith("Original body")
+    assert "blocked-by:" not in source["body"]
+    assert source["body"].count("crew-unblock: 1; 130") == 1
+    assert source["labels"] == [{"name": "crew-task"}, {"name": "bug"}]
+    assert main_mod.next_task_issue(config, ledger) == retry
+
+    monkeypatch.setattr(main_mod, "build_roles", mock.Mock())
+    monkeypatch.setattr(main_mod, "run_task", mock.AsyncMock(return_value=["no review"]))
+    _stall_mocks(main_mod, monkeypatch)
+    assert main_mod.run_one_task(config, ledger, retry["task"], retry["number"]) == 1
+    [started] = [entry for entry in ledger.entries() if entry["event"] == "task_started"]
+    assert started["branch"] == "crew/task-113"
+
+
+@pytest.mark.parametrize("reason", ["completed", "duplicate", "not_planned", "cap"])
+def test_blocked_task_needs_human_once(main_mod, blocked_queue, reason):
+    config, ledger, source, blocker, report, foreign, settings, comments = blocked_queue
+    blocker.update(state="closed", state_reason=reason)
+    if reason == "cap":
+        blocker["state_reason"] = "completed"
+        settings["pr"] = "MERGED"
+        source["body"] += "\n<!-- crew-unblock: 2; 99 -->"
+    for _ in range(2):
+        assert main_mod.next_task_issue(config, ledger) is None
+    assert source["state"] == "closed" and report["state"] == "open"
+    [text] = comments
+    assert "Human action needed" in text
+    assert ("two automatic re-queues" if reason == "cap" else "without landing") in text
+
+
+def test_issue_with_new_blocker_is_not_runnable(main_mod, blocked_queue):
+    config, _, source, _, _, _, settings, _ = blocked_queue
+    source.update(state="open", labels=[{"name": "crew-task"}])
+    assert not main_mod.task_issue_runnable(config.repo, 113, "Source\n\nOriginal body")
+    settings["linked"] = False
+    assert main_mod.task_issue_runnable(config.repo, 113, "Source\n\nOriginal body")

@@ -236,6 +236,26 @@ and loses `stalled` if present. A later poll picks it up and the builder
 fixes the same PR on the same task branch. Shipping still requires a
 fresh approval. One-shot runs have no source issue to re-queue.
 
+### Blocked tasks
+
+On a stalled `crew-task`, add a same-repo GitHub **Blocked by** issue
+dependency, or put `blocked-by: #123` on its own line in the body.
+The crew mirrors native links on the stalled issue and holds it without
+starting another attempt. You can list multiple blockers, one per line.
+For code work, link the PR to the blocker issue in GitHub. Closing the
+blocker is not enough: associated PRs must merge into this repo's `main`.
+A non-`crew-task` blocker without an associated PR can be closed as
+**Completed**. Duplicate, not-planned, wontfix, and stalled closures
+don't count as landed. An unreadable status keeps the task on hold.
+
+Once all blockers land, the crew reopens the same issue and removes
+`stalled`, adds Re-queue notes with the blocker links, and supersedes its
+matching stall report. Keep the `crew-unblock` markers in the body: they
+record the two automatic retries allowed per issue across restarts. If
+a blocker closed without landing or the retries are used up, the crew
+leaves the task stalled and adds a human-action note to the matching
+report. Only reports owned by `CREW_GITHUB_USER_ID` are updated or closed.
+
 The planner must read all declared files in the local task checkout.
 Any failed read stalls before the builder and reports its path and error.
 No builder tool calls after retries stalls as `builder_no_action`. A
