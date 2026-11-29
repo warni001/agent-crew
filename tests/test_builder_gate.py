@@ -94,7 +94,7 @@ def _roles(builder_replies, monkeypatch):
         "merger": FakeAgent([_text_response("done")], name="merger"),
     }
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
-    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo: 42)
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     return orch_mod, roles, config
 

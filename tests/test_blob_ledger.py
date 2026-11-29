@@ -179,7 +179,7 @@ def test_stuck_blob_append_does_not_block_task_deadline(
         ledger_path=str(tmp_path / "signoffs.jsonl"), task_time_limit_minutes=0.01,
     )
 
-    async def pending(*args):
+    async def pending(*args, **kwargs):
         spend.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
         # The boundary total differs from the milestone total: assert
         # the newer checkpoint cannot be overtaken by the blocked write.

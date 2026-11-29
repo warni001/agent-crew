@@ -205,12 +205,16 @@ platform (a separate private repo) — it arrives through an issue
 when v1 is ready.
 
 Tasks arrive as GitHub issues labelled `crew-task` in this repo; the
-crew polls for them every 60 seconds (`CREW_POLL_SECONDS` overrides
-the interval) and takes the oldest one it has not already finished
-or failed. A task that failed is not retried automatically — it needs
-a new issue to re-queue it.
+crew waits 60 seconds between polls (`CREW_POLL_SECONDS` overrides
+the interval). Set `CREW_MAX_TASKS_PER_POLL` to a positive integer
+(default `1`) to cap how many tasks start per poll. Tasks run sequentially,
+oldest eligible issue first after the initial self-build. Failed attempts
+count toward the cap and are not retried automatically. Excess tasks
+stay queued. This cap does not affect an explicit local task argument.
 
-A normal run prepares and reviews a PR, then leaves it open. To
+A normal run opens a draft PR and leaves it open. After a formal approval
+is posted and recorded, the crew marks the draft ready if its head still
+matches the approval. Changes requested do not mark a draft ready. To
 request shipping explicitly, start the task issue title (or the first
 line of the local task argument) with `[ship] `. The workflow arms
 GitHub auto-merge for the current task branch's PR and polls immediately
@@ -225,23 +229,25 @@ required checks and stale-review dismissal enabled. Advisory review bots
 can report a blocker after GitHub has already merged; make their result
 a required check if it must block shipping.
 
-Before writing a plan, read every file you intend to modify from the
-checked-out task branch, even when the branch has not been pushed yet.
-A failed read or an unverified path in the plan stops the run as
-`planner_unverified` and names the path in the report. The builder does
-not run. Before review, the workflow checks that the clean task branch
-has a commit and that exactly one open PR to `main` matches its pushed
-head. If it cannot confirm that PR and its number, the run stalls as
-`builder_no_pr`. A missing PR number cannot count as done.
+When the reviewer formally requests changes on an issue task's PR,
+the crew records `task_rework` and prepends `Re-queue notes` to the
+original issue. The issue stays open (or is reopened), keeps `crew-task`,
+and loses `stalled` if present. A later poll picks it up and the builder
+fixes the same PR on the same task branch. Shipping still requires a
+fresh approval. One-shot runs have no source issue to re-queue.
 
-If the builder makes
-no tool call even after its retries, the run stalls as
-`builder_no_action`. If the reviewer requests changes, or no
-review is recorded at all, the run settles as stalled, not
-finished — the crew records `task_stalled` and posts a `[crew]
-Stalled:` issue, and the loop does not re-run the task on its own.
-Re-queue a stalled task with a refined issue that addresses the
-review notes.
+The planner must read all declared files in the local task checkout.
+Any failed read stalls before the builder and reports its path and error.
+No builder tool calls after retries stalls as `builder_no_action`. A
+missing or mismatched committed PR stalls as `builder_no_pr` before review.
+
+Only the latest fresh verdict for the verified branch, PR, head SHA and
+source issue can settle the task. The workflow snapshots the ledger before
+review and checks the PR again at settlement. A matching approval can
+report Done; a matching rejection re-queues the original issue (one-shot
+runs stall instead). Missing or unverifiable review stalls without a Done
+report. After a ship repair, the same PR must have a new verified commit
+and a new review. The reviewer does not update the task issue directly.
 
 ## Orchestration (sequential — verified against agent-framework 1.26.0)
 

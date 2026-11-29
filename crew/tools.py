@@ -24,6 +24,9 @@ import shlex
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -421,6 +424,24 @@ def _valid_sha(sha: object) -> bool:
     return isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) is not None
 
 
+@dataclass(frozen=True)
+class TaskPR:
+    branch: str
+    number: int
+    head: str
+
+    def verify(self, repo: str, *, allow_merged: bool = False) -> None:
+        pr = _pr_view(repo, self.number, "headRefOid,headRefName,baseRefName,state,isCrossRepository")
+        if (not _valid_sha(self.head) or pr["headRefOid"] != self.head
+                or pr["headRefName"] != self.branch or pr["baseRefName"] != "main"
+                or pr["isCrossRepository"] is not False
+                or pr["state"] not in ({"OPEN", "MERGED"} if allow_merged else {"OPEN"})):
+            raise RuntimeError(f"PR #{self.number} does not match the pushed task commit on {self.branch}.")
+
+
+_review_target: ContextVar[TaskPR | None] = ContextVar("review_target", default=None)
+
+
 def read_pr(repo: str, pr_number: int) -> str:
     """Read a PR's title and description and its diff at a pinned head SHA."""
     pr = _pr_view(repo, pr_number, "title,body,baseRefOid,headRefOid")
@@ -436,13 +457,16 @@ def read_pr(repo: str, pr_number: int) -> str:
     return f"Head SHA: {head}\nTitle: {pr['title']}\n\n{pr['body'] or ''}\n\nDiff:\n{diff}"
 
 
-def open_pr(repo: str, title: str, body: str, head: str, base: str = "main") -> str:
-    """Open a pull request. Returns the PR URL. Call only after tests pass."""
+def open_pr(
+    repo: str, title: str, body: str, head: str, base: str = "main", draft: bool = True,
+) -> str:
+    """Open a draft pull request by default. Returns the PR URL. Call only after tests pass."""
     _check_repo(repo)
-    return _run(
-        ["gh", "pr", "create", "--repo", repo, "--head", head,
-         "--base", base, "--title", title, "--body", body]
-    )
+    cmd = ["gh", "pr", "create", "--repo", repo, "--head", head,
+           "--base", base, "--title", title, "--body", body]
+    if draft:
+        cmd.append("--draft")
+    return _run(cmd)
 
 
 def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
@@ -453,11 +477,29 @@ def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
     )
 
 
+_review_task_issue: ContextVar[int | None] = ContextVar("review_task_issue", default=None)
+
+
+@contextmanager
+def review_task_issue(issue_number: int | None, target: TaskPR):
+    """Bind formal review to the workflow's verified PR and source issue."""
+    if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
+        raise ValueError("issue number must be a positive integer")
+    token = _review_task_issue.set(issue_number)
+    target_token = _review_target.set(target)
+    try:
+        yield
+    finally:
+        _review_target.reset(target_token)
+        _review_task_issue.reset(token)
+
+
 def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "") -> str:
     """Post a formal GitHub review for the exact head SHA returned by read_pr.
 
     Verdict is 'approved' or 'changes_requested'. Requires the dedicated
     REVIEWER_GITHUB_TOKEN; never uses the crew token to post a review.
+    After recording approval, mark an open draft at the approved head ready.
     """
     if type(pr_number) is not int or pr_number <= 0:
         raise ValueError("expected a positive integer PR number")
@@ -470,7 +512,13 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         message = "missing REVIEWER_GITHUB_TOKEN: cannot post a formal GitHub review"
         logging.getLogger("crew.tools").warning(message)
         raise RuntimeError(message)
-    if _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
+    issue_number = _review_task_issue.get()
+    target = _review_target.get()
+    if target is not None:
+        if (pr_number, head_sha) != (target.number, target.head):
+            raise RuntimeError("review requires the verified task PR and head")
+        target.verify(ALLOWED_REPO)
+    elif _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
         raise RuntimeError("PR head moved since the diff was read; review the new head")
 
     from .ledger import Ledger
@@ -481,12 +529,23 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         f"repos/{ALLOWED_REPO}/pulls/{pr_number}/reviews",
         "-f", f"commit_id={head_sha}",
         "-f", "event=" + ("APPROVE" if verdict == "approved" else "REQUEST_CHANGES"),
-        "-f", f"body={notes.strip() or verdict}",
+        "-f", f"body={notes if notes.strip() else verdict}",
     ], review_token=token)
     entry = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")).record(
         "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
+        **({"issue_number": issue_number} if issue_number is not None else {}),
     )
-    return f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
+    result = f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
+    if verdict == "approved":
+        pr = _pr_view(ALLOWED_REPO, pr_number, "headRefOid,state,isDraft")
+        if pr["state"] == "OPEN" and pr["isDraft"]:
+            if pr["headRefOid"] != head_sha:
+                return f"{result}; not marked ready because the head moved; review the new head"
+            # shortcut: ready has no expected-head argument; use a server-side
+            # pin if GitHub adds one. Shipping still requires the approved head.
+            _run(["gh", "pr", "ready", str(pr_number), "--repo", ALLOWED_REPO])
+            result += "; marked ready for review"
+    return result
 
 
 def _approved_head(pr_number: int) -> str:

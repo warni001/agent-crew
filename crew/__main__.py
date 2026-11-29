@@ -2,12 +2,11 @@
 
 With a task argument, runs that one task and exits (local runs). With
 no argument, runs the default self-build task first, then polls GitHub
-issues labelled `crew-task` for the next task, sleeping POLL_SECONDS
+issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
 between polls, until the credit/deadline stop rule fires. The loop
 never re-runs a task the ledger or a "[crew] Done:" issue says is
-finished, failed, or stalled — a stalled task hit the review gate
-or produced nothing shippable and is not retried automatically;
-open a new issue to re-queue it.
+finished, failed, or stalled. A formal rejection of an issue task's PR
+re-queues that issue instead of settling it as stalled.
 
 Loads config from env, validates it, builds the sequential workflow, runs
 one task, records the run in the ledger, and posts a "done" issue update.
@@ -29,19 +28,14 @@ from .feedback import (
     close_task_issue,
     list_done_tasks,
     list_task_issues,
+    requeue_task_issue,
     report_done,
     report_stalled,
     tag_task_stalled,
 )
 from .blob_ledger import BlobLedger, build_ledger
 from .ledger import Ledger
-from .orchestration import (
-    TaskStalled,
-    builder_tool_calls,
-    format_run_summary,
-    pr_number_from_outputs,
-    run_task,
-)
+from .orchestration import ReviewAttempt, TaskStalled, builder_tool_calls, format_run_summary, run_task
 from .roles import build_roles
 from .spend import (
     TRACKER,
@@ -94,53 +88,38 @@ def _settled_task_texts(ledger: Ledger) -> set[str]:
     }
 
 
-def _sign_offs_since(config: CrewConfig, before: int) -> list[dict] | None:
-    """Reviewer sign-offs recorded since `before` (a count snapshot).
-
-    Reads the local sign-off ledger (config.ledger_path) — the same
-    file record_sign_off writes to. That is deliberately NOT the loop
-    ledger: in production the loop ledger is the blob, while sign-offs
-    land in the local file. Returns None when the ledger cannot be
-    read, so the caller can stall without claiming there was no review.
-    Unifying the sign-off record and the loop ledger is a separate
-    change.
-    """
-    try:
-        return Ledger(config.ledger_path).sign_offs()[before:]
-    except Exception as exc:  # noqa: BLE001 - ledger must not kill a run
-        logging.getLogger("crew").warning(
-            "could not read sign-off ledger: %s", exc
-        )
-        return None
-
-
-def next_task_issue(config: CrewConfig, ledger: Ledger) -> dict | None:
-    """Pick the next task, with its issue number — or None when there
-    is nothing to do.
-
-    Returns {"task": str, "number": int | None}: the number is the
-    original `crew-task` issue, None for the default task, which has
-    no issue. The loop needs the number to close the original issue
-    when the task settles. Picking and skipping are exactly
-    next_task's; this only also returns the number.
-    """
+def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
+    """Snapshot up to limit distinct eligible tasks, oldest issue first after self-build."""
     log = logging.getLogger("crew")
     done = _settled_task_texts(ledger)
     try:
         done |= list_done_tasks(config.repo)
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not list done issues: %s", exc)
+    batch = []
     if DEFAULT_TASK not in done:
-        return {"task": DEFAULT_TASK, "number": None}
+        batch.append({"task": DEFAULT_TASK, "number": None})
+        done.add(DEFAULT_TASK)
+        if len(batch) == limit:
+            return batch
     try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not list task issues: %s", exc)
-        return None
+        return batch
     for issue in issues:
-        if issue["task"] not in done:
-            return {"task": issue["task"], "number": issue["number"]}
-    return None
+        task = issue["task"]
+        if task not in done:
+            batch.append({"task": task, "number": issue["number"]})
+            done.add(task)
+            if len(batch) == limit:
+                break
+    return batch
+
+
+def next_task_issue(config: CrewConfig, ledger: Ledger) -> dict | None:
+    """Pick the next eligible task and source issue number (None for self-build)."""
+    return next(iter(_poll_tasks(config, ledger, 1)), None)
 
 
 def next_task(config: CrewConfig, ledger: Ledger) -> str | None:
@@ -207,11 +186,26 @@ def _settle_task_issue(
             log.warning("could not tag task issue #%s: %s", issue_number, exc)
 
 
-async def _run_with_deadline(roles, task, config):
+def _requeue_after_review(config, ledger, task, issue_number, latest) -> bool:
+    if issue_number is None or not latest or latest.get("verdict") != "changes_requested":
+        return False
+    log = logging.getLogger("crew")
+    try:
+        # Only workflow settlement updates the source issue.
+        url = requeue_task_issue(config.repo, issue_number, latest)
+        log.info("re-queued task issue: %s", url)
+    except Exception as exc:  # noqa: BLE001 - never close the task on feedback failure
+        log.warning("could not update re-queue notes for issue #%s: %s", issue_number, exc)
+    _record(ledger, "task_rework", task=task, issue_number=issue_number,
+            pr_number=latest["pr_number"], head_sha=latest["head_sha"])
+    return True
+
+
+async def _run_with_deadline(roles, task, config, review):
     timer = asyncio.timeout(remaining_task_seconds())
     try:
         async with timer:
-            outputs = await run_task(roles, task, config)
+            outputs = await run_task(roles, task, config, review=review)
             # A synchronous tool can return before the event loop gets to
             # deliver cancellation. Check the monotonic deadline too.
             remaining_task_seconds()
@@ -236,25 +230,13 @@ def run_one_task(
 def _run_one_task(
     config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None
 ) -> int:
-    """Run a single task through the crew. Returns the exit code.
-
-    The reviewer is the gate: after the run finishes, the run
-    settles as stalled — not finished — when the builder made no
-    tool call even after its retries (`builder_no_action`), when
-    the reviewer requested changes and nothing was approved, when
-    no review was recorded, or when the sign-off ledger could not
-    be read. A run that records task_finished with zero PRs is the
-    Nov 19 hollow-done mistake; the gate exists to stop it
-    repeating. An approved sign-off is what lets a run finish. A
-    changes_requested on one PR is a per-PR blocker, not a task
-    blocker: a sweep that approved (and merged) other PRs finishes,
-    and the blocked PRs stay open for a later task. When supplied,
-    `issue_number` identifies the original issue to close with the
-    outcome. Stalls also tag it.
-    """
+    """Run one task and settle only against the verified review target."""
     log = logging.getLogger("crew")
     branch = None
+    review = None
     stall = None
+    failure = None
+    outputs = []
     try:
         with task_limits(config.task_cost_limit_usd, config.task_time_limit_minutes):
             try:
@@ -265,11 +247,7 @@ def _run_one_task(
                     ledger, "task_started", task=task, repo=config.repo,
                     **({"branch": branch} if branch else {}),
                 )
-            try:
-                before = len(Ledger(config.ledger_path).sign_offs())
-            except Exception as exc:  # noqa: BLE001 - ledger must not kill a run
-                log.warning("could not read sign-off ledger: %s", exc)
-                before = None
+            review = ReviewAttempt(branch, issue_number)
             remaining_task_seconds()
             roles = build_roles(config)
             workflow_task = (
@@ -277,11 +255,27 @@ def _run_one_task(
                 "checked out for this task — do not create another branch; "
                 "confirm with `git branch --show-current` if unsure)."
             )
-            outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config))
+            outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config, review))
     except TaskStalled as exc:
-        stall = exc
-        outputs = exc.outputs
-    except Exception as exc:  # noqa: BLE001 - report the failure, then exit 1
+        stall, outputs = exc, exc.outputs
+    except Exception as exc:  # noqa: BLE001 - settle after checking for a matching rejection
+        failure = exc
+
+    latest = None if stall is not None and stall.reason == "review_unavailable" else {}
+    if review is not None and stall is None:
+        try:
+            latest = review.sign_off(
+                config, allow_merged=failure is None and task.partition("\n")[0].startswith("[ship] "),
+            )
+        except (RuntimeError, OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+            stall = TaskStalled("review_unavailable", str(exc), outputs)
+            latest = None
+    if _requeue_after_review(config, ledger, task, issue_number, latest):
+        if failure:
+            log.warning("workflow stopped after changes were requested: %s", failure)
+        return 1
+    if failure is not None:
+        exc = failure
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
         _record(ledger, "task_failed", task=task, error=str(exc), **fields)
         log.error("task failed: %s", exc)
@@ -291,110 +285,34 @@ def _run_one_task(
         _settle_task_issue(config, issue_number, comment)
         return 1
 
-    # Use the same settlement report for an early gate and a review stall.
-    sign_offs = _sign_offs_since(config, before) if before is not None else None
+    if stall is None:
+        if builder_tool_calls(outputs) == 0:
+            stall = TaskStalled("builder_no_action", "Builder made no tool calls.", outputs)
+        elif not latest:
+            stall = TaskStalled("no_review", "No fresh matching review was recorded.", outputs)
+        elif latest["verdict"] == "changes_requested":
+            stall = TaskStalled("review", "The reviewer requested changes.", outputs)
+    sign_offs = [latest] if latest else latest if latest is None else []
     summary = format_run_summary(outputs, sign_offs)
-    if stall is not None or (sign_offs and pr_number_from_outputs(outputs, sign_offs) is None):
-        reason = stall.reason if stall is not None else "builder_no_pr"
-        detail = str(stall) if stall is not None else "No valid PR number was recorded."
-        summary = f"{detail}\n\n{summary}"
+    if stall is not None:
+        reason = stall.reason
+        summary = f"{stall}\n\n{summary}"
         _record(ledger, "task_stalled", task=task, reason=reason)
         log.warning("task stalled (%s):\n%s", reason, summary)
         try:
-            url = report_stalled(
-                config.repo, task, summary, reason=reason, issue_number=issue_number,
-            )
+            url = report_stalled(config.repo, task, summary, reason=reason, issue_number=issue_number)
             log.info("stalled issue posted: %s", url)
         except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
             print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        _settle_task_issue(
-            config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True,
-        )
+        _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True)
         return 1
-    if builder_tool_calls(outputs) == 0:
-        # The builder made no tool call even after its retries, so
-        # there is nothing for the reviewer to review. This stalls
-        # as builder_no_action, not no_review — no_review would say
-        # the review failed when the build never happened. Checked
-        # first: a missing sign-off is the consequence here, not
-        # the cause. builder_tool_calls returns None when the
-        # outputs carry no message structure (plain strings), so
-        # those runs fall through to the existing gates below.
-        _record(ledger, "task_stalled", task=task, reason="builder_no_action")
-        log.warning("task stalled (builder made no tool call):\n%s", summary)
-        try:
-            url = report_stalled(
-                config.repo, task, summary, reason="builder_no_action",
-                issue_number=issue_number,
-            )
-            log.info("stalled issue posted: %s", url)
-        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
-            print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        _settle_task_issue(
-            config, issue_number,
-            f"Stalled: builder_no_action\n\n{summary}", stalled=True,
-        )
-        return 1
-    if sign_offs is None:
-        # The sign-off ledger could not be read, so no approval can
-        # be verified: stall rather than finishing without one. The
-        # stall is settled through the close-and-label helper, like
-        # the other stalls.
-        _record(ledger, "task_stalled", task=task, reason="review_unavailable")
-        log.warning("task stalled (review sign-offs unavailable):\n%s", summary)
-        try:
-            url = report_stalled(
-                config.repo, task, summary, reason="review_unavailable",
-                issue_number=issue_number,
-            )
-            log.info("stalled issue posted: %s", url)
-        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
-            print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        _settle_task_issue(
-            config, issue_number,
-            f"Stalled: review_unavailable\n\n{summary}", stalled=True,
-        )
-        return 1
-    requested = [
-        s for s in sign_offs if s.get("verdict") == "changes_requested"
-    ]
-    approved = [s for s in sign_offs if s.get("verdict") == "approved"]
-    # A changes_requested stalls the task only when nothing was
-    # approved in the run. A sweep that approved (and merged)
-    # some PRs finishes; the blocked PRs are per-PR blockers,
-    # not task blockers, and stay open for a later task.
-    if requested and not approved:
-        _record(ledger, "task_stalled", task=task, reason="review")
-        log.warning("task stalled (reviewer requested changes):\n%s", summary)
-        try:
-            url = report_stalled(
-                config.repo, task, summary, reason="review", issue_number=issue_number
-            )
-            log.info("stalled issue posted: %s", url)
-        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
-            print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        _settle_task_issue(
-            config, issue_number, f"Stalled: review\n\n{summary}", stalled=True
-        )
-        return 1
-    if not sign_offs:
-        _record(ledger, "task_stalled", task=task, reason="no_review")
-        log.warning("task stalled (no review recorded):\n%s", summary)
-        try:
-            url = report_stalled(
-                config.repo, task, summary, reason="no_review", issue_number=issue_number
-            )
-            log.info("stalled issue posted: %s", url)
-        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
-            print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        _settle_task_issue(
-            config, issue_number, f"Stalled: no_review\n\n{summary}", stalled=True
-        )
-        return 1
-    _record(ledger, "task_finished", task=task, outputs=outputs)
+    _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"],
+            head_sha=latest["head_sha"], outputs=[str(output) for output in outputs])
     log.info("task finished:\n%s", summary)
     try:
-        url = report_done(config.repo, task, summary, issue_number=issue_number)
+        url = report_done(config.repo, task, summary,
+                          pr_url=f"https://github.com/{config.repo}/pull/{latest['pr_number']}",
+                          issue_number=issue_number)
         log.info("done issue posted: %s", url)
     except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
         print(f"warning: could not post done issue: {exc}", file=sys.stderr)
@@ -454,13 +372,17 @@ def main(argv: list[str] | None = None) -> int:
         if reason:
             log.info("stopping: %s", reason)
             return 0
-        picked = next_task_issue(config, ledger)
-        if picked is None:
+        batch = _poll_tasks(config, ledger, config.max_tasks_per_poll)
+        if not batch:
             log.info("no task queued, sleeping %ss", interval)
-            time.sleep(interval)
-            continue
-        log.info("picked up task: %s", picked["task"][:120])
-        run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
+        for picked in batch:
+            if reason := stop_reason(
+                spent_usd(), config.budget_limit_usd, config.deadline_iso
+            ):
+                log.info("stopping: %s", reason)
+                return 0
+            log.info("picked up task: %s", picked["task"][:120])
+            run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
         time.sleep(interval)
 
 

@@ -145,7 +145,7 @@ def test_run_task_returns_and_logs_every_agent(monkeypatch, caplog):
     )
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
     monkeypatch.setattr(orch_mod, "_plan_read_problem", lambda response: None)
-    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo: 42)
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     with caplog.at_level(logging.INFO, logger="crew.orchestration"):
         outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))

@@ -50,10 +50,10 @@ def test_planner_names_existing_branch_or_states_none():
     # ("possibly tests/test_main.py", "I did not find ...") and the
     # builder seized on the hedge to refuse the whole plan. A plan
     # names only paths the planner verified exist.
-    assert "Name only file paths you verified exist" in text
-    assert "If any file read fails, stop immediately" in text
+    assert "read every file to change with read_file" in text
+    assert "If any local or remote file read fails, stop" in text
     assert "the exact path and error" in text
-    assert "Do not write a partial plan" in text
+    assert "instead of writing a partial plan" in text
 
 
 def test_builder_is_told_the_branch_is_already_created():
@@ -81,16 +81,15 @@ def test_builder_must_call_a_tool_before_refusing():
     """Regression (Nov 27, 2026): the #75 retry stalled because the
     builder refused in prose — 'no verified task plan' — while making
     zero tool calls. A conclusion about the plan needs evidence first:
-    the builder reads the files the plan names, and a file it cannot
-    find is a note, not a stop."""
+    the builder reads the files the plan names and stops on a failed read."""
     import re
 
     roles_mod = require_crew("roles")
     text = re.sub(r"\s+", " ", roles_mod._BUILDER_INSTRUCTIONS)
-    assert "Read the files it names" in text
+    assert "Read them with read_file" in text
     assert "If any read fails, stop and name the path" in text
     assert "without first calling at least one tool" in text
-    assert "Use the exact file paths the planner named" in text
+    assert "Use the exact file paths in the plan" in text
 
 
 def _scripted_run(monkeypatch, calls, script):

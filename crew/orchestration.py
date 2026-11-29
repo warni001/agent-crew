@@ -61,6 +61,7 @@ import asyncio
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from agent_framework import AgentResponse, Content, Message
@@ -69,7 +70,7 @@ from . import tools
 from .config import ALLOWED_REPO, CrewConfig
 from .credit import should_stop, stop_reason
 from .ledger import Ledger
-from .spend import TaskTimeLimitExceeded, remaining_task_seconds, spent_usd, task_limits
+from .spend import TaskLimitExceeded, TaskTimeLimitExceeded, remaining_task_seconds, spent_usd, task_limits
 
 # Pipeline order, used as the fallback agent name when a response
 # carries no author_name (fake agents in tests; real agents set it).
@@ -99,7 +100,7 @@ _BUILDER_MAX_ATTEMPTS = 3
 _BUILDER_RETRY_NUDGE = (
     "Your previous response made no tool calls. Call read_file on "
     "the first file the planner named in the plan above, then "
-    "implement it, run the tests, commit, push, and open the PR. "
+    "implement it, run the tests, commit and push; reuse the task PR if open. "
     "Do not answer in prose without calling a tool first."
 )
 
@@ -111,6 +112,30 @@ class TaskStalled(RuntimeError):
         self.outputs = outputs
 
 
+@dataclass
+class ReviewAttempt:
+    branch: str
+    issue_number: int | None = None
+    target: tools.TaskPR | None = None
+    before: int | None = None
+
+    def sign_off(self, config: CrewConfig, *, allow_merged: bool = False) -> dict:
+        """Return only the latest fresh verdict for the verified task PR and issue."""
+        if self.target is None or self.before is None:
+            if self.target is not None:
+                raise RuntimeError("could not snapshot the sign-off ledger")
+            return {}
+        rows = Ledger(config.ledger_path).sign_offs(self.target.number)[self.before:]
+        latest = rows[-1] if rows else {}
+        issue = latest.get("issue_number")
+        if (type(issue) is not type(self.issue_number) or issue != self.issue_number
+                or latest.get("head_sha") != self.target.head
+                or latest.get("verdict") not in ("approved", "changes_requested")):
+            return {}
+        self.target.verify(config.repo, allow_merged=allow_merged and latest["verdict"] == "approved")
+        return latest
+
+
 def _plan_read_problem(response: Any) -> str | None:
     contents = [c for m in response.messages for c in m.contents]
     results = {c.call_id: c for c in contents if c.type == "function_result"}
@@ -118,16 +143,21 @@ def _plan_read_problem(response: Any) -> str | None:
     for call in contents:
         if call.type != "function_call" or call.name not in ("read_file", "read_repo_file"):
             continue
-        arguments = call.parse_arguments()
+        try:
+            arguments = call.parse_arguments()
+        except ValueError as exc:
+            return f"Invalid {call.name} arguments {call.arguments!r}: {exc}"
         path = arguments.get("path") if isinstance(arguments, dict) else None
         result = results.get(call.call_id)
-        if (result is None or result.exception is not None
-                or not isinstance(result.result, str)
-                or result.result.startswith("Error: Function failed")):
-            return f"Could not verify {path!r} with {call.name}."
+        if result is None:
+            return f"{call.name}({path!r}): missing tool result."
+        value = result.result
+        if result.exception is not None:
+            return f"{call.name}({path!r}): {result.exception}"
+        if not isinstance(value, str) or value.startswith("Error: Function failed"):
+            return f"{call.name}({path!r}): {value!r}"
         if call.name == "read_file" and isinstance(path, str):
             verified.add(path)
-
     first_line = str(response).partition("\n")[0]
     if not first_line.startswith("Files: "):
         return "Planner did not declare the files to change in a Files list."
@@ -143,18 +173,16 @@ def _plan_read_problem(response: Any) -> str | None:
     return None
 
 
-def _verify_builder_pr(repo: str) -> int:
-    branch = tools._run(["git", "branch", "--show-current"])
-    pr_number = _task_pr(repo, branch=branch)
+def _verify_builder_pr(repo: str, branch: str) -> tools.TaskPR:
+    if tools._run(["git", "branch", "--show-current"]) != branch:
+        raise RuntimeError(f"Expected the task checkout to be on {branch}.")
+    pr_number = _task_pr(repo, branch)
     tools._require_clean_checkout(branch)
     if int(tools._run(["git", "rev-list", "--count", "origin/main..HEAD"])) == 0:
         raise RuntimeError(f"No task commit on {branch}.")
-    pr = tools._pr_view(repo, pr_number, "headRefOid,headRefName,baseRefName,state,isCrossRepository")
-    head = tools._run(["git", "rev-parse", "HEAD"])
-    if (pr["headRefOid"] != head or pr["headRefName"] != branch or pr["baseRefName"] != "main"
-            or pr["state"] != "OPEN" or pr["isCrossRepository"]):
-        raise RuntimeError(f"PR #{pr_number} does not match the pushed task commit on {branch}.")
-    return pr_number
+    target = tools.TaskPR(branch, pr_number, tools._run(["git", "rev-parse", "HEAD"]))
+    target.verify(repo)
+    return target
 
 
 def count_tool_calls(response: Any) -> int:
@@ -322,10 +350,10 @@ def pr_number_from_outputs(
     if sign_offs:
         for sign_off in reversed(sign_offs):
             pr_number = sign_off.get("pr_number")
-            if type(pr_number) is int and pr_number > 0:
+            if isinstance(pr_number, int):
                 return pr_number
     pattern = re.compile(
-        re.escape(f"https://github.com/{ALLOWED_REPO}/pull/") + r"([1-9][0-9]*)"
+        re.escape(f"github.com/{ALLOWED_REPO}/pull/") + r"(\d+)"
     )
     for output in outputs:
         messages = getattr(output, "messages", None) or []
@@ -345,7 +373,7 @@ def pr_number_from_outputs(
                     continue
                 result = getattr(content, "result", None)
                 if isinstance(result, str):
-                    match = pattern.fullmatch(result.strip())
+                    match = pattern.search(result)
                     if match:
                         return int(match.group(1))
     return None
@@ -408,18 +436,29 @@ def _user_message(text: str) -> Message:
     return Message(role="user", contents=[Content.from_text(text)])
 
 
-def _task_pr(repo: str, *, branch: str | None = None) -> int:
-    if branch is None:
-        branch = tools._run(["git", "branch", "--show-current"])
+async def _run_reviewer(agent, previous, session, review, config, outputs):
+    target = review.target
+    try:
+        review.before = len(Ledger(config.ledger_path).sign_offs(target.number))
+    except (OSError, ValueError, AttributeError) as exc:
+        raise TaskStalled("review_unavailable", str(exc), outputs) from exc
+    messages = _input_messages(previous)
+    messages.append(_user_message(
+        f"Verified task branch: {target.branch}. Review only PR #{target.number} "
+        f"at head {target.head}. If the head moved, stop and report it."
+    ))
+    with tools.review_task_issue(review.issue_number, target):
+        return await agent.run(messages=messages, session=session)
+
+
+def _task_pr(repo: str, branch: str) -> int:
     if not tools._BRANCH_RE.fullmatch(branch):
-        raise RuntimeError("expected the current task branch")
+        raise RuntimeError("expected a task branch")
     prs = json.loads(tools.list_open_prs(repo, head=branch))
-    if not isinstance(prs, list):
-        raise RuntimeError(f"GitHub did not return a PR list for {branch}.")
-    if len(prs) != 1:
-        raise RuntimeError(f"Expected exactly one open PR for {branch}; found {len(prs)}.")
+    if not isinstance(prs, list) or len(prs) != 1:
+        raise RuntimeError(f"Expected exactly one open PR for {branch}.")
     number = prs[0].get("number") if isinstance(prs[0], dict) else None
-    if type(number) is not int or number <= 0:
+    if type(number) is not int or number < 1:
         raise RuntimeError(f"GitHub did not return a valid PR number for {branch}.")
     return number
 
@@ -465,17 +504,17 @@ async def _watch_auto_merge(config: CrewConfig, pr_number: int, pr_id: str, head
 
 
 async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session: Any,
-                     outputs: list[Any], ledger: Ledger, before: int) -> str:
+                     outputs: list[Any], review: ReviewAttempt) -> str:
     repo = config.repo
-    pr_number = _task_pr(repo)
-    previous_head = None
+    pr_number = review.target.number
     log = logging.getLogger(__name__)
     for attempt in range(2):
-        fresh = ledger.sign_offs()[before:]
-        sign_off = next((row for row in reversed(fresh) if row.get("pr_number") == pr_number), {})
-        head = sign_off.get("head_sha")
-        if sign_off.get("verdict") != "approved" or not tools._valid_sha(head) or head == previous_head:
-            raise RuntimeError(f"PR #{pr_number} needs a fresh approval of its current commit")
+        sign_off = review.sign_off(config)
+        head = review.target.head
+        if sign_off.get("verdict") == "changes_requested":
+            return f"PR #{pr_number} needs rework; the crew did not merge it."
+        if sign_off.get("verdict") != "approved":
+            raise TaskStalled("no_review", f"PR #{pr_number} needs a fresh approval of its current commit", outputs)
         pr = tools._armable_pr(repo, pr_number, head)
         findings = tools._ship_findings(repo, pr_number, pr)
         if not findings:
@@ -497,8 +536,8 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
         log.warning("PR #%s blocked: %s", pr_number, findings)
         if attempt:
             raise RuntimeError(f"PR #{pr_number} still has blockers after one repair; left open")
-        before = len(ledger.sign_offs())
-        previous_head = head
+        review.target = None
+        review.before = None
         builder = roles["builder"]
         response = await builder.run(messages=[_user_message(
             f"Repair PR #{pr_number} on the existing task branch. Auto-merge is off. "
@@ -509,17 +548,21 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
             + "\n\n".join(findings)
         )], session=builder_session)
         outputs.append(response)
-        if not count_tool_calls(response) or _task_pr(repo) != pr_number:
+        if not count_tool_calls(response):
             raise RuntimeError(f"repair did not update the same PR #{pr_number}")
+        target = _verify_builder_pr(repo, review.branch)
+        if target.number != pr_number or target.head == head:
+            raise RuntimeError(f"repair did not update the same PR #{pr_number}")
+        review.target = target
         reviewer = roles["reviewer"]
-        outputs.append(await reviewer.run(
-            messages=_input_messages(response), session=reviewer.create_session(),
+        outputs.append(await _run_reviewer(
+            reviewer, response, reviewer.create_session(), review, config, outputs,
         ))
     raise AssertionError("unreachable")
 
 
 async def run_task(
-    roles: dict[str, Any], task: str, config: CrewConfig
+    roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None
 ) -> list[Any]:
     """Run one task through the crew, planner -> builder -> reviewer
     -> merger, in that order. `roles` is the dict `build_roles`
@@ -557,8 +600,8 @@ async def run_task(
     # Use only the original title/first line; model output and issue body
     # cannot convert a prepare-only run into a ship request.
     ship = task.partition("\n")[0].startswith("[ship] ")
-    ledger = Ledger(config.ledger_path)
-    before = len(ledger.sign_offs()) if ship else 0
+    if review is None:
+        review = ReviewAttempt(tools.task_branch_name(None, task))
     for name in _PARTICIPANT_ORDER:
         agent = roles[name]
         session = agent.create_session()
@@ -576,11 +619,15 @@ async def run_task(
             )
         else:
             if name == "merger" and ship:
-                status = await _ship_task(config, roles, builder_session, outputs, ledger, before)
+                status = await _ship_task(
+                    config, roles, builder_session, outputs, review,
+                )
                 # Report the observed result without another model call after merge.
                 response = AgentResponse(messages=[Message(
                     role="assistant", author_name="merger", contents=[Content.from_text(status)],
                 )])
+            elif name == "reviewer":
+                response = await _run_reviewer(agent, previous, session, review, config, outputs)
             else:
                 response = await agent.run(messages=_input_messages(previous), session=session)
         if name == "builder":
@@ -597,8 +644,10 @@ async def run_task(
             if count_tool_calls(response) == 0:
                 raise TaskStalled("builder_no_action", "Builder made no tool calls.", outputs)
             try:
-                _verify_builder_pr(config.repo)
-            except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                review.target = _verify_builder_pr(config.repo, review.branch)
+            except TaskLimitExceeded:
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
                 raise TaskStalled("builder_no_pr", str(exc), outputs) from exc
     return outputs
 

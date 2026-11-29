@@ -26,14 +26,19 @@ def review_env(monkeypatch, tmp_path):
     ("approved", "APPROVE"),
     ("changes_requested", "REQUEST_CHANGES"),
 ])
-def test_review_posts_then_records_sign_off(monkeypatch, review_env, verdict, flag):
+@pytest.mark.parametrize("current", [True, False])
+def test_review_posts_then_records_sign_off(monkeypatch, review_env, verdict, flag, current):
     calls = []
 
     def popen(cmd, *, env, **kwargs):
         calls.append((cmd, env))
-        assert review_env.sign_offs(42) == []
+        if len(calls) <= 2:
+            assert review_env.sign_offs(42) == []
+        else:
+            assert [entry["verdict"] for entry in review_env.sign_offs(42)] == ["approved"]
+        head = HEAD if len(calls) <= 2 or current else "b" * 40
         proc = Mock(returncode=0)
-        proc.communicate.return_value = (json.dumps({"headRefOid": HEAD}), "")
+        proc.communicate.return_value = (json.dumps({"headRefOid": head, "state": "OPEN", "isDraft": True}), "")
         return proc
 
     monkeypatch.setattr(tools.subprocess, "Popen", popen)
@@ -50,6 +55,25 @@ def test_review_posts_then_records_sign_off(monkeypatch, review_env, verdict, fl
                    "-f", f"event={flag}", "-f", "body=review notes"]
     assert env["GH_TOKEN"] == "reviewer-fixture"
     assert "GITHUB_TOKEN" not in env and "REVIEWER_GITHUB_TOKEN" not in env
+    if verdict == "approved" and current:
+        assert len(calls) == 4
+        cmd, env = calls[3]
+        assert cmd == ["gh", "pr", "ready", "42", "--repo", tools.ALLOWED_REPO]
+        assert env["GH_TOKEN"] == "crew-fixture"
+        assert "REVIEWER_GITHUB_TOKEN" not in env
+    else:
+        assert len(calls) == (3 if verdict == "approved" else 2)
+
+
+@pytest.mark.parametrize(("kwargs", "draft"), [({}, True), ({"draft": False}, False)])
+def test_open_pr_draft_default(monkeypatch, kwargs, draft):
+    url = f"https://github.com/{tools.ALLOWED_REPO}/pull/42"
+    run = Mock(return_value=url)
+    monkeypatch.setattr(tools, "_run", run)
+    assert tools.open_pr(tools.ALLOWED_REPO, "Title", "Body", "crew/task-42", **kwargs) == url
+    cmd = ["gh", "pr", "create", "--repo", tools.ALLOWED_REPO, "--head", "crew/task-42",
+           "--base", "main", "--title", "Title", "--body", "Body"]
+    run.assert_called_once_with(cmd + (["--draft"] if draft else []))
 
 
 def test_missing_review_token_never_falls_back(monkeypatch, review_env, mock_gh):
@@ -64,11 +88,13 @@ def test_failed_review_does_not_record_or_leak_output(monkeypatch, review_env, c
     monkeypatch.setattr(tools, "_pr_view", lambda *a: {"headRefOid": HEAD})
     proc = Mock(returncode=1)
     proc.communicate.return_value = ("", "error containing reviewer-fixture")
-    monkeypatch.setattr(tools.subprocess, "Popen", Mock(return_value=proc))
+    popen = Mock(return_value=proc)
+    monkeypatch.setattr(tools.subprocess, "Popen", popen)
     with pytest.raises(RuntimeError, match="gh api --hostname failed") as exc:
         tools.record_sign_off(42, "approved", HEAD)
     assert "reviewer-fixture" not in str(exc.value) + caplog.text
     assert review_env.sign_offs(42) == []
+    popen.assert_called_once()
 
 
 def test_moved_head_refuses_review(monkeypatch, review_env):

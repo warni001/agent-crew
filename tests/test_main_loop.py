@@ -47,6 +47,11 @@ def no_real_branch_setup(main_mod, monkeypatch):
     otherwise — a real setup would create branches in the checkout
     and fetch from the network, breaking the no-network contract."""
     monkeypatch.setattr(main_mod, "ensure_task_branch", lambda branch, ledger_path: branch)
+    target = require_crew("tools").TaskPR
+    verify = target.verify
+    monkeypatch.setattr(target, "verify", mock.Mock())
+    monkeypatch.setattr(main_mod, "close_task_issue", mock.Mock())
+    return verify
 
 
 def make_config(config_mod, **overrides):
@@ -219,18 +224,31 @@ def test_poll_seconds_env_override(main_mod, monkeypatch):
     assert main_mod.poll_seconds() == 30
 
 
-def _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, notes=""):
+HEAD = "a" * 40
+
+
+def _snapshot(review, ledger, number=1, head=HEAD):
+    review.target = require_crew("tools").TaskPR(review.branch, number, head)
+    review.before = len(ledger.sign_offs(number))
+
+
+def _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, notes="", issue_number=None):
     """A reviewer sign-off in the local sign-off ledger file."""
     ledger_mod.Ledger(path).record(
-        "review_sign_off", pr_number=pr_number, verdict=verdict, notes=notes
+        "review_sign_off", pr_number=pr_number, verdict=verdict, notes=notes,
+        issue_number=issue_number, head_sha=HEAD
     )
 
 
 def _run_task_recording_sign_off(ledger_mod, path, outputs, verdict="approved", **kw):
     """A mocked run_task that records a sign-off mid-run, like the
     real reviewer tool does, then returns the workflow outputs."""
-    async def _run(workflow, task, config):
-        _record_sign_off(ledger_mod, path, verdict=verdict, **kw)
+    async def _run(workflow, task, config, *, review):
+        try:
+            _snapshot(review, ledger_mod.Ledger(path), kw.get("pr_number", 1))
+        except OSError:
+            pass  # The settlement test exercises an unavailable snapshot.
+        _record_sign_off(ledger_mod, path, verdict=verdict, issue_number=review.issue_number, **kw)
         return outputs
     return mock.AsyncMock(side_effect=_run)
 
@@ -289,9 +307,11 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
         return mock.Mock()
 
     monkeypatch.setattr(main_mod, "build_roles", build_roles)
-    async def _run(workflow, task, config):
+    async def _run(workflow, task, config, *, review):
+        assert review.issue_number == 7 and review.branch == "crew/task-7"
+        _snapshot(review, ledger)
         seen.append(task)
-        _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1)
+        _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, issue_number=7)
         return ["merged PR #1"]
 
     monkeypatch.setattr(main_mod, "run_task", _run)
@@ -372,7 +392,8 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
 
-    async def _run(workflow, task, config):
+    async def _run(workflow, task, config, *, review):
+        _snapshot(review, ledger, 8)
         _record_sign_off(
             ledger_mod, path, verdict="changes_requested",
             pr_number=7, notes="fix the test",
@@ -562,25 +583,60 @@ def test_stalled_run_closes_and_tags_original_issue(main_mod, config_mod, ledger
     main_mod.report_done.assert_not_called()
 
 
-def test_review_stalled_run_closes_with_review_reason(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_rejection_requeues_original_issue(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, interrupted,
+):
     path = str(tmp_path / "ledger.jsonl")
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
+    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
-    monkeypatch.setattr(
-        main_mod, "run_task",
-        _run_task_recording_sign_off(
-            ledger_mod, path, ["merged nothing"], verdict="changes_requested",
-            pr_number=7, notes="fix the test",
-        ),
-    )
+    queued = [issue(42, "do the thing", "Original body")]
+    head = "a" * 40
+
+    async def run(roles, task, config, *, review):
+        assert review.issue_number == 42
+        assert "Work on branch: crew/task-42" in task
+        if "Re-queue notes" in task:
+            _snapshot(review, ledger, 7, "b" * 40)
+            ledger.record("review_sign_off", issue_number=42, pr_number=7,
+                          verdict="approved", head_sha="b" * 40)
+            return ["fixed PR #7"]
+        _snapshot(review, ledger, 7)
+        ledger.record("review_sign_off", issue_number=42, pr_number=7,
+                      verdict="approved", head_sha=head)
+        ledger.record("review_sign_off", issue_number=42, pr_number=7,
+                      verdict="changes_requested", head_sha=head, notes="fix the test")
+        if interrupted:
+            raise RuntimeError("workflow interrupted after review")
+        return ["reviewed PR #7"]
+
+    def requeue(repo, number, sign_off):
+        assert (repo, number) == (config.repo, 42)
+        assert sign_off == ledger.sign_offs(7)[-1]
+        queued[0] = issue(42, queued[0]["title"], "Re-queue notes: fix the test\n\nOriginal body")
+        return "https://example/issues/42"
+
+    monkeypatch.setattr(main_mod, "run_task", run)
+    monkeypatch.setattr(main_mod, "requeue_task_issue", requeue)
+    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
-    assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=42) == 1
-    stalled.assert_called_once()
-    summary = stalled.call_args.args[2]
-    assert "fix the test" in summary
-    close.assert_called_once_with(config.repo, 42, f"Stalled: review\n\n{summary}")
-    tag.assert_called_once_with(config.repo, 42)
+    first = main_mod.next_task_issue(config, ledger)
+    assert main_mod.run_one_task(config, ledger, first["task"], first["number"]) == 1
+    assert [row["event"] for row in ledger.entries()][-2:] == ["task_rework", "spend"]
+    for feedback in (stalled, close, tag, main_mod.report_done):
+        feedback.assert_not_called()
+
+    retry = main_mod.next_task_issue(config, ledger)
+    assert retry["number"] == first["number"] == 42
+    assert "fix the test" in retry["task"]
+    assert main_mod.run_one_task(config, ledger, retry["task"], retry["number"]) == 0
+    close.assert_called_once_with(config.repo, 42, "Done: the task finished.")
+    assert [row["branch"] for row in ledger.entries() if row["event"] == "task_started"] == [
+        "crew/task-42", "crew/task-42",
+    ]
 
 
 def test_review_unavailable_stall_closes_source_issue_once(
@@ -701,3 +757,93 @@ def test_next_task_issue_default_task_has_no_number(main_mod, config_mod, ledger
     monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
     picked = main_mod.next_task_issue(config, ledger)
     assert picked == {"task": main_mod.DEFAULT_TASK, "number": None}
+
+
+@pytest.mark.parametrize(("cap", "stop_after_first", "expected"), [
+    (None, False, [1]),
+    ("2", False, [1, 3]),
+    ("2", True, [1]),
+])
+def test_main_limits_task_starts_per_poll(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, cap, stop_after_first, expected,
+):
+    ledger = make_ledger(ledger_mod, tmp_path)
+    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", PROJECT_ENDPOINT)
+    if cap is None:
+        monkeypatch.delenv("CREW_MAX_TASKS_PER_POLL", raising=False)
+    else:
+        monkeypatch.setenv("CREW_MAX_TASKS_PER_POLL", cap)
+    monkeypatch.setattr(main_mod, "build_ledger", lambda config: ledger)
+    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    queued = [issue(1, "Oldest"), issue(2, "Oldest"), issue(3, "Next"), issue(4, "Later")]
+    listing = mock.Mock(return_value=queued)
+    monkeypatch.setattr(main_mod, "list_task_issues", listing)
+    started = []
+    slept = []
+
+    def run(config, ledger, task, *, issue_number):
+        started.append(issue_number)
+        ledger.record("task_failed", task=task)
+        return 1
+
+    def stop(*args):
+        return "test stop" if slept or (stop_after_first and started) else None
+
+    monkeypatch.setattr(main_mod, "run_one_task", run)
+    monkeypatch.setattr(main_mod, "stop_reason", stop)
+    monkeypatch.setattr(main_mod.time, "sleep", slept.append)
+    assert main_mod.main([]) == 0
+    assert started == expected
+    listing.assert_called_once()
+    assert bool(slept) is not stop_after_first
+    next_issue = main_mod.next_task_issue(make_config(config_mod), ledger)
+    assert next_issue["number"] == (4 if expected == [1, 3] else 3)
+
+
+@pytest.mark.parametrize("verdict", ["approved", "changes_requested"])
+@pytest.mark.parametrize("mismatch", ["pr", "issue", "head", "stale", "moved", "superseded"])
+def test_unverified_verdict_cannot_finish_or_requeue(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, verdict, mismatch,
+    no_real_branch_setup,
+):
+    tools = require_crew("tools")
+    ledger = make_ledger(ledger_mod, tmp_path)
+    config = make_config(config_mod, CREW_LEDGER_PATH=str(ledger.path))
+    fields = dict(issue_number=42, pr_number=7, head_sha=HEAD, verdict=verdict)
+    if mismatch == "pr":
+        fields["pr_number"] = 8
+    elif mismatch == "issue":
+        fields["issue_number"] = 41
+    elif mismatch == "head":
+        fields["head_sha"] = "b" * 40
+    elif mismatch == "stale":
+        ledger.record("review_sign_off", **fields)
+
+    async def run(roles, task, config, *, review):
+        _snapshot(review, ledger, 7)
+        if mismatch != "stale":
+            ledger.record("review_sign_off", **fields)
+        if mismatch == "superseded":
+            ledger.record("review_sign_off", **(fields | {"head_sha": "b" * 40}))
+        # Also exercise the error-path re-queue decision.
+        if verdict == "changes_requested":
+            raise RuntimeError("interrupted after review")
+        return ["reviewed"]
+
+    if mismatch == "moved":
+        monkeypatch.setattr(tools.TaskPR, "verify", no_real_branch_setup)
+        monkeypatch.setattr(tools, "_pr_view", mock.Mock(return_value={
+            "headRefOid": "b" * 40, "headRefName": "crew/task-42", "baseRefName": "main",
+            "state": "OPEN", "isCrossRepository": False,
+        }))
+    monkeypatch.setattr(main_mod, "run_task", run)
+    monkeypatch.setattr(main_mod, "build_roles", mock.Mock())
+    monkeypatch.setattr(main_mod, "requeue_task_issue", requeue := mock.Mock())
+    _stall_mocks(main_mod, monkeypatch)
+    assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
+    requeue.assert_not_called()
+    main_mod.report_done.assert_not_called()
+    assert ledger.entries()[-2]["event"] == (
+        "task_stalled" if verdict == "approved" else "task_failed"
+    )

@@ -57,7 +57,7 @@ class FakeAgent:
         return self.replies.pop(0)
 
 
-def _pair_response(text="plan is ready", *, result="file contents", path="crew/roles.py"):
+def _pair_response(text="plan is ready", *, result="file contents", path="crew/roles.py", exception=None):
     """A tool-using agent's response: call + result + final text.
 
     This is what a real Agent returns after its client-side function
@@ -73,7 +73,7 @@ def _pair_response(text="plan is ready", *, result="file contents", path="crew/r
                 ),
             ]),
             Message(role="tool", contents=[
-                Content.from_function_result(call_id="call_1", result=result),
+                Content.from_function_result(call_id="call_1", result=result, exception=exception),
             ]),
             Message(role="assistant", contents=[Content.from_text(f'Files: ["crew/roles.py"]\n{text}')]),
         ],
@@ -121,7 +121,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     builder."""
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
-    monkeypatch.setattr(orch_mod, "_verify_builder_pr", Mock(return_value=42))
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     roles = {
         name: FakeAgent([_text_response(f"{name} did its part")], name=name)
         for name in ("planner", "reviewer", "merger")
@@ -151,7 +151,9 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
         'Files: ["crew/roles.py"]\nplanner did its part'
     ]
     assert [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"] == [
-        "builder did its part"
+        "builder did its part",
+        f"Verified task branch: {orch_mod.tools.task_branch_name(None, 'do the thing')}. "
+        f"Review only PR #42 at head {'a' * 40}. If the head moved, stop and report it.",
     ]
     assert [c.text for c in _contents(roles["merger"].calls[0]) if c.type == "text"] == [
         "reviewer did its part"
@@ -172,7 +174,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     """
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
-    monkeypatch.setattr(orch_mod, "_verify_builder_pr", Mock(return_value=42))
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     roles = {
         "planner": FakeAgent([_pair_response()], name="planner"),
         "builder": FakeAgent([_tool_response("got it")], name="builder"),
@@ -198,7 +200,7 @@ def test_next_agent_gets_only_the_previous_response(monkeypatch):
     conversation: the receiver never sees the original task."""
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
-    monkeypatch.setattr(orch_mod, "_verify_builder_pr", Mock(return_value=42))
+    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     roles = {
         "planner": FakeAgent([_pair_response()], name="planner"),
         "builder": FakeAgent([_tool_response("got it")], name="builder"),
@@ -229,6 +231,8 @@ def test_roles_are_four_chained_agents_no_manager():
 @pytest.mark.parametrize("planner_reply, reason, detail", [
     (_pair_response(result="Error: Function failed.", path="README.md"),
      "planner_unverified", "README.md"),
+    (_pair_response(result=None, path="missing.py", exception=FileNotFoundError("missing file")),
+     "planner_unverified", "read_file('missing.py'): missing file"),
     (_pair_response(path="README.md"), "planner_unverified", "crew/roles.py"),
     (_pair_response(), "builder_no_pr", "valid PR number"),
 ])
@@ -276,7 +280,10 @@ def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):
     monkeypatch.setattr(tools, "list_open_prs", Mock(return_value='[{"number":42}]'))
     pr = dict(headRefOid=head, headRefName=branch, baseRefName="main", state="OPEN", isCrossRepository=False)
     monkeypatch.setattr(tools, "_pr_view", Mock(return_value=pr))
-    assert flow._verify_builder_pr(tools.ALLOWED_REPO) == 42
+    assert flow._verify_builder_pr(tools.ALLOWED_REPO, branch) == tools.TaskPR(branch, 42, head)
     pr["headRefOid"] = "b" * 40
     with pytest.raises(RuntimeError, match="does not match the pushed task commit"):
-        flow._verify_builder_pr(tools.ALLOWED_REPO)
+        flow._verify_builder_pr(tools.ALLOWED_REPO, branch)
+    monkeypatch.setattr(tools, "_run", Mock(return_value="crew/task-other"))
+    with pytest.raises(RuntimeError, match="Expected the task checkout"):
+        flow._verify_builder_pr(tools.ALLOWED_REPO, branch)
