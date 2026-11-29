@@ -8,9 +8,9 @@ Actions workflow (GITHUB_TOKEN, packages: write). There is deliberately
 no docker-push tool or function in this module; do not add one.
 
 Scope lock: every GitHub function refuses any repo other than
-warni001/agent-crew. The shell tool only runs an allowlisted prefix set
-and rejects shell metacharacters, so a prompt-injected command cannot
-escape it. No tool ever prints or returns a token.
+warni001/agent-crew. The shell tool checks command prefixes, rejects
+standalone shell operator tokens, and runs argv without a shell.
+No tool ever prints or returns a token.
 """
 
 from __future__ import annotations
@@ -733,12 +733,13 @@ def run_pytest(extra_args: str = "") -> str:
 def run_shell(command: str) -> str:
     """Run one allowlisted shell command (git, pytest, compileall, ls, cat).
 
-    Rejects shell metacharacters, so chained commands cannot smuggle
-    anything past the allowlist. Refusals are logged, not just raised:
-    a refusal is a failed tool call too, and the framework's log line
-    for it carries no detail.
+    Rejects standalone shell operator tokens. Metacharacters embedded in
+    quoted arguments are passed as data; no shell interprets them.
+    Refusals are logged, not just raised: a refusal is a failed tool
+    call too, and the framework's log line for it carries no detail.
     """
-    if any(tok in command for tok in _SHELL_FORBIDDEN):
+    cmd = shlex.split(command)
+    if any(tok in _SHELL_FORBIDDEN for tok in cmd):
         logging.getLogger("crew.tools").warning(
             "run_shell refused command with shell metacharacters: %r", command
         )
@@ -751,7 +752,6 @@ def run_shell(command: str) -> str:
             "refusing command outside the allowlist "
             f"(git/pytest/compileall/ls/cat/pwd): {command!r}"
         )
-    cmd = shlex.split(command)
     if cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"]:
         return _run_offline_pytest(cmd)
     return _run(cmd, timeout=300)
