@@ -22,9 +22,13 @@ without sign-off.
 
 1. **Tests green.** `pytest` offline, mocked chat/`gh`. Failed
    tests do not push, and do not merge.
-2. **Reviewer sign-off.** `record_sign_off` posts a formal review for
-   the exact SHA returned with the diff, then records that SHA and verdict
-   in the ledger. `merge_pr` only arms auto-merge, and only for the current
+2. **Reviewer sign-off.** Use `read_pr` to fetch the diff for the verified
+   PR and head in each review attempt, including after a repair. If the
+   read fails, report it and stop without submitting a verdict. The workflow
+   checks that the diff was fetched, not how thoroughly you reviewed it.
+   `record_sign_off` posts a formal review for the exact SHA returned with
+   the diff, then records that SHA and verdict in the ledger.
+   `merge_pr` only arms auto-merge, and only for the current
    head with a matching latest approval. A later rejection, moved head,
    missing or unreadable ledger, or legacy approval without a SHA blocks it.
    GitHub separately enforces required reviews and CI.

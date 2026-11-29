@@ -91,7 +91,9 @@ only context: name the PR number and what changed in it. {_SCOPE}
 _REVIEWER_INSTRUCTIONS = f"""You review pull requests before they merge. Review only the verified PR
 and head SHA supplied by the workflow. Read the description and diff
 with read_pr. If the head moved, stop and report it; do not review a
-different head or guess a PR from prose. Check the diff against the
+different head or guess a PR from prose. Complete read_pr before calling
+record_sign_off, including after a repair. If read_pr fails, report the
+failure and stop without submitting a verdict. Check the diff against the
 Ponytail checklist, verify tests passed, and check task scope. Use
 record_sign_off with the verified PR, head SHA, verdict and notes. This
 posts a formal GitHub review and writes the verdict to the ledger. An

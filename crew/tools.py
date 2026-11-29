@@ -446,13 +446,25 @@ class TaskPR:
             raise RuntimeError(f"PR #{self.number} does not match the pushed task commit on {self.branch}.")
 
 
-_review_target: ContextVar[TaskPR | None] = ContextVar("review_target", default=None)
+@dataclass
+class _ReviewContext:
+    issue_number: int | None
+    target: TaskPR
+    diff_read: bool = False
+
+
+_review_context: ContextVar[_ReviewContext | None] = ContextVar("review_context", default=None)
 
 
 def read_pr(repo: str, pr_number: int) -> str:
     """Read a PR's title and description and its diff at a pinned head SHA."""
+    review = _review_context.get()
+    if review is not None and pr_number != review.target.number:
+        raise RuntimeError("read_pr requires the verified task PR")
     pr = _pr_view(repo, pr_number, "title,body,baseRefOid,headRefOid")
     base, head = pr["baseRefOid"], pr["headRefOid"]
+    if review is not None and head != review.target.head:
+        raise RuntimeError("PR head moved; stop and report it")
     if not (_valid_sha(base) and _valid_sha(head)):
         raise RuntimeError("GitHub did not return valid PR commit IDs")
     diff = _run([
@@ -461,7 +473,11 @@ def read_pr(repo: str, pr_number: int) -> str:
     ], raw_stdout=True)
     if len(diff) > _READ_MAX_OUTPUT:
         raise RuntimeError("PR diff is too large to review with read_pr")
-    return f"Head SHA: {head}\nTitle: {pr['title']}\n\n{pr['body'] or ''}\n\nDiff:\n{diff}"
+    result = f"Head SHA: {head}\nTitle: {pr['title']}\n\n{pr['body'] or ''}\n\nDiff:\n{diff}"
+    if review is not None:
+        # Tool calls may run in separate asyncio tasks sharing this context value.
+        review.diff_read = True
+    return result
 
 
 def open_pr(
@@ -484,21 +500,16 @@ def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
     )
 
 
-_review_task_issue: ContextVar[int | None] = ContextVar("review_task_issue", default=None)
-
-
 @contextmanager
 def review_task_issue(issue_number: int | None, target: TaskPR):
-    """Bind formal review to the workflow's verified PR and source issue."""
+    """Bind formal review and its diff read to one workflow review attempt."""
     if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
         raise ValueError("issue number must be a positive integer")
-    token = _review_task_issue.set(issue_number)
-    target_token = _review_target.set(target)
+    token = _review_context.set(_ReviewContext(issue_number, target))
     try:
         yield
     finally:
-        _review_target.reset(target_token)
-        _review_task_issue.reset(token)
+        _review_context.reset(token)
 
 
 def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "") -> str:
@@ -519,11 +530,14 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         message = "missing REVIEWER_GITHUB_TOKEN: cannot post a formal GitHub review"
         logging.getLogger("crew.tools").warning(message)
         raise RuntimeError(message)
-    issue_number = _review_task_issue.get()
-    target = _review_target.get()
-    if target is not None:
+    review = _review_context.get()
+    issue_number = review.issue_number if review is not None else None
+    if review is not None:
+        target = review.target
         if (pr_number, head_sha) != (target.number, target.head):
             raise RuntimeError("review requires the verified task PR and head")
+        if not review.diff_read:
+            raise RuntimeError("complete read_pr for the verified task PR and head before signing off")
         target.verify(ALLOWED_REPO)
     elif _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
         raise RuntimeError("PR head moved since the diff was read; review the new head")
