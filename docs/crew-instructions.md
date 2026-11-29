@@ -185,8 +185,8 @@ any limit does not automatically delete a resource group.
 
 ## Models
 
-- All roles: GPT-5.4 Mini, version `2026-03-17`, westus3, Data Zone
-  Standard (200K TPM quota, verified live Nov 27)
+- All roles default to the GPT-6.2 Sol deployment `gpt-6-2-sol`.
+  GPT-5.4 Mini is deployed separately; there is no automatic failover.
 - Endpoint: `https://foundry-gpt-vaxvu3c2.openai.azure.com` (classic
   Azure OpenAI; derived from the Foundry project endpoint
   `https://foundry-gpt-vaxvu3c2.services.ai.azure.com/api/projects/crew`)
@@ -194,6 +194,95 @@ any limit does not automatically delete a resource group.
   Foundry). Do not attempt a Claude deployment.
 - `agent-framework==1.26.0` exactly — versions 1.26.1/1.26.2 were
   hijacked and removed, never install them.
+
+## Foundry 429 diagnosis — 2026-11-29
+
+The live export in [#145](https://github.com/warni001/agent-crew/issues/145)
+shows **98 of 237 HTTP attempts returned 429 (41.4%)**, with no other
+HTTP errors. These are attempt rates, not logical-call or task failure rates.
+
+| Export window | HTTP 429s / attempts |
+|---|---:|
+| #126 rework | 54 / 130 (41.5%) |
+| #141 round 2 | 35 / 87 (40.2%) |
+| Handover near 02:00 UTC (unattributed) | 9 / 20 (45.0%) |
+
+The two active windows reported about 244K and 258K tokens/min; idle
+buckets showed no traffic. Both mapped runs ended despite throttling.
+That does not show that each logical request recovered or measure time
+spent sleeping before retries. All recorded crew usage was Sol, but the
+account counts do not prove every 429 was on Sol. Neither the available
+historical logs nor the clobbered ledger supports a per-role breakdown.
+The handover bucket cannot be assigned to either run or to the planner
+alone, and does not establish overlap.
+
+**Diagnosis:** The evidence supports load-correlated Foundry throttling
+while tasks were active. If Sol is confirmed to have a Standard allocation
+of 250K TPM, token-admission pressure is the leading explanation: reported
+throughput was near that level, and Azure's admission estimate differs
+from reported usage tokens. Five-minute account averages cannot separate
+sustained token pressure from short RPM bursts, brief caller overlap, or
+retry amplification. Retries follow the first rejection: they can add
+load and wall time but do not explain what triggered it.
+
+**What is verified and what is missing:**
+
+- **Limits.** The export shows capacity values of 250 for Sol and 200 for
+  Mini, labelled PTU without showing live `sku.name`. `infra/main.bicep`
+  declares `GlobalStandard` for Sol and `DataZoneStandard` for Mini;
+  `infra/main.bicepparam` already defaults to 250 and 200 respectively.
+  No live ARM read was made from an authorized runtime for this diagnosis.
+  Use `DefaultAzureCredential` with managed identity and read-only ARM
+  REST via `urllib.request` to retrieve both deployments' `sku.name`,
+  `sku.capacity`, and any returned rate-limit metadata. Check effective
+  TPM and model-specific RPM against the Foundry quota page or
+  [Microsoft's quota guidance](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/quota).
+  If the live SKUs and Standard units match the template, expect 250K and
+  200K TPM; do not convert PTUs to TPM if either deployment is provisioned.
+  The reported 1M TPM Sol pool is subscription allocation, not the
+  deployment ceiling. The empty regional usage response and missing
+  utilization series establish neither zero usage nor available headroom.
+- **Attribution.** Historical deployment and revision attribution are
+  unverified. Query `AzureOpenAIRequests` for the export window by
+  `ModelDeploymentName` and status, at one-minute resolution if supported.
+  Check retained revision and replica timings around 02:00 UTC. If those
+  dimensions or timestamps are unavailable, record the gap. On the next
+  normal run, capture attempt timestamps, role, revision, deployment,
+  logical-call correlation ID, sanitized 429 reason and selected rate-limit
+  and retry header values, and actual retry sleep. Do not log prompts,
+  authentication tokens, or raw headers. Do not generate load to force 429s.
+- **Retries.** `requirements.txt` pins `agent-framework-openai` but does
+  not directly pin `openai`. `crew/clients.py` passes the deployment,
+  classic endpoint, Entra credential and `preview` API version without a
+  retry or timeout override. The deployed image's packages were not
+  inspected, so the resolved `openai` version, underlying client
+  construction, retry count, header precedence, backoff, jitter and timeout
+  are unverified. Inspect those packages in the deployed image rather than
+  assuming SDK defaults. Transport retries within one awaited request
+  are distinct from tool-follow-up requests and builder no-action
+  re-invocations. Roles are awaited and tasks run sequentially within
+  each process; that does not rule out overlapping revisions or callers.
+
+**Recommended order:**
+
+1. **Verify the live limits and observe one normal run first.** Read-only
+   checks cost little, change no runtime behavior, and distinguish which
+   fix is worth trying. If the observations require runtime changes,
+   track **Restore durable, sanitized Foundry attempt telemetry** separately.
+2. **Raise Sol allocation only if the deployment limit is the bottleneck.**
+   This could have a large effect with little operational work if Standard
+   quota headroom exists. Verify SKU, cost, and headroom first; more quota
+   will not fix a different service limit. Compare 429 rate, retry sleep,
+   and task duration across comparable runs before keeping the change.
+3. **Reduce avoidable context or tool output, or pilot one lower-risk role
+   on Mini.** Either may reduce Sol load at moderate effort. Measure lost
+   context, quality or rework regressions, and pressure moved to Mini.
+   Prefer a measured role pilot to automatic failover mid-session.
+4. **Change pacing or retries only if attempt traces justify it.** Targeted
+   pacing or honoring observed server hints may reduce rejected attempts.
+   Blanket sleeps add latency and consume the task deadline without adding
+   throughput. Do not re-serialize sequential roles; stagger starts only
+   if independent callers or revisions demonstrably overlap.
 
 ## First task
 
