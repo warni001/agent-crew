@@ -874,14 +874,16 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
     report = dict(number=200, title="[crew] Stalled: Source", state="open", labels=[],
                   body="<!-- crew-settlement: issue:113 -->\n\nTask stalled: Source", user={"id": 1})
     foreign = dict(report, number=201, user={"id": 2})
-    settings = {"linked": True, "pr": "OPEN", "fail_patch": False}
+    settings = {"linked": True, "pr": "OPEN", "fail_patch": False,
+                "closing_prs": [], "older_prs": [], "extra_native": []}
+    extra = dict(blocker, number=131)
     comments = []
 
     def gh(cmd, *, raw_stdout):
         assert raw_stdout and cmd[:2] == ["gh", "api"]
         if cmd[2] == "graphql":
             return json.dumps([{"data": {"repository": {"issue": {
-                "closedByPullRequestsReferences": {"nodes": []},
+                "closedByPullRequestsReferences": {"nodes": settings["closing_prs"]},
             }}}}])
         assert cmd[2:4] == ["--hostname", "github.com"]
         path = next(arg.removeprefix(f"repos/{repo}/issues") for arg in cmd
@@ -891,11 +893,13 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
         elif path == "?state=open&per_page=100":
             result = [[row for row in (report, foreign) if row["state"] == "open"]]
         elif path == "/113/dependencies/blocked_by?per_page=100":
-            result = [[blocker]] if settings["linked"] else [[]]
+            result = [[blocker, *settings["extra_native"]] if settings["linked"] else []]
         elif path == "/200/comments?per_page=100":
             result = [[{"user": {"id": 1}, "body": text} for text in comments]]
         elif path == f"/{blocker['number']}":
             result = blocker
+        elif path == "/131":
+            result = extra
         else:
             assert path == "/113"
             if "PATCH" in cmd:
@@ -912,7 +916,9 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
     def list_json(repo, args):
         if args[:2] == ["pr", "list"]:
             assert args[args.index("--head") + 1] == f"crew/task-{blocker['number']}"
-            return [{"number": 202, "state": settings["pr"], "baseRefName": "main",
+            assert not settings["closing_prs"], "explicit closing links bypass branch history"
+            return [*settings["older_prs"],
+                    {"number": 202, "state": settings["pr"], "baseRefName": "main",
                      "isCrossRepository": False}]
         return [source] if source["state"] == "open" else []
 
@@ -939,11 +945,13 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
 def test_blocked_task_resumes_after_merge_and_partial_update(main_mod, blocked_queue, monkeypatch):
     config, ledger, source, blocker, report, foreign, settings, comments = blocked_queue
     assert main_mod.next_task_issue(config, ledger) is None
-    assert source["body"] == "blocked-by: #130\nOriginal body"
+    assert source["body"] == "blocked-by: #130 <!-- crew-native-blocker -->\nOriginal body"
     assert report["state"] == "open"
 
     blocker.update(state="closed", state_reason="completed")
     settings.update(pr="MERGED", fail_patch=True)
+    settings["older_prs"] = [{"number": 150, "state": "CLOSED", "baseRefName": "main",
+                              "isCrossRepository": False}]
     assert main_mod.next_task_issue(config, ledger) is None
     assert report["state"] == "closed" and foreign["state"] == "open"
     assert source["state"] == "closed" and "crew-unblock:" not in source["body"]
@@ -965,6 +973,55 @@ def test_blocked_task_resumes_after_merge_and_partial_update(main_mod, blocked_q
     assert main_mod.run_one_task(config, ledger, retry["task"], retry["number"]) == 1
     [started] = [entry for entry in ledger.entries() if entry["event"] == "task_started"]
     assert started["branch"] == "crew/task-113"
+
+
+def test_branch_merge_does_not_override_unmerged_closing_link(main_mod, blocked_queue):
+    config, ledger, source, blocker, report, _, settings, comments = blocked_queue
+    blocker.update(state="closed", state_reason="completed")
+    settings.update(pr="MERGED", closing_prs=[{
+        "number": 150, "baseRefName": "main", "merged": False,
+        "repository": {"nameWithOwner": config.repo},
+    }])
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert source["state"] == "closed" and report["state"] == "open"
+    assert "without landing" in comments[0]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_unlink_removes_only_native_mirror(main_mod, blocked_queue, manual):
+    config, ledger, source, blocker, report, _, settings, _ = blocked_queue
+    settings["extra_native"] = [dict(blocker, number=131)]
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert "blocked-by: #131 <!-- crew-native-blocker -->\n" in source["body"]
+
+    if manual:
+        source["body"] += "\nblocked-by: #131\n"
+    settings["extra_native"] = []
+    blocker.update(state="closed", state_reason="completed")
+    settings["pr"] = "MERGED"
+    retry = main_mod.next_task_issue(config, ledger)
+    assert "#131 <!-- crew-native-blocker -->" not in source["body"]
+    if manual:
+        assert retry is None
+        assert source["body"].endswith("\nblocked-by: #131\n")
+        assert source["state"] == "closed" and report["state"] == "open"
+    else:
+        assert retry["number"] == 113
+        assert "crew-unblock: 1; 130" in source["body"]
+        assert report["state"] == "closed"
+
+
+def test_unlinking_last_native_blocker_keeps_stall(main_mod, blocked_queue):
+    config, ledger, source, _, report, _, settings, comments = blocked_queue
+    original = source["body"]
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert "crew-native-blocker" in source["body"]
+
+    settings["linked"] = False
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert source["body"] == original
+    assert source["state"] == "closed" and report["state"] == "open"
+    assert not comments
 
 
 @pytest.mark.parametrize("reason", ["completed", "duplicate", "not_planned", "cap"])

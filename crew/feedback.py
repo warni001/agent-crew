@@ -207,6 +207,8 @@ def tag_task_stalled(repo: str, issue_number: int) -> None:
 
 
 _BLOCKED_BY = re.compile(r"^[ \t]*blocked-by[ \t]*:", re.IGNORECASE)
+_NATIVE_MIRROR = " <!-- crew-native-blocker -->"
+_BLOCKER_LINE = re.compile(r"[ \t]*blocked-by[ \t]*:[ \t]*#([1-9][0-9]*)[ \t]*", re.IGNORECASE)
 _UNBLOCK = re.compile(r"(?m)^<!-- crew-unblock: ([12]); ([1-9][0-9]*(?:,[1-9][0-9]*)*) -->$")
 
 
@@ -449,25 +451,26 @@ def _blocker_outcome(repo: str, number: int) -> str:
         "nodes{number baseRefName merged repository{nameWithOwner}} pageInfo{hasNextPage endCursor}"
         "}}}}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
     ], raw_stdout=True))
-    prs = {}
-    for page in pages:
-        for pr in page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]:
-            prs[pr["repository"]["nameWithOwner"], pr["number"]] = (
-                pr["merged"] is True and pr["baseRefName"] == "main"
-            )
-    if TASK_LABEL in labels:
-        for pr in _gh_json(repo, [
-            "pr", "list", "--head", task_branch_name(number, ""), "--state", "all", "--limit", "100",
-            "--json", "number,state,baseRefName,isCrossRepository",
-        ]):
-            if pr["isCrossRepository"] is False:
-                prs[repo, pr["number"]] = pr["state"] == "MERGED" and pr["baseRefName"] == "main"
-    if prs:
-        return "landed" if all(landed and target_repo == repo
-                               for (target_repo, _), landed in prs.items()) else "unlanded"
-    # Legacy failed crew attempts could be closed as completed; without a
-    # merged PR a crew-task closure is not sufficient evidence.
-    return "unlanded" if TASK_LABEL in labels else "landed"
+    linked_prs = [
+        pr for page in pages
+        for pr in page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]
+    ]
+    if linked_prs:
+        return "landed" if all(
+            pr["repository"]["nameWithOwner"] == repo
+            and pr["merged"] is True and pr["baseRefName"] == "main"
+            for pr in linked_prs
+        ) else "unlanded"
+    if TASK_LABEL not in labels:
+        return "landed"
+    # Branch history is only a fallback. An abandoned PR doesn't veto
+    # a replacement that merged into this repo's main.
+    branch_prs = _gh_json(repo, [
+        "pr", "list", "--head", task_branch_name(number, ""), "--state", "all", "--limit", "100",
+        "--json", "state,baseRefName,isCrossRepository",
+    ])
+    return "landed" if any(pr["isCrossRepository"] is False and pr["state"] == "MERGED"
+                           and pr["baseRefName"] == "main" for pr in branch_prs) else "unlanded"
 
 
 def _update_unblock_reports(repo: str, issue: dict, body: str, explanation: str = "") -> None:
@@ -502,20 +505,30 @@ def _reconcile_blockers(repo: str, number: int) -> None:
     consumed = {int(part) for _, ids in history for part in ids.split(",")}
     blockers = set()
     remaining = []
+    without_mirrors = []
     for line in body.splitlines(keepends=True):
+        directive = line.rstrip("\r\n")
+        if (directive.endswith(_NATIVE_MIRROR)
+                and _BLOCKER_LINE.fullmatch(directive.removesuffix(_NATIVE_MIRROR))):
+            continue
+        without_mirrors.append(line)
         if not _BLOCKED_BY.match(line):
             remaining.append(line)
             continue
-        match = re.fullmatch(r"[ \t]*blocked-by[ \t]*:[ \t]*#([1-9][0-9]*)[ \t]*", line.rstrip("\r\n"), re.I)
+        match = _BLOCKER_LINE.fullmatch(directive)
         if not match or int(match[1]) == number:
             raise ValueError("expected blocked-by: #<same-repo issue number>")
         blockers.add(int(match[1]))
     native = _native_blockers(repo, number)
     linked = native - consumed - blockers
-    if linked:
-        mirror = "".join(f"blocked-by: #{n}\n" for n in sorted(linked)) + body
-        _issue_api(repo, f"/{number}", "--method", "PATCH", "-f", f"body={mirror}")
-        blockers.update(linked)
+    refreshed_body = (
+        "".join(f"blocked-by: #{n}{_NATIVE_MIRROR}\n" for n in sorted(linked))
+        + "".join(without_mirrors)
+    )
+    if refreshed_body != body:
+        _issue_api(repo, f"/{number}", "--method", "PATCH", "-f", f"body={refreshed_body}")
+        body = refreshed_body
+    blockers.update(linked)
     if not blockers:
         return
     count = max((int(attempt) for attempt, _ in history), default=0)
