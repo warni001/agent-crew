@@ -140,8 +140,11 @@ def _plan_read_problem(response: Any) -> str | None:
     contents = [c for m in response.messages for c in m.contents]
     results = {c.call_id: c for c in contents if c.type == "function_result"}
     verified = set()
+    listed = None
     for call in contents:
-        if call.type != "function_call" or call.name not in ("read_file", "read_repo_file"):
+        if call.type != "function_call" or call.name not in (
+            "read_file", "read_repo_file", "list_repo_files",
+        ):
             continue
         try:
             arguments = call.parse_arguments()
@@ -158,6 +161,10 @@ def _plan_read_problem(response: Any) -> str | None:
             return f"{call.name}({path!r}): {value!r}"
         if call.name == "read_file" and isinstance(path, str):
             verified.add(path)
+        elif call.name == "list_repo_files":
+            if listed is None:
+                listed = set()
+            listed.update(line for line in value.splitlines() if line)
     first_line = str(response).partition("\n")[0]
     if not first_line.startswith("Files: "):
         return "Planner did not declare the files to change in a Files list."
@@ -168,6 +175,8 @@ def _plan_read_problem(response: Any) -> str | None:
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
         return "Planner's Files list must contain the paths to change."
     for path in paths:
+        if listed is not None and path not in listed:
+            return f"Planner did not find {path!r} in the repo file listing."
         if path not in verified:
             return f"Planner did not verify {path!r} in the task checkout."
     return None

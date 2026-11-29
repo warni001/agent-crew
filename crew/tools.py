@@ -295,6 +295,18 @@ def list_open_prs(repo: str, head: str = "") -> str:
     return _run(cmd)
 
 
+def list_repo_files() -> str:
+    """List the repo-relative tracked files in the local checkout, one per line.
+
+    The planner calls this before planning and declares Files: only
+    from this listing, so it never invents a path that does not
+    exist. Tracked files only — that is the codebase's own
+    convention for what counts as existing (see _runtime_excludes,
+    which lists tracked files the same way with `git ls-files`).
+    """
+    return _run(["git", "ls-files"], raw_stdout=True)
+
+
 def task_branch_name(issue_number: int | None, task: str) -> str:
     """Deterministic branch for a task: `crew/task-<issue>` for an
     issue task, else `crew/task-<hash>` from the task text, so a
@@ -766,7 +778,7 @@ def run_shell(command: str) -> str:
 # re-sending full history as prompt tokens, and repeated checks
 # preceded a 400 about a missing tool call.
 READ_TOOLS = [tool(f) for f in (
-    read_repo_file, read_file, list_branches, list_open_prs,
+    read_repo_file, read_file, list_branches, list_open_prs, list_repo_files,
 )]
 BUILD_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, write_file, run_pytest, run_shell,
@@ -783,14 +795,14 @@ ALL_TOOLS = [tool(f) for f in (
     read_repo_file, open_pr, comment_on_pr,
     read_file, write_file, run_pytest, run_shell,
     record_sign_off, check_review_sign_off,
-    list_branches, list_open_prs, pr_checks, read_pr,
+    list_branches, list_open_prs, list_repo_files, pr_checks, read_pr,
 )]
 
 __all__ = [
     "read_repo_file", "open_pr", "comment_on_pr", "merge_pr",
     "read_file", "write_file", "run_pytest", "run_shell",
     "record_sign_off", "check_review_sign_off",
-    "list_branches", "list_open_prs", "pr_checks", "read_pr",
+    "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "task_branch_name", "ensure_task_branch",
     "ALLOWED_REPOS", "GHCR_IMAGE", "image_for_commit", "assert_repo_allowed",
     "READ_TOOLS", "BUILD_TOOLS", "REVIEW_TOOLS", "MERGE_TOOLS", "ALL_TOOLS",
