@@ -11,10 +11,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 from datetime import datetime
 
-from .tools import _check_repo, _child_env, _run, _valid_sha
+from .tools import _check_repo, _child_env, _run, _valid_sha, task_branch_name
 
 # Label an issue carries when it is a task for the crew to pick up.
 TASK_LABEL = "crew-task"
@@ -118,12 +119,17 @@ def comment_on_task_issue(repo: str, issue_number: int, body: str) -> str:
     )
 
 
-def close_task_issue(repo: str, issue_number: int, comment: str) -> str:
+def close_task_issue(
+    repo: str, issue_number: int, comment: str, *, not_planned: bool = False
+) -> str:
     """Close the original task issue with an outcome comment."""
     _check_repo(repo)
     if type(issue_number) is not int or issue_number < 1:
         raise ValueError("issue number must be a positive integer")
-    return _gh(repo, ["issue", "close", str(issue_number), "--comment", comment])
+    args = ["issue", "close", str(issue_number), "--comment", comment]
+    if not_planned:
+        args += ["--reason", "not planned"]
+    return _gh(repo, args)
 
 
 def requeue_task_issue(repo: str, issue_number: int, sign_off: dict) -> str:
@@ -200,6 +206,17 @@ def tag_task_stalled(repo: str, issue_number: int) -> None:
         log.warning("could not tag issue #%s stalled: %s", issue_number, exc)
 
 
+_BLOCKED_BY = re.compile(r"^[ \t]*blocked-by[ \t]*:", re.IGNORECASE)
+_NATIVE_MIRROR = " <!-- crew-native-blocker -->"
+_BLOCKER_LINE = re.compile(r"[ \t]*blocked-by[ \t]*:[ \t]*#([1-9][0-9]*)[ \t]*", re.IGNORECASE)
+_UNBLOCK = re.compile(r"(?m)^<!-- crew-unblock: ([12]); ([1-9][0-9]*(?:,[1-9][0-9]*)*) -->$")
+
+
+def _task_on_hold(body: str, labels: set[str]) -> bool:
+    return (STALLED_LABEL in labels
+            or any(_BLOCKED_BY.match(line) for line in body.splitlines()))
+
+
 def list_task_issues(repo: str) -> list[dict]:
     """Open issues labelled `crew-task`, oldest first.
 
@@ -214,7 +231,7 @@ def list_task_issues(repo: str) -> list[dict]:
          # oldest-first, so a 20-cap would hide the oldest tasks
          # once the queue passed 20 — exactly the tasks the loop
          # should run first.
-         "--limit", "100", "--json", "number,title,body"],
+         "--limit", "100", "--json", "number,title,body,labels"],
     )
     out = [
         {
@@ -224,6 +241,7 @@ def list_task_issues(repo: str) -> list[dict]:
             "task": task_text(row.get("title", ""), row.get("body", "")),
         }
         for row in rows
+        if not _task_on_hold(row.get("body") or "", {label["name"] for label in row.get("labels", [])})
     ]
     out.reverse()
     return out
@@ -299,44 +317,39 @@ _REPORT_BODY_PREFIXES = {
 }
 
 
-def _post_settlement(
-    repo: str, task: str, payload: dict, prefix: str, issue_number: int | None
-) -> str:
-    """Update the current report and close any superseded reports."""
-    _check_repo(repo)
-    if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
-        raise ValueError("issue number must be a positive integer")
-    key = (
-        f"issue:{issue_number}" if issue_number is not None
-        else f"task:{hashlib.sha256(task.encode('utf-8')).hexdigest()}"
-    )
-    marker = f"{_REPORT_MARKER}{key} -->"
-    report_body = f"{marker}\n\n{payload['body']}"
-
-    # A task marker is not proof of authorship. With no trusted account,
-    # create the report without touching any existing issue.
+def _crew_user_id() -> int:
     raw_id = os.environ.get("CREW_GITHUB_USER_ID", "").strip()
     try:
-        crew_id = int(raw_id) if raw_id.isascii() and raw_id.isdecimal() else 0
+        return int(raw_id) if raw_id.isascii() and raw_id.isdecimal() else 0
     except ValueError:
-        crew_id = 0
-    if crew_id <= 0:
-        return open_issue(repo, payload["title"], report_body)
+        return 0
 
-    # The issues endpoint is paginated and does not rely on search indexing,
-    # which can lag behind a just-created report.
-    # shortcut: lookup and create are separate in the single-replica crew;
-    # serialize settlement if concurrent workers are introduced.
-    pages = json.loads(_run([
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/issues?state=open&per_page=100",
+def _by_crew(row: dict, crew_id: int) -> bool:
+    author = row.get("user")
+    author_id = author.get("id") if isinstance(author, dict) else None
+    return type(author_id) is int and author_id == crew_id
+
+
+def _issue_api(repo: str, path: str, *args: str, paginate: bool = False):
+    _check_repo(repo)
+    return json.loads(_run([
+        "gh", "api", "--hostname", "github.com",
+        *(["--paginate", "--slurp"] if paginate else []),
+        f"repos/{repo}/issues{path}", *args,
     ], raw_stdout=True))
+
+
+def _matching_reports(repo: str, tasks: tuple[str, ...], marker: str, issue_number: int | None):
+    # A marker is not proof of authorship. Never mutate unverified issues.
+    crew_id = _crew_user_id()
+    if not crew_id:
+        return []
+    # Use the issues endpoint rather than eventually consistent search.
+    pages = _issue_api(repo, "?state=open&per_page=100", paginate=True)
     matches = []
     for page in pages:
         for row in page:
-            author = row.get("user")
-            author_id = author.get("id") if isinstance(author, dict) else None
-            if type(author_id) is not int or author_id != crew_id:
+            if not _by_crew(row, crew_id):
                 continue
             if (
                 "pull_request" in row or row["number"] == issue_number
@@ -352,15 +365,35 @@ def _post_settlement(
                 else:
                     # At the cap, a truncated title and a paragraph break
                     # in the task can look like the end of a legacy report's task.
-                    full_title = f"{outcome}{task}"
-                    matched = (
-                        len(full_title) < GITHUB_TITLE_MAX_LENGTH
-                        and title == full_title
+                    matched = any(
+                        len(title) < GITHUB_TITLE_MAX_LENGTH
+                        and title == f"{outcome}{task}"
                         and body.startswith(f"{body_prefix}{task}\n\n")
+                        for task in tasks
                     )
                 if matched:
                     matches.append((outcome, row))
                 break
+    return matches
+
+
+def _issue_report_marker(number: int) -> str:
+    return f"{_REPORT_MARKER}issue:{number} -->"
+
+
+def _post_settlement(
+    repo: str, task: str, payload: dict, prefix: str, issue_number: int | None
+) -> str:
+    """Update the current report and close any superseded reports."""
+    _check_repo(repo)
+    if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
+        raise ValueError("issue number must be a positive integer")
+    marker = (_issue_report_marker(issue_number) if issue_number is not None else
+              f"{_REPORT_MARKER}task:{hashlib.sha256(task.encode('utf-8')).hexdigest()} -->")
+    report_body = f"{marker}\n\n{payload['body']}"
+    # shortcut: lookup and create are separate in the single-replica crew;
+    # serialize settlement if concurrent workers are introduced.
+    matches = _matching_reports(repo, (task,), marker, issue_number)
 
     current = next((row for outcome, row in matches if outcome == prefix), None)
     if current is None:
@@ -372,6 +405,181 @@ def _post_settlement(
         if row is not current:
             close_task_issue(repo, row["number"], f"Superseded by {url}")
     return url
+
+
+def _source_task(issue: dict, number: int) -> bool:
+    return (type(number) is int and number > 0 and issue["number"] == number
+            and "pull_request" not in issue
+            and any(label["name"] == TASK_LABEL for label in issue["labels"]))
+
+
+def _native_blockers(repo: str, number: int) -> set[int]:
+    pages = _issue_api(repo, f"/{number}/dependencies/blocked_by?per_page=100", paginate=True)
+    blockers = set()
+    for page in pages:
+        for issue in page:
+            if (issue["repository_url"] != f"https://api.github.com/repos/{repo}"
+                    or "pull_request" in issue or type(issue["number"]) is not int
+                    or issue["number"] < 1 or issue["number"] == number):
+                raise ValueError("expected a same-repo blocker issue")
+            blockers.add(issue["number"])
+    return blockers
+
+
+def _blocker_outcome(repo: str, number: int) -> str:
+    issue = _issue_api(repo, f"/{number}")
+    if issue["number"] != number or "pull_request" in issue:
+        raise ValueError("expected a blocker issue, not a PR")
+    if issue["state"] != "closed":
+        return "hold"
+    labels = {label["name"].casefold() for label in issue["labels"]}
+    if issue["state_reason"] in {"not_planned", "duplicate"} or labels & {
+        STALLED_LABEL, "duplicate", "wontfix", "won't fix",
+    }:
+        return "unlanded"
+    if issue["state_reason"] != "completed":
+        return "hold"
+
+    # A completed issue can still have unmerged code. Check explicit GitHub
+    # closing links and, for crew tasks, the deterministic task branch.
+    owner, name = repo.split("/")
+    pages = json.loads(_run([
+        "gh", "api", "graphql", "--hostname", "github.com", "--paginate", "--slurp",
+        "-f", "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String){"
+        "repository(owner:$owner,name:$name){issue(number:$number){"
+        "closedByPullRequestsReferences(first:100,after:$endCursor,includeClosedPrs:true){"
+        "nodes{number baseRefName merged repository{nameWithOwner}} pageInfo{hasNextPage endCursor}"
+        "}}}}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+    ], raw_stdout=True))
+    linked_prs = [
+        pr for page in pages
+        for pr in page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]
+    ]
+    if linked_prs:
+        return "landed" if all(
+            pr["repository"]["nameWithOwner"] == repo
+            and pr["merged"] is True and pr["baseRefName"] == "main"
+            for pr in linked_prs
+        ) else "unlanded"
+    if TASK_LABEL not in labels:
+        return "landed"
+    # Branch history is only a fallback. An abandoned PR doesn't veto
+    # a replacement that merged into this repo's main.
+    branch_prs = _gh_json(repo, [
+        "pr", "list", "--head", task_branch_name(number, ""), "--state", "all", "--limit", "100",
+        "--json", "state,baseRefName,isCrossRepository",
+    ])
+    return "landed" if any(pr["isCrossRepository"] is False and pr["state"] == "MERGED"
+                           and pr["baseRefName"] == "main" for pr in branch_prs) else "unlanded"
+
+
+def _update_unblock_reports(repo: str, issue: dict, body: str, explanation: str = "") -> None:
+    number = issue["number"]
+    task = task_text(issue["title"], body)
+    # Adding the blocker line changes the task text after the old stall was posted.
+    original = task_text(issue["title"], "".join(
+        line for line in body.splitlines(keepends=True) if not _BLOCKED_BY.match(line)
+    ))
+    for outcome, report in _matching_reports(repo, (task, original), _issue_report_marker(number), number):
+        if outcome != STALLED_TITLE_PREFIX:
+            continue
+        target = report["number"]
+        if explanation:
+            pages = _issue_api(repo, f"/{target}/comments?per_page=100", paginate=True)
+            if not any(_by_crew(comment, _crew_user_id()) and comment["body"] == explanation
+                       for page in pages for comment in page):
+                comment_on_task_issue(repo, target, explanation)
+        else:
+            close_task_issue(repo, target, f"Superseded by re-queue of https://github.com/{repo}/issues/{number}")
+
+
+def _reconcile_blockers(repo: str, number: int) -> None:
+    issue = _issue_api(repo, f"/{number}")
+    if not _source_task(issue, number):
+        return
+    labels = [label["name"] for label in issue["labels"]]
+    if STALLED_LABEL not in labels:
+        return
+    body = issue["body"] or ""
+    history = _UNBLOCK.findall(body)
+    consumed = {int(part) for _, ids in history for part in ids.split(",")}
+    blockers = set()
+    remaining = []
+    without_mirrors = []
+    for line in body.splitlines(keepends=True):
+        directive = line.rstrip("\r\n")
+        if (directive.endswith(_NATIVE_MIRROR)
+                and _BLOCKER_LINE.fullmatch(directive.removesuffix(_NATIVE_MIRROR))):
+            continue
+        without_mirrors.append(line)
+        if not _BLOCKED_BY.match(line):
+            remaining.append(line)
+            continue
+        match = _BLOCKER_LINE.fullmatch(directive)
+        if not match or int(match[1]) == number:
+            raise ValueError("expected blocked-by: #<same-repo issue number>")
+        blockers.add(int(match[1]))
+    native = _native_blockers(repo, number)
+    linked = native - consumed - blockers
+    refreshed_body = (
+        "".join(f"blocked-by: #{n}{_NATIVE_MIRROR}\n" for n in sorted(linked))
+        + "".join(without_mirrors)
+    )
+    if refreshed_body != body:
+        _issue_api(repo, f"/{number}", "--method", "PATCH", "-f", f"body={refreshed_body}")
+        body = refreshed_body
+    blockers.update(linked)
+    if not blockers:
+        return
+    count = max((int(attempt) for attempt, _ in history), default=0)
+    refs = ", ".join(f"https://github.com/{repo}/issues/{n}" for n in sorted(blockers))
+    if count >= 2:
+        _update_unblock_reports(repo, issue, body,
+                                f"Human action needed: two automatic re-queues already used. Blockers: {refs}")
+        return
+    outcomes = {_blocker_outcome(repo, n) for n in sorted(blockers | native)}
+    if "unlanded" in outcomes:
+        _update_unblock_reports(repo, issue, body,
+                                f"Human action needed: a blocker closed without landing. Blockers: {refs}")
+    if outcomes != {"landed"}:
+        return
+    # Close reports first; if this or the PATCH fails, the source is still
+    # held, and the next poll only sees reports that remain open.
+    _update_unblock_reports(repo, issue, body)
+    ids = ",".join(str(n) for n in sorted(blockers))
+    marker = f"<!-- crew-unblock: {count + 1}; {ids} -->"
+    remaining = "".join(remaining)
+    body = f"## Re-queue notes\n\nBlockers landed: {refs}\n\n{marker}\n\n{remaining}"
+    # shortcut: GitHub has no issue compare-and-swap; don't edit the source
+    # during reconciliation. Serialize per issue if adding worker replicas.
+    _issue_api(repo, f"/{number}", "--method", "PATCH", "-f", "state=open", "-f", f"body={body}",
+               *(arg for label in labels if label != STALLED_LABEL for arg in ("-f", f"labels[]={label}")))
+
+
+def reconcile_blocked_tasks(repo: str) -> None:
+    """Reconcile stalled tasks, including closed issues, without dispatching them."""
+    pages = _issue_api(repo, f"?state=all&labels={TASK_LABEL},{STALLED_LABEL}&per_page=100", paginate=True)
+    for page in pages:
+        for issue in page:
+            number = issue["number"]
+            if not _source_task(issue, number):
+                continue
+            try:
+                _reconcile_blockers(repo, number)
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+                logging.getLogger(__name__).warning("could not reconcile blockers for #%s: %s", number, exc)
+
+
+def task_issue_runnable(repo: str, number: int, task: str) -> bool:
+    """Fail closed if a queued issue changed or acquired a blocker."""
+    if type(number) is not int or number < 1:
+        return False
+    issue = _issue_api(repo, f"/{number}")
+    body = issue["body"] or ""
+    return (_source_task(issue, number) and issue["state"] == "open"
+            and task_text(issue["title"], body) == task
+            and not _task_on_hold(body, {label["name"] for label in issue["labels"]})
+            and all(_blocker_outcome(repo, blocker) == "landed" for blocker in _native_blockers(repo, number)))
 
 
 def report_done(
