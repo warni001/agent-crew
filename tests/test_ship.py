@@ -221,3 +221,19 @@ def test_explicit_ship_reports_confirmed_merge_without_merger_model(monkeypatch,
     ship.assert_awaited_once()
     assert not roles["merger"].calls
     assert str(outputs[-1]) == "GitHub confirmed PR #42 merged at approved head"
+
+
+def test_issue_task_rejection_does_not_arm_shipping(monkeypatch, ship_ledger):
+    monkeypatch.setattr(flow, "_task_pr", Mock(return_value=42))
+    monkeypatch.setattr(tools, "_armable_pr", preflight := Mock())
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock())
+    ship_ledger.record(
+        "review_sign_off", issue_number=7, pr_number=42,
+        verdict="changes_requested", head_sha=HEAD,
+    )
+
+    status = asyncio.run(flow._ship_task(CONFIG, {}, None, [], ship_ledger, 0, issue_number=7))
+
+    assert status == "PR #42 needs rework; the crew did not merge it."
+    preflight.assert_not_called()
+    arm.assert_not_called()
