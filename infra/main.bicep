@@ -79,7 +79,7 @@ param claudeCountryCode string = 'US'
 @description('Industry sent to Anthropic as the marketplace attestation for Claude.')
 param claudeIndustry string = 'technology'
 
-@description('Object ID of the deploy service principal (github-agent-crew-deploy). When set, it gets Storage Blob Data Reader on the ledger storage account, so the deploy workflow can read the run ledger for the post-deploy health watch (scripts/rollback_watch.py). Empty means no assignment is created — grant the role once with az role assignment create instead.')
+@description('Object ID of the deploy service principal (github-agent-crew-deploy). When set, it gets Storage Table Data Reader on the CrewLedgerEvents table, so the deploy workflow can read the run ledger for the post-deploy health watch (scripts/rollback_watch.py). It also gets the legacy Storage Blob Data Reader on the ledger storage account, unused since the Table cutover (Nov 30, 2026). Empty means no assignment is created — grant the role once with az role assignment create instead.')
 param deployServicePrincipalId string = ''
 
 @description('Container image for the crew app. Default is the public placeholder (bootstrap only); deploy.sh passes the sha-tagged crew image so a re-run keeps the crew running instead of restoring the placeholder.')
@@ -328,9 +328,12 @@ resource sonnetDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025
   ]
 }
 
-// Storage account for the run ledger (append blob). Hot tier, LRS —
-// the ledger is kilobytes; there is no reason to pay for anything
-// else. Public blob access is off; the crew reaches it with Entra ID.
+// Storage account for the run ledger. The live ledger is the
+// CrewLedgerEvents table; the `ledger` blob container holds only the
+// frozen pre-cutover history (crew-ledger.jsonl, Nov 30, 2026).
+// Hot tier, LRS — the ledger is kilobytes; there is no reason to pay
+// for anything else. Public blob access is off; the crew reaches the
+// table with Entra ID.
 resource ledgerStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: storageAccountName
   location: location
@@ -539,7 +542,11 @@ resource crewRgAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-// The crew writes its run ledger to the append blob with Entra ID.
+// Legacy blob grant, unused since the Table cutover (Nov 30, 2026):
+// the crew writes to the CrewLedgerEvents table now (crewTableAccess
+// below). The live assignment still exists — removing this block
+// alone would orphan it, because incremental deploys do not delete
+// role assignments. Delete it as Owner first, then remove the block.
 resource crewLedgerAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(ledgerStorage.id, crewApp.id, storageBlobDataContributorRoleId)
   scope: ledgerStorage
@@ -550,9 +557,12 @@ resource crewLedgerAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' =
   }
 }
 
-// The deploy workflow's post-deploy health watch reads the same ledger
-// (scripts/rollback_watch.py). The deploy service principal is created
-// by deploy.sh, outside this template, so its object ID arrives as a
+// Legacy blob grant, unused since the Table cutover (Nov 30, 2026):
+// the post-deploy health watch reads the Table now
+// (scripts/rollback_watch.py, deployTableAccess below). Same orphan
+// rule as above: delete the live assignment as Owner first, then
+// remove the block. The deploy service principal is created by
+// deploy.sh, outside this template, so its object ID arrives as a
 // parameter; empty means no assignment is created here.
 resource deployLedgerReadAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployServicePrincipalId)) {
   name: guid(ledgerStorage.id, deployServicePrincipalId, storageBlobDataReaderRoleId)

@@ -106,11 +106,19 @@ offline tests and development. Spend and settled-task reads are
 indexed queries, not a full download. On SIGTERM you checkpoint
 spend, drain the writer queue, and exit cleanly.
 
-### Ledger cutover (blob → Table)
+### Ledger cutover (blob → Table) — done Nov 30, 2026
 
-One-time, and it needs an Owner login — ask for it, do not run it
-yourself. First create the table and grants without starting the
-crew:
+The cutover is complete: the `CrewLedgerEvents` table holds the full
+history (21 events, Nov 29–30, 2026; spend checkpoint $29.31), the
+loop runs on the Table, and `crew/blob_ledger.py` is deleted
+(PR #182). The `ledger` blob container keeps the frozen
+`crew-ledger.jsonl` as the archive. Do not re-run the import — the
+table is the live ledger now, and the import refuses anything
+outside the frozen export.
+
+How it was done, for a future fresh environment (it needs an Owner
+login — ask for it, do not run it yourself). First create the table
+and grants without starting the crew:
 
 ```bash
 infra/deploy.sh --prepare-ledger
@@ -118,8 +126,7 @@ infra/deploy.sh --prepare-ledger
 
 Then freeze the blob history (download `crew-ledger.jsonl` from the
 ledger container) and import it, with readback verification and a
-spend-parity check. The import refuses if the table already holds
-anything outside the frozen export:
+spend-parity check:
 
 ```bash
 python -m crew --import-ledger crew-ledger.jsonl
@@ -129,6 +136,15 @@ Then run the normal `infra/deploy.sh`: the new image wires
 `CREW_LEDGER_TABLE_URL` into the app and the loop runs on the Table.
 Do not leave the new image deployed long before the table exists —
 the loop fails loudly until deploy.sh runs.
+
+Two blob grants are unused since the cutover and still live: Blob
+Data Contributor to the crew identity and Blob Data Reader to the
+deploy SP. Deleting them takes an Owner login (`az role assignment
+delete --ids <assignment-id>` for each), then remove the
+`crewLedgerAccess` and `deployLedgerReadAccess` blocks from
+`infra/main.bicep` — removing the blocks alone would orphan the
+live assignments, because incremental deploys do not delete role
+assignments.
 
 After the first push, the package must be made public so the
 Container App can pull it anonymously (public repo pulls
