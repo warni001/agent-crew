@@ -27,18 +27,20 @@ from .config import CrewConfig
 from .credit import stop_reason
 from .feedback import (
     close_task_issue,
+    file_stall_fix,
     list_done_tasks,
     list_task_issues,
     reconcile_blocked_tasks,
     requeue_task_issue,
     report_done,
     report_stalled,
+    stall_fix_source,
     tag_task_stalled,
     task_issue_runnable,
 )
 from .ledger import Ledger, TableError, TableLedger, build_ledger, use_review_ledger
 from .orchestration import ReviewAttempt, TaskStalled, builder_tool_calls, format_run_summary, run_task
-from .roles import build_roles
+from .roles import build_roles, diagnose_stall
 from .spend import (
     TRACKER,
     TaskLimitExceeded,
@@ -162,16 +164,18 @@ def _record_spend(ledger: Ledger) -> None:
 def _settle_task_issue(
     config: CrewConfig, issue_number: int | None, comment: str, *, stalled: bool = False,
     failed: bool = False,
-) -> None:
+) -> bool:
     """Close the original issue and, for stalls, tag it independently."""
     if issue_number is None:
-        return
+        return False
     log = logging.getLogger("crew")
+    closed = False
     try:
         close_task_issue(
             config.repo, issue_number, comment,
             **({"not_planned": True} if stalled or failed else {}),
         )
+        closed = True
         log.info("closed task issue #%s", issue_number)
     except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
         log.warning("could not close task issue #%s: %s", issue_number, exc)
@@ -180,6 +184,39 @@ def _settle_task_issue(
             tag_task_stalled(config.repo, issue_number)
         except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
             log.warning("could not tag task issue #%s: %s", issue_number, exc)
+    return closed
+
+
+def _propose_stall_fix(config, ledger, task, issue_number, reason, evidence):
+    # Delivery and resource limits are not evidence of a fixable loop defect.
+    if reason not in {"planner_unverified", "builder_no_action", "builder_no_pr", "no_review"}:
+        return
+    if stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
+        return
+    log = logging.getLogger("crew")
+    try:
+        source = stall_fix_source(config.repo, issue_number, task)
+        if source is None:
+            return
+        generation, generated = source
+        if generated and ledger.stall_count(issue_number) >= 2:
+            return
+        if ledger.stall_fix_requested(issue_number, generation):
+            return
+        # shortcut: a single diagnostic turn outside the ended attempt; use a
+        # shared remaining budget if diagnosis becomes part of the workflow.
+        with task_limits(config.task_cost_limit_usd, config.task_time_limit_minutes):
+            proposal = asyncio.run(diagnose_stall(config, reason, evidence))
+        if proposal and not stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
+            if stall_fix_source(config.repo, issue_number, task) != source:
+                return
+            # Reserve before creating: an ambiguous POST must not cause a duplicate.
+            ledger.record("stall_fix_requested", issue_number=issue_number, generation=generation)
+            file_stall_fix(config.repo, issue_number, task, proposal)
+    except TableError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a failed proposal leaves the source held
+        log.warning("could not propose a fix for issue #%s: %s", issue_number, exc)
 
 
 def _requeue_after_review(config, ledger, task, issue_number, latest) -> bool:
@@ -274,7 +311,7 @@ def _run_one_task(
     if review is not None and stall is None:
         try:
             latest = review.sign_off(
-                config, allow_merged=failure is None and task.partition("\n")[0].startswith("[ship] "),
+                config, allow_merged=failure is None and review.merged,
             )
         except (RuntimeError, OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
             stall = TaskStalled("review_unavailable", str(exc), outputs)
@@ -301,19 +338,23 @@ def _run_one_task(
             stall = TaskStalled("no_review", "No fresh matching review was recorded.", outputs)
         elif latest["verdict"] == "changes_requested":
             stall = TaskStalled("review", "The reviewer requested changes.", outputs)
+        elif review.shipping and not review.merged:
+            stall = TaskStalled("pr_blocked", "GitHub has not confirmed a merge of the approved head.", outputs)
     sign_offs = [latest] if latest else latest if latest is None else []
     summary = format_run_summary(outputs, sign_offs)
     if stall is not None:
         reason = stall.reason
         summary = f"{stall}\n\n{summary}"
-        _record(ledger, "task_stalled", task=task, reason=reason, acknowledge=True)
+        _record(ledger, "task_stalled", task=task, reason=reason, issue_number=issue_number,
+                evidence=str(stall), acknowledge=True)
         log.warning("task stalled (%s):\n%s", reason, summary)
         try:
             url = report_stalled(config.repo, task, summary, reason=reason, issue_number=issue_number)
             log.info("stalled issue posted: %s", url)
         except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
             print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True)
+        if _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True):
+            _propose_stall_fix(config, ledger, task, issue_number, reason, summary)
         return 1
     _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"], acknowledge=True,
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs])

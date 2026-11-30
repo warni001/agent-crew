@@ -65,6 +65,14 @@ class Ledger:
     def settled_tasks(self):
         return {str(row["task"]) for row in self._partition("settled") if row.get("task")}
 
+    def stall_count(self, issue_number: int) -> int:
+        return sum(row.get("event") == "task_stalled" and row.get("issue_number") == issue_number
+                   for row in self._newest("settled"))
+
+    def stall_fix_requested(self, issue_number: int, generation: int) -> bool:
+        return any(row.get("generation") == generation
+                   for row in self._newest(f"stall-fix-{issue_number}"))
+
     def _newest(self, partition):
         return reversed(self._partition(partition))
 
@@ -120,6 +128,8 @@ def _partition_key(row):
         return "spend"
     if event in _SETTLED:
         return "settled"
+    if event == "stall_fix_requested" and type(row.get("issue_number")) is int:
+        return f"stall-fix-{row['issue_number']}"
     if event in {"lesson", "lesson_retired"} and isinstance(row.get("repo"), str):
         return _lesson_partition(row["repo"])
     if event == "review_sign_off" and type(row.get("pr_number")) is int:

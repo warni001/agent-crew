@@ -395,7 +395,10 @@ and about every five minutes. It checks for conflicts, failed CI or
 Critical/High bot feedback before arming and while armed, disarming on
 blockers. The same one-repair limit applies, with green checks and fresh
 approval required on the repaired head before rearming. A moved head stops
-shipping. Only GitHub-confirmed merge counts as shipped.
+shipping. Only GitHub-confirmed merge of the approved head counts as Done
+for a shipping attempt. If GitHub will not arm auto-merge because the PR
+is already eligible, or delivery cannot finish within the attempt limits,
+check the stall report and merge or close the open PR on GitHub.
 
 The repository owner must enable `allow_auto_merge`; the crew does not
 change repository settings or fall back to a direct merge. Keep strict
@@ -407,8 +410,10 @@ When the reviewer formally requests changes on an issue task's PR,
 the crew records `task_rework` and prepends `Re-queue notes` to the
 original issue. The issue stays open (or is reopened), keeps `crew-task`,
 and loses `stalled` if present. A later poll picks it up and the builder
-fixes the same PR on the same task branch. Shipping still requires a
-fresh approval. One-shot runs have no source issue to re-queue.
+fixes the same PR on the same task branch. A prior formal rejection for
+that PR and source issue authorizes shipping the rework after a fresh
+approval of the verified head. Re-queue notes alone never authorize
+shipping. One-shot runs have no source issue to re-queue.
 
 ### Blocked tasks
 
@@ -429,6 +434,24 @@ record the two automatic retries allowed per issue across restarts. If
 a blocker closed without landing or the retries are used up, the crew
 leaves the task stalled and adds a human-action note to the matching
 report. Only reports owned by `CREW_GITHUB_USER_ID` are updated or closed.
+
+### Stall fixes
+
+With `CREW_GITHUB_USER_ID` configured for the crew account, an eligible
+stall can get one tool-free diagnostic turn. If the evidence identifies a
+concrete crew-loop fix, the crew opens an **unlabelled** `[ship]` issue and
+links it from the still-stalled source. Add `crew-task` to authorize the
+fix; the crew never adds it. The existing blocker reconciliation waits
+for the fix PR to merge into `main`, even if you later remove the label.
+A second stall on a generated fix or two blocker re-queues on a source
+stops automatic fix proposals. If the fix was filed but not linked, use
+the logged URL to link it manually; the crew does not file it again.
+
+For live acceptance, wait for a real shipping-task stall and add only
+`crew-task` to its generated fix. Record both issue numbers and confirm
+that the fix PR merged before the original task resumed and that the
+original PR then merged. The offline tests verify the transitions, not
+this live proof.
 
 The planner must read all declared files in the local task checkout.
 Any failed read stalls before the builder and reports its path and error.
