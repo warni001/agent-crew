@@ -44,6 +44,21 @@ def test_entrypoint_passes_through_other_commands() -> None:
     assert '[ "$1" = "python" ]' in entrypoint
 
 
+def test_entrypoint_sets_crew_git_identity() -> None:
+    # The crew has its own GitHub account (foundry-agent-crew); its
+    # commits must be authored as the crew, never as John. Regression
+    # test: entrypoint.sh used to hardcode John's name and email, so
+    # every crew commit was attributed to him.
+    entrypoint = _read("entrypoint.sh")
+    assert 'user.name "foundry-agent-crew"' in entrypoint
+    assert (
+        'user.email "363192561+foundry-agent-crew@users.noreply.github.com"'
+        in entrypoint
+    )
+    assert "John Warnicke" not in entrypoint
+    assert "john.warnicke@gmail.com" not in entrypoint
+
+
 def test_ci_runs_pytest_as_a_module() -> None:
     # Bare `pytest` does not put the repo root on sys.path, so a test
     # module that imports `crew` at the top level fails collection

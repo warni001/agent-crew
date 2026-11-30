@@ -7,7 +7,7 @@
 # commit but never push, so no PR can ever open. Only configured when
 # gh is actually authed; otherwise the crew still runs and a push fails
 # with a clear error. Git identity is the repo rule: commits in
-# agent-crew go as warni001.
+# agent-crew go as foundry-agent-crew.
 #
 # The setup only runs for the crew itself (`python -m crew ...`). Any
 # other command passes through untouched — the CI smoke test runs
@@ -29,8 +29,8 @@ if [ "$1" = "python" ] && [ "$2" = "-m" ] && [ "$3" = "crew" ]; then
     if gh auth status >/dev/null 2>&1; then
         gh auth setup-git
     fi
-    git config --global user.name "John Warnicke"
-    git config --global user.email "john.warnicke@gmail.com"
+    git config --global user.name "foundry-agent-crew"
+    git config --global user.email "363192561+foundry-agent-crew@users.noreply.github.com"
 fi
 
 exec "$@"
