@@ -425,7 +425,7 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
       secrets: [
         {
           name: 'githubtoken'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/GitHubToken'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/foundry-agent-crew-gh-pat-repo'
           identity: 'system'
         }
         {

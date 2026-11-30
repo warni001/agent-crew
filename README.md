@@ -57,14 +57,14 @@ Four things need you before (or right after) the deploy:
    warning. Claude also needs an Enterprise or MCA-E subscription per
    the Anthropic Commercial Terms; on any other subscription type the
    Claude deployment is the most likely to fail.
-3. **GitHub token.** Create the crew's fine-grained PAT in the GitHub
+3. **GitHub token.** Create the crew's classic PAT in the GitHub
    web UI (Settings → Developer settings → Personal access tokens →
-   Fine-grained tokens) — there is no CLI command for this. Name it
-   `agent-crew-runtime`, scope it to `agent-crew` only, with Contents,
-   Pull requests, and Issues read/write plus Actions read. Put it in
-   `GITHUB_CREW_TOKEN` in `.env` and `deploy.sh` stores it in the Key
-   Vault as `GitHubToken`; without it the script warns and skips, and
-   the crew cannot reach GitHub until it is stored.
+   Tokens (classic)) — there is no CLI command for this. Name it
+   `foundry-agent-crew-gh-pat-repo`, repo scope, for `agent-crew`
+   only. Put it in `GITHUB_CREW_TOKEN` in `.env` and `deploy.sh`
+   stores it in the Key Vault as `foundry-agent-crew-gh-pat-repo`;
+   without it the script warns and skips, and the crew cannot reach
+   GitHub until it is stored.
 4. **Run the deploy.**
    ```
    ./infra/deploy.sh

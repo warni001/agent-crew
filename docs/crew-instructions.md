@@ -201,7 +201,7 @@ apply it. The rest of the task still ships without it.
 
 ## Config (environment only)
 
-- `KEY_VAULT_URL` — Key Vault holding `GitHubToken`
+- `KEY_VAULT_URL` — Key Vault holding `foundry-agent-crew-gh-pat-repo`
 - `FOUNDRY_PROJECT_ENDPOINT` — `https://foundry-gpt-vaxvu3c2.services.ai.azure.com/api/projects/crew`
   (the Foundry *project* endpoint, set by bicep; the chat endpoint is
   derived from it — see Module contract below)
