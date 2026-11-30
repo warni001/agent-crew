@@ -12,7 +12,7 @@ Health needs BOTH signals, unless nothing is queued:
 - a replica of the new revision is Running (a crash-looping revision
   never holds a running replica), and
 - a ledger heartbeat: a task_started, task_finished, or spend event
-  in the blob ledger timestamped at or after the new revision was
+  in the Table ledger timestamped at or after the new revision was
   created. The loop writes task_started at the start of every run, so
   a live loop writes within ~2 minutes of replica start.
 - When no task is queued (the default task is settled and no open
@@ -26,11 +26,11 @@ Exit codes: 0 healthy (deploy stands), 1 unhealthy and rolled back,
 could not be read) — no rollback happens on 2, the failure is loud
 instead of guessing.
 
-Prerequisite: whoever runs this needs Storage Blob Data Reader on the
+Prerequisite: whoever runs this needs Storage Table Data Reader on the
 ledger storage account to read the heartbeat. The deploy service
 principal does NOT have it by default — grant it once (the bicep
 takes an optional deployServicePrincipalId for this), e.g.:
-  az role assignment create --role "Storage Blob Data Reader" \
+  az role assignment create --role "Storage Table Data Reader" \
     --assignee-object-id <deploy-SP-object-id> \
     --assignee-principal-type ServicePrincipal \
     --scope <ledger-storage-account-resource-id>
@@ -47,10 +47,8 @@ import argparse
 import json
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend"})
 SETTLED_EVENTS = frozenset({"task_finished", "task_failed", "task_stalled"})
@@ -306,7 +304,7 @@ def watch(
             # A failed read is not a signal either way: fail loudly
             # without rolling back. Rolling back on an unverifiable
             # signal would revert healthy deploys (e.g. the deploy SP
-            # has no Storage Blob Data Reader yet).
+            # has no Storage Table Data Reader yet).
             print(f"cannot verify new revision: {exc}", file=sys.stderr)
             return EXIT_CANNOT_VERIFY
         verdict = decide(running, heartbeat, queued)

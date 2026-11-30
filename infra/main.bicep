@@ -22,12 +22,13 @@
 //     runs the crew. It starts on a public placeholder image; shipping
 //     the crew's own image is the crew's first task (see README).
 //   Log Analytics workspace for Container Apps.
-//   Storage account (Hot, LRS) holding the run ledger as an append
-//     blob, so a deploy restart no longer wipes it. The container
-//     app's identity gets Storage Blob Data Contributor on it; the
-//     blob URL reaches the app as CREW_LEDGER_BLOB_URL. Cost is
-//     fractions of a cent at this scale (kilobytes, a handful of
-//     writes per task).
+//   Storage account (Hot, LRS) holding the run ledger in the
+//     CrewLedgerEvents table, so a deploy restart no longer wipes
+//     it. The container app's identity gets Storage Table Data
+//     Contributor on the table; the deploy SP gets Table Data
+//     Reader. The table URL reaches the app as
+//     CREW_LEDGER_TABLE_URL. Cost is fractions of a cent at this
+//     scale (kilobytes, a handful of writes per task).
 //   Managed identities: the container app's SystemAssigned identity is
 //     the crew's runtime identity (Key Vault Secrets User on the vault,
 //     Cognitive Services User on both Foundry accounts so models are

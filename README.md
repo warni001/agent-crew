@@ -26,7 +26,7 @@ infra/
   deploy.sh             deploy from your Mac (where `az` lives)
 scripts/
   crew-diag.sh          container revisions, logs, PRs, issues, token usage
-  crew-spend.sh         tracked spend from the blob ledger
+  crew-spend.sh         tracked spend from the Table ledger
   rollback_watch.py     post-deploy health watch: rolls the new revision
                         back to the last good one on crash-loop or silence
   v1-probe.py           frozen Nov 19 probe that proved api-version=preview
@@ -176,10 +176,10 @@ Checked before this push (Nov 19):
   how the marketplace offer gets auto-signed — and Microsoft's own
   starter kit emits the identical warning with the same Bicep
   version. The property is present in the compiled ARM JSON.
-- Compiled ARM JSON inspected: all 19 resources present (vault,
+- Compiled ARM JSON inspected: all 24 resources present (vault,
   Log Analytics, 2 Foundry accounts, 2 projects, 3 deployments,
-  Container Apps environment + app, 6 role assignments, storage
-  account + ledger container).
+  Container Apps environment + app, 8 role assignments, storage
+  account + ledger container + ledger table, 2 diagnostic settings).
 - `shellcheck` clean on `deploy.sh`.
 - Model names, versions, and regions checked against Microsoft Learn
   and the Claude on Foundry starter kit (see the table above).

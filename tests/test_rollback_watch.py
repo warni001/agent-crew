@@ -6,9 +6,9 @@ after deploy must roll back to the last good revision when the new one
 crash-loops or goes silent, and fail loudly without rolling back when
 it cannot verify the signals at all.
 
-The script is loaded from its file (scripts/ is not a package); az and
-the blob read are faked through the runner, and the clock is faked so
-no test ever sleeps.
+The script is loaded from its file (scripts/ is not a package); az
+and the Table read are faked through the runner and a fake table,
+and the clock is faked so no test ever sleeps.
 """
 
 from __future__ import annotations
@@ -161,17 +161,18 @@ class FakeClock:
 
 
 class FakeRunner:
-    """Canned az responses; records every command. The blob download
-    writes the canned ledger text to the --file path, like the real az.
-    Also answers `gh issue list` for the queued-task check: done
-    issues and open crew-task issues, as JSON."""
+    """Canned az responses; records every command. The revision show
+    answers the created time as TSV and the Table URL as JSON, like
+    the real az. Also answers `gh issue list` for the queued-task
+    check: done issues and open crew-task issues, as JSON."""
 
     def __init__(
         self,
         replica_states: str = "Running",
         ledger_text: str = "",
         created: str = "2026-11-20T06:34:02+00:00",
-        blob_url: str = "https://stexample.blob.core.windows.net/ledger/crew-ledger.jsonl",
+        table_url: str = "https://stexample.table.core.windows.net/CrewLedgerEvents",
+        revision_image: str = "ghcr.io/warni001/agent-crew:sha-abcdef0",
         fail_on: tuple[str, ...] = (),
         done_issues_json: str = "[]",
         task_issues_json: str = "[]",
@@ -179,7 +180,8 @@ class FakeRunner:
         self.replica_states = replica_states
         self.ledger_text = ledger_text
         self.created = created
-        self.blob_url = blob_url
+        self.table_url = table_url
+        self.revision_image = revision_image
         self.fail_on = fail_on
         self.done_issues_json = done_issues_json
         self.task_issues_json = task_issues_json
@@ -192,15 +194,11 @@ class FakeRunner:
             if needle in joined:
                 raise RuntimeError(f"fake az failure on {needle}")
         if "revision show" in joined:
-            return self.created + "\n"
+            if "createdTime" in joined:
+                return self.created + "\n"
+            return json.dumps({"image": self.revision_image, "url": self.table_url}) + "\n"
         if "replica list" in joined:
             return self.replica_states + "\n"
-        if "containerapp show" in joined:
-            return self.blob_url + "\n"
-        if "blob download" in joined:
-            path = cmd[cmd.index("--file") + 1]
-            Path(path).write_text(self.ledger_text, encoding="utf-8")
-            return ""
         if "revision activate" in joined or "revision deactivate" in joined:
             return ""
         if "issue list" in joined and "--search" in joined:
@@ -221,7 +219,21 @@ def _ledger(*entries: dict) -> str:
     return "".join(json.dumps(e) + "\n" for e in entries)
 
 
-def _watch(rw, runner, clock, **kwargs):
+class FakeTable:
+    """Canned Table ledger: entries() returns the parsed ledger text."""
+
+    def __init__(self, ledger_text: str = ""):
+        self._entries = [
+            json.loads(line) for line in ledger_text.splitlines() if line.strip()
+        ]
+
+    def entries(self) -> list[dict]:
+        return list(self._entries)
+
+
+def _watch(rw, runner, clock, table_factory=None, **kwargs):
+    if table_factory is None:
+        table_factory = lambda url: FakeTable(runner.ledger_text)
     return rw.watch(
         "rg-agent-crew",
         "ca-agent-crew",
@@ -232,6 +244,7 @@ def _watch(rw, runner, clock, **kwargs):
         runner=runner,
         sleep=clock.sleep,
         now=clock.now,
+        table_factory=table_factory,
         **kwargs,
     )
 
@@ -294,88 +307,69 @@ def test_watch_late_heartbeat_recovers(rw):
     # Silent on the first polls, then a heartbeat appears before the
     # window ends: the deploy stands, no rollback.
     clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(replica_states="Running", ledger_text="")
-    calls = {"n": 0}
-    real_call = runner.__call__
+    runner = FakeRunner(replica_states="Running")
 
-    def flaky(cmd):
-        if "blob download" in " ".join(cmd):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                runner.ledger_text = _ledger(_entry("spend", _ts(6, 35, 45)))
-        return real_call(cmd)
+    class LateTable(FakeTable):
+        def __init__(self):
+            super().__init__("")
+            self.calls = 0
 
-    assert rw.watch(
-        "rg-agent-crew", "ca-agent-crew",
-        "ca-agent-crew--deploy-abcdef0", "ca-agent-crew--deploy-1234567",
-        watch_seconds=60, poll_seconds=30,
-        runner=flaky, sleep=clock.sleep, now=clock.now,
-    ) == rw.EXIT_HEALTHY
+        def entries(self):
+            self.calls += 1
+            if self.calls >= 2:
+                return [_entry("spend", _ts(6, 35, 45))]
+            return []
+
+    assert _watch(rw, runner, clock, table_factory=lambda url: LateTable()) == rw.EXIT_HEALTHY
     assert runner.rollback_commands() == []
 
 
-def test_ledger_entries_missing_blob_returns_empty(rw):
-    # No ledger blob yet (fresh deploy, idle crew, nothing recorded):
-    # zero entries, not an error.
-    runner = FakeRunner()
-    real_call = runner.__call__
-
-    def missing_blob(cmd):
-        if "blob download" in " ".join(cmd):
-            raise RuntimeError(
-                "The specified blob does not exist. ErrorCode:BlobNotFound"
-            )
-        return real_call(cmd)
-
-    assert rw.ledger_entries(
-        missing_blob, "https://example.blob.core.windows.net/ledger/crew-ledger.jsonl"
-    ) == []
-
-
-def test_ledger_entries_other_failures_still_raise(rw):
-    # A download failure that is not BlobNotFound (e.g. no Blob Data
-    # Reader) stays an error, so the watch still fails loudly.
-    runner = FakeRunner(fail_on=("blob download",))
+def test_open_table_malformed_url_raises(rw):
+    # A URL that is not an Azure Table URL fails the startup probe
+    # and fails loudly as a plain RuntimeError for the watch's
+    # except clause — never an empty ledger.
     with pytest.raises(RuntimeError):
-        rw.ledger_entries(
-            runner, "https://example.blob.core.windows.net/ledger/crew-ledger.jsonl"
-        )
+        rw.open_table("https://example.com/not-a-table")
 
 
-def test_watch_missing_ledger_blob_is_healthy_when_idle(rw):
-    # Same missing blob, at the watch level: running replica, no
-    # heartbeat, nothing queued (default task covered by a Done issue)
-    # — healthy, no rollback. This is the Nov 27 case: the first
-    # deploy of a fresh crew failed the watch (exit 2) only because
-    # the blob did not exist yet.
+def test_open_table_probe_failure_raises(rw, monkeypatch):
+    # A Table that cannot be reached (auth, network, missing table)
+    # fails loudly instead of returning an empty ledger.
+    import crew.ledger
+
+    def _boom(url, **kwargs):
+        raise crew.ledger.TableError("fake Table probe failure")
+
+    monkeypatch.setattr(crew.ledger, "TableLedger", _boom)
+    with pytest.raises(RuntimeError, match="fake Table probe failure"):
+        rw.open_table("https://stexample.table.core.windows.net/CrewLedgerEvents")
+
+
+def test_watch_revision_without_table_ledger_cannot_verify(rw):
+    # The new revision runs the placeholder image, so it has no Table
+    # ledger: the watch cannot verify it (exit 2), no rollback. The
+    # old blob behaviour (a missing blob means an empty ledger, and
+    # an idle loop is healthy) does not carry over — a Table ledger
+    # is mandatory, and a missing one is a failure, not an empty
+    # history.
     clock = FakeClock(_ts(6, 35, 0))
-    done = json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}])
-    runner = FakeRunner(done_issues_json=done, task_issues_json="[]")
-    real_call = runner.__call__
-
-    def missing_blob(cmd):
-        if "blob download" in " ".join(cmd):
-            raise RuntimeError(
-                "The specified blob does not exist. ErrorCode:BlobNotFound"
-            )
-        return real_call(cmd)
-
-    assert rw.watch(
-        "rg-agent-crew", "ca-agent-crew",
-        "ca-agent-crew--deploy-abcdef0", "ca-agent-crew--deploy-1234567",
-        watch_seconds=60, poll_seconds=30,
-        runner=missing_blob, sleep=clock.sleep, now=clock.now,
-    ) == rw.EXIT_HEALTHY
+    runner = FakeRunner(revision_image="containerapps-helloworld")
+    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
     assert runner.rollback_commands() == []
 
 
 def test_watch_unreadable_ledger_fails_loud_without_rollback(rw):
-    # The deploy SP has no Storage Blob Data Reader yet: the heartbeat
-    # is unverifiable. Rolling back on that signal would revert healthy
-    # deploys, so the watch fails loudly (exit 2) and touches nothing.
+    # The Table cannot be read (no Table Data Reader yet): the
+    # heartbeat is unverifiable. Rolling back on that signal would
+    # revert healthy deploys, so the watch fails loudly (exit 2) and
+    # touches nothing.
     clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(fail_on=("blob download",))
-    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
+    runner = FakeRunner()
+
+    def _unreadable(url):
+        raise RuntimeError("fake Table read failure")
+
+    assert _watch(rw, runner, clock, table_factory=_unreadable) == rw.EXIT_CANNOT_VERIFY
     assert runner.rollback_commands() == []
 
 
@@ -447,3 +441,15 @@ def test_bicep_grants_deploy_sp_ledger_read():
     assert "deployServicePrincipalId" in bicep
     assert "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1" in bicep
     assert "storageBlobDataReaderRoleId" in bicep
+
+
+def test_bicep_declares_ledger_table_and_grants():
+    # Table Data Contributor (0a9a7e1f-...) for the container app
+    # identity and Table Data Reader (76199698-...) for the deploy SP,
+    # both scoped to the CrewLedgerEvents table the bicep declares,
+    # with the Table URL wired into the app as CREW_LEDGER_TABLE_URL.
+    bicep = (ROOT / "infra" / "main.bicep").read_text()
+    assert "CrewLedgerEvents" in bicep
+    assert "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3" in bicep
+    assert "76199698-9eea-4c19-bc75-cec21354c6b6" in bicep
+    assert "CREW_LEDGER_TABLE_URL" in bicep
