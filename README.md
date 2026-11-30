@@ -240,10 +240,9 @@ from the environment only, reads its token from Key Vault
 `kv-agentcrew-vaxvu3c2`, and picks up its next task from GitHub
 issues in this repo. Roles: Planner (GPT-5.4 Mini) plans,
 Builder (GPT-5.4 Mini) implements and opens the PR, Reviewer
-(GPT-5.4 Mini) reviews against Ponytail and signs off, Merger
-(GPT-5.4 Mini) merges once tests, CI, and Reviewer sign-off are
-green. Full operating instructions: `docs/crew-instructions.md`;
-coding rules: `ponytail.md`, pointed at by `AGENTS.md`.
+(GPT-5.4 Mini) reviews against Ponytail and signs off, and Merger
+(GPT-5.4 Mini) reports delivery status. See `docs/crew-instructions.md`
+for operating instructions and `ponytail.md` for coding rules.
 
 The first task is building/improving v1 of itself in this repo —
 the crew package, the gates, the feedback loop, and the scope lock.
@@ -257,7 +256,9 @@ The crew token stays Actions read-only — that is fine, because the
 GHCR push never uses the crew token. The flow is:
 
 1. The crew writes code and opens PRs in `warni001/agent-crew`.
-2. CI merges (tests, Reviewer sign-off, CI green).
+2. Ordinary tasks leave the reviewed PR open. Authorized shipping waits for
+   green checks on the approved head before arming auto-merge. GitHub still
+   enforces required checks at merge time.
 3. GitHub Actions builds the image and pushes it with
    `GITHUB_TOKEN` (`packages: write`):
    `ghcr.io/warni001/agent-crew:sha-<commit-sha>` — the sha tag only,

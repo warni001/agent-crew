@@ -676,6 +676,9 @@ def merge_pr(repo: str, pr_number: int, head: str) -> str:
     if _approved_head(pr_number) != head:
         raise RuntimeError("latest approval is not for the requested head")
     pr = _armable_pr(repo, pr_number, head)
+    blockers, waiting = _pr_check_state(pr)
+    if blockers or waiting:
+        raise RuntimeError("cannot arm auto-merge: " + "; ".join(blockers + waiting))
     _auto_merge(repo, pr["id"], head)
     return pr["id"]
 

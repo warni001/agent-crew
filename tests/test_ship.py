@@ -77,18 +77,72 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
     assert len(calls) == (7 if verified else 6)
 
 
-@pytest.mark.parametrize("blocker", ["bot", "ci"])
+@pytest.mark.parametrize("after_wait", ["green", "moved", "limit"])
+def test_ship_waits_for_green_and_refreshes_preflight(monkeypatch, ship_ledger, after_wait):
+    green = snapshot(armed=False)
+    queued = dict(green, statusCheckRollup=[dict(name="test", status="QUEUED")])
+    observed = []
+    arm = Mock()
+    scan = Mock(return_value=[])
+    config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
+    review = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
+
+    async def sleep(seconds):
+        assert observed == [queued, queued]
+        assert "CI QUEUED: test" in review.delivery_status
+        scan.assert_called_once_with(REPO, 42, queued)
+        arm.assert_not_called()
+        if after_wait == "limit":
+            raise flow.TaskTimeLimitExceeded()
+
+    snapshots = iter([queued, queued, snapshot(NEW) if after_wait == "moved" else green, green])
+
+    def view(repo, number, fields):
+        observed.append(next(snapshots))
+        return observed[-1]
+
+    def enable(*args):
+        assert observed == [queued, queued, green, green]
+        assert [call.args for call in scan.call_args_list] == [(REPO, 42, queued), (REPO, 42, green)]
+        return "PR_node"
+
+    arm.side_effect = enable
+    monkeypatch.setattr(tools, "_pr_view", view)
+    monkeypatch.setattr(tools, "_ship_findings", scan)
+    monkeypatch.setattr(tools, "merge_pr", arm)
+    monkeypatch.setattr(flow.asyncio, "sleep", sleep)
+    monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
+    ship = flow._ship_task(config, {}, None, [], review)
+    if after_wait == "green":
+        assert "GitHub confirmed PR #42 merged" in asyncio.run(ship)
+        arm.assert_called_once_with(REPO, 42, HEAD)
+        watch.assert_awaited_once_with(config, 42, "PR_node", HEAD, review=review)
+    else:
+        error = (pytest.raises(flow.TaskTimeLimitExceeded) if after_wait == "limit"
+                 else pytest.raises(RuntimeError, match="head moved"))
+        with error:
+            asyncio.run(ship)
+        arm.assert_not_called()
+        watch.assert_not_called()
+
+
+@pytest.mark.parametrize("blocker", ["bot", "ci", "ci during wait"])
 def test_ship_repairs_preflight_blocker_before_first_enable(monkeypatch, ship_ledger, blocker):
     head = HEAD
     events = []
     old = snapshot(armed=False)
     if blocker == "ci":
         old["statusCheckRollup"] = [dict(name="test", conclusion="FAILURE")]
+    if blocker == "ci during wait":
+        old["statusCheckRollup"] = []
     new = snapshot(NEW, armed=False)
 
     def gh(cmd, **kwargs):
         if cmd[:4] == ["gh", "pr", "view", "42"]:
             if cmd[-1] == "headRefOid,state,autoMergeRequest,mergeable,statusCheckRollup":
+                if head == HEAD:
+                    assert blocker == "ci during wait" and events == ["scan old"]
+                    return json.dumps(dict(old, statusCheckRollup=[dict(name="test", conclusion="FAILURE")]))
                 assert head == NEW and events == ["scan old", "repair"]
                 events.append("CI green")
             return json.dumps(old if head == HEAD else new)

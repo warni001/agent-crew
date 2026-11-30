@@ -24,6 +24,7 @@ def test_arm_uses_only_enable_mutation_with_server_side_pin(monkeypatch, ledger,
     ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
     snapshot = dict(id="PR_node", headRefOid=HEAD, state="OPEN", baseRefName="main",
                     isCrossRepository=False, isDraft=False, autoMergeRequest=None,
+                    mergeable="MERGEABLE", statusCheckRollup=[dict(name="test", conclusion="SUCCESS")],
                     mergeStateStatus="CLEAN" if already_mergeable else "BLOCKED")
     run = Mock(side_effect=[json.dumps(snapshot), RuntimeError("already mergeable")] if already_mergeable
                else [json.dumps(snapshot), '{}'])
@@ -38,6 +39,25 @@ def test_arm_uses_only_enable_mutation_with_server_side_pin(monkeypatch, ledger,
     assert write[:3] == ["gh", "api", "graphql"]
     assert any("enablePullRequestAutoMerge" in arg and "expectedHeadOid: $head" in arg for arg in write)
     assert f"head={HEAD}" in write
+
+
+@pytest.mark.parametrize(("mergeable", "checks", "reason"), [
+    ("MERGEABLE", [dict(name="test", status="QUEUED")], "CI QUEUED: test"),
+    ("MERGEABLE", [dict(name="test", conclusion="FAILURE")], "CI FAILURE: test"),
+    ("MERGEABLE", [], "No CI checks reported yet"),
+    ("UNKNOWN", [dict(name="test", conclusion="SUCCESS")], "not confirmed mergeability"),
+    ("CONFLICTING", [dict(name="test", conclusion="SUCCESS")], "Merge conflict with main"),
+])
+def test_arm_refuses_non_green_fresh_snapshot(monkeypatch, ledger, mergeable, checks, reason):
+    ledger.record("review_sign_off", pr_number=42, verdict="approved", head_sha=HEAD)
+    snapshot = dict(id="PR_node", headRefOid=HEAD, state="OPEN", baseRefName="main",
+                    isCrossRepository=False, isDraft=False, autoMergeRequest=None,
+                    mergeable=mergeable, statusCheckRollup=checks)
+    monkeypatch.setattr(tools, "_run", run := Mock(return_value=json.dumps(snapshot)))
+    with pytest.raises(RuntimeError, match=reason):
+        tools.merge_pr(REPO, 42, HEAD)
+    run.assert_called_once()
+    assert run.call_args.args[0][:4] == ["gh", "pr", "view", "42"]
 
 
 def test_moved_head_refuses_to_arm(monkeypatch, ledger):
