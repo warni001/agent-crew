@@ -11,11 +11,11 @@ param claudeLocation = 'eastus2'
 param deployModels = true
 // Model capacities (thousands of TPM) come from the environment so a
 // re-run never downgrades a capacity raised live by CLI: GPT_SOL_CAPACITY
-// default 250 is the live Sol capacity (raised Nov 28); GPT_MINI_CAPACITY
+// default 500 is the live Sol capacity (raised Nov 28); GPT_MINI_CAPACITY
 // default 200; CLAUDE_CAPACITY default 10. readEnvironmentVariable only
 // returns strings, so the defaults are string literals wrapped in int().
 param gptMiniCapacity = int(readEnvironmentVariable('GPT_MINI_CAPACITY', '200'))
-param gptSolCapacity = int(readEnvironmentVariable('GPT_SOL_CAPACITY', '250'))
+param gptSolCapacity = int(readEnvironmentVariable('GPT_SOL_CAPACITY', '500'))
 param claudeCapacity = int(readEnvironmentVariable('CLAUDE_CAPACITY', '10'))
 param claudeModelVersion = '1'
 
