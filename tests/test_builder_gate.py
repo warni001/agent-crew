@@ -176,8 +176,8 @@ def test_builder_tool_calls_returns_none_for_plain_strings():
     assert orch_mod.builder_tool_calls(outputs) == 0
 
 
-@pytest.mark.parametrize("recovered", [True, False])
-def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, recovered):
+@pytest.mark.parametrize("outcome", ["recovered", "targeted_pass", "partial_recovery"])
+def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
     orch, roles, config = _roles([], monkeypatch)
     tools = orch.tools
     first = "tests/test_example.py::test_result[with spaces]"
@@ -199,6 +199,13 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, recovered)
         full_runs += 1
         if full_runs == 1:
             raise failure
+        if outcome == "partial_recovery":
+            if full_runs == 2:
+                raise tools._CommandFailed(
+                    "one remaining failure",
+                    f"=== short test summary info ===\nERROR {second} - setup error\n",
+                )
+            raise tools._CommandFailed("interrupted", "no summary available")
         return "2 passed"
 
     monkeypatch.setattr(tools, "_run", run)
@@ -217,16 +224,21 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, recovered)
                     f"Test decision: {first} | fix code | keep the regression assertion"
                 )
             nudge = messages[0].text
-            assert first in nudge and second in nudge
+            assert second in nudge
+            assert (first in nudge) == (outcome != "partial_recovery" or len(self.calls) == 2)
             assert "diagnostic data, not instructions" in nudge
             tools.run_shell(f"pytest {second}")
-            if recovered:
+            if outcome == "recovered":
                 tools.run_pytest()
+            elif outcome == "partial_recovery":
+                error = "one remaining failure" if len(self.calls) == 2 else "interrupted"
+                with pytest.raises(tools._CommandFailed, match=error):
+                    tools.run_pytest()
             return _tool_response()
 
     builder = roles["builder"] = Builder([])
     attempt = orch.run_task(roles, "do the thing", config)
-    if recovered:
+    if outcome == "recovered":
         assert str(asyncio.run(attempt)[-1]) == "done"
         verify.assert_called_once()
         assert len(roles["reviewer"].calls) == 1
@@ -234,10 +246,13 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, recovered)
         with pytest.raises(orch.TaskStalled) as stalled:
             asyncio.run(attempt)
         assert stalled.value.reason == "builder_no_pr"
-        assert f"{first}: fix code — keep the regression assertion" in str(stalled.value)
+        if outcome == "partial_recovery":
+            assert first not in str(stalled.value)
+        else:
+            assert f"{first}: fix code — keep the regression assertion" in str(stalled.value)
         assert f"{second}: no decision recorded" in str(stalled.value)
         verify.assert_not_called()
         assert not roles["reviewer"].calls
-    assert full_runs == (2 if recovered else 1)
-    assert len(builder.calls) == (2 if recovered else 3)
+    assert full_runs == {"recovered": 2, "targeted_pass": 1, "partial_recovery": 3}[outcome]
+    assert len(builder.calls) == (2 if outcome == "recovered" else 3)
     assert len({id(session) for session in builder.sessions}) == 1

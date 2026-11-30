@@ -794,7 +794,10 @@ def _run_offline_pytest(cmd: list[str], *, full_suite: bool) -> str:
             if failures is not None:
                 output = re.sub(r"\x1b\[[0-9;]*m", "", exc.stdout)
                 summary = output.rpartition(" short test summary info ")[2]
-                failures.update(_PYTEST_NODE.findall(summary))
+                nodes = _PYTEST_NODE.findall(summary)
+                if full_suite and nodes:
+                    failures.clear()
+                failures.update(nodes)
             if attempted.exists():
                 raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests") from exc
             raise
