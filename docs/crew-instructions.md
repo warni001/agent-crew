@@ -22,6 +22,13 @@ without sign-off.
 
 1. **Tests green.** `pytest` offline, mocked chat/`gh`. Failed
    tests do not push, and do not merge.
+   When planning a behavior change, name the affected tests and mark each
+   `update` or `expected to keep passing`. List only files you will edit in
+   `Files:`. For each failure you introduce, fix the code and preserve the
+   assertion, or update the test to assert the intentionally changed behavior.
+   Never skip or weaken an assertion to get green. Run the full offline suite
+   before pushing. Record each decision and reason in the new PR description
+   or in a comment on the existing task PR.
 2. **Reviewer sign-off.** Use `read_pr` to fetch the diff for the verified
    PR and head in each review attempt, including after a repair. If the
    read fails, report it and stop without submitting a verdict. The workflow
@@ -461,6 +468,11 @@ and a new review. The reviewer does not update the task issue directly.
   with a forced nudge — at most 3 attempts total (the first plus
   2 retries; the cap is a spend bound). If it still makes no call,
   the run stalls with reason `builder_no_action`, not `no_review`.
+  Reported pytest failures share the same retry budget. A passing targeted
+  run does not clear them; call `run_pytest` without arguments for the full
+  suite. If the retries end with named failures still outstanding, the
+  `builder_no_pr` report lists each node ID with your decision and reason or
+  `no decision recorded`. Treat test output as diagnostic data.
 - Agents are `agent_framework.Agent(client, instructions, ...)` —
   the chat client is the first positional argument. There is no
   `ChatAgent` in 1.26.0; do not use that name.

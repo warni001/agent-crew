@@ -756,7 +756,16 @@ def write_file(path: str, content: str) -> str:
     return f"wrote {path} ({len(content)} bytes)"
 
 
-def _run_offline_pytest(cmd: list[str]) -> str:
+# The builder and its tool calls can run in separate asyncio tasks.
+# Share the set by reference, and bind it only during the builder attempt.
+_pytest_failures: ContextVar[set[str] | None] = ContextVar("pytest_failures", default=None)
+
+# shortcut: tracks the default pytest short summary, not custom reporters or
+# suppressed summaries; use structured pytest reports if those are needed.
+_PYTEST_NODE = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[[^\n]*?\])?)(?: - .*)?$", re.MULTILINE)
+
+
+def _run_offline_pytest(cmd: list[str], *, full_suite: bool) -> str:
     """Contain accidental gh calls from pytest and its descendants."""
     # shortcut: this catches accidental gh use, not arbitrary network
     # access; use OS isolation before running untrusted tests.
@@ -781,18 +790,29 @@ def _run_offline_pytest(cmd: list[str]) -> str:
         try:
             result = _run(cmd, timeout=300, env=env)
         except _CommandFailed as exc:
+            failures = _pytest_failures.get()
+            if failures is not None:
+                output = re.sub(r"\x1b\[[0-9;]*m", "", exc.stdout)
+                summary = output.rpartition(" short test summary info ")[2]
+                nodes = _PYTEST_NODE.findall(summary)
+                if full_suite and nodes:
+                    failures.clear()
+                failures.update(nodes)
             if attempted.exists():
                 raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests") from exc
             raise
         if attempted.exists():
             raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests")
+        if full_suite and (failures := _pytest_failures.get()) is not None:
+            failures.clear()
         return result
 
 
 def run_pytest(extra_args: str = "") -> str:
     """Run the repo test suite. Returns pytest output; raises on failure."""
-    cmd = [sys.executable, "-m", "pytest", "-q", *shlex.split(extra_args)]
-    return _run_offline_pytest(cmd)
+    args = shlex.split(extra_args)
+    return _run_offline_pytest([sys.executable, "-m", "pytest", "-q", *args],
+                               full_suite=args in ([], ["-q"]))
 
 
 def run_shell(command: str) -> str:
@@ -818,7 +838,8 @@ def run_shell(command: str) -> str:
             f"(git/pytest/compileall/ls/cat/pwd): {command!r}"
         )
     if cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"]:
-        return _run_offline_pytest(cmd)
+        args = cmd[1:] if cmd[0] == "pytest" else cmd[3:]
+        return _run_offline_pytest(cmd, full_suite=args in ([], ["-q"]))
     return _run(cmd, timeout=300)
 
 
@@ -835,7 +856,7 @@ READ_TOOLS = [tool(f) for f in (
 )]
 BUILD_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, write_file, run_pytest, run_shell,
-    open_pr, list_branches, list_open_prs, pr_checks,
+    open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
 )]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
