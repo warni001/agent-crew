@@ -544,6 +544,8 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", PROJECT_ENDPOINT)
     monkeypatch.setenv("KEY_VAULT_URL", "https://kv-example.vault.azure.net/")
     monkeypatch.setenv("CREW_LEDGER_PATH", path)
+    monkeypatch.delenv("CREW_LEDGER_TABLE_URL", raising=False)
+    monkeypatch.delenv("CONTAINER_APP_NAME", raising=False)
     done = mock.Mock(return_value="https://example/1")
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     # One-shot runs have no issue number: the branch is the task hash.
@@ -897,6 +899,8 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
             result = [[blocker, *settings["extra_native"]] if settings["linked"] else []]
         elif path == "/200/comments?per_page=100":
             result = [[{"user": {"id": 1}, "body": text} for text in comments]]
+        elif path == f"/{blocker['number']}/dependencies/blocked_by?per_page=100":
+            result = [[]]
         elif path == f"/{blocker['number']}":
             result = blocker
         elif path == "/131":
@@ -1047,3 +1051,75 @@ def test_issue_with_new_blocker_is_not_runnable(main_mod, blocked_queue):
     assert not main_mod.task_issue_runnable(config.repo, 113, "Source\n\nOriginal body")
     settings["linked"] = False
     assert main_mod.task_issue_runnable(config.repo, 113, "Source\n\nOriginal body")
+
+
+@pytest.mark.parametrize("end", ["merged", "unmerged", "no diagnosis", "second stall", "cap", "unlinked"])
+def test_stall_fix_handoff(main_mod, feedback_mod, blocked_queue, monkeypatch, end):
+    config, ledger, source, fix, report, _, settings, comments = blocked_queue
+    settings["linked"] = False
+    fix.update(labels=[], user={"id": 1})
+    if end == "second stall":
+        source.update(user={"id": 1}, body="Re-queue notes\n\n<!-- crew-stall-fix: issue:42 -->\n\nEdited")
+        ledger.record("task_stalled", issue_number=113, task="Previous title and body")
+    elif end == "cap":
+        source["body"] += "\n<!-- crew-unblock: 2; 99 -->"
+    original = source["body"]
+
+    def create(repo, title, body):
+        assert repo == config.repo and title == "[ship] Fix the planner gate"
+        assert "Exact observed error" in body and "crew/orchestration.py" in body
+        fix.update(title=title, body=body)
+        return f"https://github.com/{repo}/issues/130"
+
+    monkeypatch.setattr(feedback_mod, "open_issue", created := mock.Mock(side_effect=create))
+    if end == "unlinked":
+        issue_api = feedback_mod._issue_api
+
+        def reject_link(repo, path, *args, **kwargs):
+            if "PATCH" in args:
+                raise RuntimeError("link failed")
+            return issue_api(repo, path, *args, **kwargs)
+
+        monkeypatch.setattr(feedback_mod, "_issue_api", reject_link)
+    proposal = dict(title="Fix the planner gate", evidence="Exact observed error",
+                    mechanism="Match the file result by call ID", files=["crew/orchestration.py"])
+    monkeypatch.setattr(main_mod, "diagnose_stall", diagnose := mock.AsyncMock(
+        return_value=None if end == "no diagnosis" else proposal))
+    monkeypatch.setattr(main_mod, "run_task", mock.AsyncMock(side_effect=
+        main_mod.TaskStalled("planner_unverified", "Exact observed error", [])))
+    monkeypatch.setattr(main_mod, "build_roles", mock.Mock())
+    _stall_mocks(main_mod, monkeypatch)
+    task = feedback_mod.task_text(source["title"], source["body"])
+    assert main_mod.run_one_task(config, ledger, task, 113) == 1
+    event = next(row for row in reversed(ledger.entries()) if row["event"] == "task_stalled")
+    assert event["issue_number"] == 113 and event["evidence"] == "Exact observed error"
+    if end in {"second stall", "cap", "no diagnosis"}:
+        assert diagnose.await_count == (end == "no diagnosis")
+        created.assert_not_called()
+        return
+
+    created.assert_called_once()
+    if end == "unlinked":
+        assert source["body"] == original
+        reopened = type(ledger)(ledger.path)
+        main_mod._propose_stall_fix(config, reopened, task, 113, "planner_unverified", "Exact observed error")
+        created.assert_called_once()
+        return
+    assert fix["labels"] == [] and source["body"] == original + "\nblocked-by: #130\n"
+    fix_task = feedback_mod.task_text(fix["title"], fix["body"])
+    assert not main_mod.task_issue_runnable(config.repo, 130, fix_task)
+    fix["labels"] = [{"name": "crew-task"}]
+    assert main_mod.task_issue_runnable(config.repo, 130, fix_task)
+    assert main_mod.next_task_issue(config, ledger) is None
+    fix.update(state="closed", state_reason="completed", labels=[])
+    if end == "unmerged":
+        assert main_mod.next_task_issue(config, ledger) is None
+        assert source["state"] == "closed" and report["state"] == "open"
+        assert "without landing" in comments[0]
+    else:
+        settings["pr"] = "MERGED"
+        retry = main_mod.next_task_issue(config, ledger)
+        assert retry["number"] == 113 and "crew-unblock: 1; 130" in retry["task"]
+        assert source["body"].endswith(original + "\n")
+        assert report["state"] == "closed"
+        assert main_mod.next_task_issue(config, ledger) == retry

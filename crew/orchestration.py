@@ -121,6 +121,19 @@ class ReviewAttempt:
     before: int | None = None
     delivery_status: str = ""
     outputs: list[Any] = field(default_factory=list)
+    shipping: bool = False
+    merged: bool = False
+
+    def is_rework(self, config: CrewConfig) -> bool:
+        if self.issue_number is None:
+            return False
+        return any(
+            type(row.get("issue_number")) is int
+            and row["issue_number"] == self.issue_number
+            and row.get("verdict") == "changes_requested"
+            and tools._valid_sha(row.get("head_sha"))
+            for row in review_ledger(config.ledger_path).sign_offs(self.target.number)
+        )
 
     def note_delivery(self, detail: str) -> None:
         self.delivery_status = f"PR #{self.target.number} at {self.target.head}: {detail}"
@@ -623,16 +636,14 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
             except tools.AutoMergeAlreadyEligible:
                 # Don't claim it was left open if its state or head changed.
                 tools._armable_pr(repo, pr_number, head)
-                review.delivery_status = ""
-                return (
-                    f"GitHub reported PR #{pr_number} was already eligible to merge. "
-                    "Auto-merge was not armed and the crew did not merge it. "
-                    f"PR #{pr_number} is still open at approved head {head}; "
-                    "the repository owner can take over on GitHub."
+                raise RuntimeError(
+                    "GitHub reported the PR was already eligible to merge. "
+                    "Auto-merge was not armed. Merge or close the open PR on GitHub."
                 )
             log.info("armed auto-merge for PR #%s at %s (not merged yet)", pr_number, head)
             findings = await _watch_auto_merge(config, pr_number, pr_id, head, review=review)
             if not findings:
+                review.merged = True
                 review.delivery_status = ""
                 return f"GitHub confirmed PR #{pr_number} merged at approved head {head}."
         review.note_delivery("\n".join(findings))
@@ -689,11 +700,10 @@ async def run_task(
     # Use only the original title/first line; model output and issue body
     # cannot convert a prepare-only run into a ship request.
     ship = task.partition("\n")[0].startswith("[ship] ")
-    # Prepare-only delivery watching belongs to a managed task attempt, with
-    # the entrypoint's deadline and settlement reporting.
-    watch_checks = review is not None and not ship
+    managed = review is not None
     if review is None:
         review = ReviewAttempt(tools.task_branch_name(None, task))
+    review.shipping = ship
     review.outputs = outputs
     lesson_context = "Repo lessons (advisory):\n" + json.dumps(lessons) if lessons else ""
     for name in _PARTICIPANT_ORDER:
@@ -712,7 +722,7 @@ async def run_task(
                 messages.append(_user_message(lesson_context))
             response = await agent.run(messages=messages, session=session)
         else:
-            if name == "merger" and ship:
+            if name == "merger" and review.shipping:
                 status = await _ship_task(
                     config, roles, builder_session, outputs, review,
                 )
@@ -747,7 +757,9 @@ async def run_task(
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
                 raise TaskStalled("builder_no_pr", str(exc), outputs) from exc
-            if watch_checks:
+            if not review.shipping:
+                review.shipping = review.is_rework(config)
+            if managed and not review.shipping:
                 findings = await _wait_for_checks(config, review)
                 if findings:
                     previous = await _repair_pr(config, agent, session, review, outputs, findings)

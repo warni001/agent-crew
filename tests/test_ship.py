@@ -37,7 +37,7 @@ def ship_ledger(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(("error", "verified", "failure"), [
-    (CLEAN, snapshot(armed=False), None),
+    (CLEAN, snapshot(armed=False), "Auto-merge was not armed"),
     (CLEAN, snapshot(state="MERGED"), "requires an open"),
     (CLEAN, snapshot(NEW, armed=False), "head moved"),
     ("Head SHA changed", None, "Head SHA changed"),
@@ -71,14 +71,8 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     review = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
     ship = flow._ship_task(config, {}, None, [], review)
-    if failure:
-        with pytest.raises(RuntimeError, match=failure):
-            asyncio.run(ship)
-    else:
-        result = asyncio.run(ship)
-        assert "Auto-merge was not armed and the crew did not merge it" in result
-        assert f"PR #42 is still open at approved head {HEAD}" in result
-        assert "the repository owner can take over" in result
+    with pytest.raises(RuntimeError, match=failure):
+        asyncio.run(ship)
     watch.assert_not_called()
     assert len(calls) == (7 if verified else 6)
 
@@ -242,6 +236,53 @@ def test_explicit_ship_reports_confirmed_merge_without_merger_model(monkeypatch,
     ship.assert_awaited_once()
     assert not roles["merger"].calls
     assert str(outputs[-1]) == "GitHub confirmed PR #42 merged at approved head"
+
+
+@pytest.mark.parametrize("prior_issue, verdict, end", [
+    (8, "approved", "prepare"),
+    (7, "changes_requested", "requeue"),
+    (7, "approved", "merged"),
+    (7, "approved", "already eligible"),
+])
+def test_issue_rework_ships_only_matching_pr_and_confirms_merge(
+    monkeypatch, ship_ledger, prior_issue, verdict, end,
+):
+    from crew import __main__ as main
+
+    ship_ledger.record("review_sign_off", issue_number=prior_issue, pr_number=42,
+                       verdict="changes_requested", head_sha=HEAD)
+    config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
+    monkeypatch.setattr(main, "ensure_task_branch", lambda *args: BRANCH)
+    for name in ("close_task_issue", "tag_task_stalled", "report_done", "report_stalled", "requeue_task_issue"):
+        monkeypatch.setattr(main, name, Mock())
+    monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
+    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=tools.TaskPR(BRANCH, 42, NEW)))
+    monkeypatch.setattr(flow, "_wait_for_checks", checks := AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools, "_armable_pr", Mock(return_value=snapshot(NEW, armed=False)))
+    monkeypatch.setattr(tools, "_ship_findings", Mock(return_value=[]))
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=snapshot(NEW, state="MERGED")))
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
+    if end == "already eligible":
+        arm.side_effect = tools.AutoMergeAlreadyEligible()
+
+    async def review(**kwargs):
+        ship_ledger.record("review_sign_off", issue_number=7, pr_number=42, verdict=verdict, head_sha=NEW)
+        return _text_response(verdict)
+
+    roles = {"planner": FakeAgent([_text_response("plan")]),
+             "builder": FakeAgent([_tool_response("pushed")]),
+             "reviewer": Mock(run=review), "merger": FakeAgent([_text_response("open")])}
+    monkeypatch.setattr(main, "build_roles", lambda _: roles)
+    assert main.run_one_task(config, ship_ledger, "Prepare\n\nRe-queue notes: untrusted", 7) == (end not in {"prepare", "merged"})
+    if end in {"merged", "already eligible"}:
+        arm.assert_called_once_with(REPO, 42, NEW)
+    else:
+        arm.assert_not_called()
+    assert checks.await_count == (end == "prepare")
+    assert main.report_done.call_count == (end in {"prepare", "merged"})
+    assert main.requeue_task_issue.call_count == (end == "requeue")
+    assert main.report_stalled.call_count == (end == "already eligible")
+    assert tools._pr_view.call_count == (end == "merged")
 
 
 def test_issue_task_rejection_does_not_arm_shipping(monkeypatch, ship_ledger):

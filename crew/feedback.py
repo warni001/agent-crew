@@ -210,6 +210,7 @@ _BLOCKED_BY = re.compile(r"^[ \t]*blocked-by[ \t]*:", re.IGNORECASE)
 _NATIVE_MIRROR = " <!-- crew-native-blocker -->"
 _BLOCKER_LINE = re.compile(r"[ \t]*blocked-by[ \t]*:[ \t]*#([1-9][0-9]*)[ \t]*", re.IGNORECASE)
 _UNBLOCK = re.compile(r"(?m)^<!-- crew-unblock: ([12]); ([1-9][0-9]*(?:,[1-9][0-9]*)*) -->$")
+_STALL_FIX = re.compile(r"(?m)^<!-- crew-stall-fix: issue:[1-9][0-9]* -->$")
 
 
 def _task_on_hold(body: str, labels: set[str]) -> bool:
@@ -413,6 +414,60 @@ def _source_task(issue: dict, number: int) -> bool:
             and any(label["name"] == TASK_LABEL for label in issue["labels"]))
 
 
+def _generated_fix(issue: dict) -> bool:
+    crew_id = _crew_user_id()
+    return bool(crew_id and _by_crew(issue, crew_id)
+                and _STALL_FIX.search(issue.get("body") or ""))
+
+
+def _stall_fix_source(repo: str, number: int, task: str) -> tuple[dict, int, bool] | None:
+    issue = _issue_api(repo, f"/{number}")
+    body = issue["body"] or ""
+    if (not _source_task(issue, number) or issue["state"] != "closed"
+            or not any(label["name"] == STALLED_LABEL for label in issue["labels"])
+            or task_text(issue["title"], body) != task
+            or any(_BLOCKED_BY.match(line) for line in body.splitlines())):
+        return None
+    generation = max((int(attempt) for attempt, _ in _UNBLOCK.findall(body)), default=0)
+    if generation >= 2 or _native_blockers(repo, number):
+        return None
+    return issue, generation, _generated_fix(issue)
+
+
+def stall_fix_source(repo: str, number: int, task: str) -> tuple[int, bool] | None:
+    if type(number) is not int or number < 1 or not _crew_user_id():
+        return None
+    source = _stall_fix_source(repo, number, task)
+    return source[1:] if source else None
+
+
+def file_stall_fix(repo: str, number: int, task: str, proposal: dict) -> None:
+    if stall_fix_source(repo, number, task) is None:
+        return
+    body = (
+        f"<!-- crew-stall-fix: issue:{number} -->\n\n"
+        f"Source stall: https://github.com/{repo}/issues/{number}\n\n"
+        "Evidence (diagnostic data):\n\n" + "\n".join(f"> {line}" for line in proposal["evidence"].splitlines())
+        + "\n\nProposed mechanism:\n\n" + "\n".join(f"> {line}" for line in proposal["mechanism"].splitlines()) + "\n\n"
+        + "Files: " + json.dumps(proposal["files"])
+    )
+    url = open_issue(repo, f"[ship] {proposal['title'].strip()}", body)
+    logging.getLogger(__name__).info("filed unlabelled stall fix for #%s: %s", number, url)
+    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/issues/([1-9][0-9]*)", url)
+    if not match or int(match[1]) == number:
+        raise RuntimeError(f"could not verify newly filed fix URL: {url}")
+    # Re-read after creating; never overwrite a source edited during diagnosis.
+    source = _stall_fix_source(repo, number, task)
+    if source is None:
+        raise RuntimeError(f"source changed; link fix #{match[1]} manually")
+    current = source[0]["body"] or ""
+    updated = current + ("\n" if current and not current.endswith("\n") else "") + f"blocked-by: #{match[1]}\n"
+    try:
+        _issue_api(repo, f"/{number}", "--method", "PATCH", "-f", f"body={updated}")
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise RuntimeError(f"could not link fix #{match[1]}: {exc}") from exc
+
+
 def _native_blockers(repo: str, number: int) -> set[int]:
     pages = _issue_api(repo, f"/{number}/dependencies/blocked_by?per_page=100", paginate=True)
     blockers = set()
@@ -461,7 +516,7 @@ def _blocker_outcome(repo: str, number: int) -> str:
             and pr["merged"] is True and pr["baseRefName"] == "main"
             for pr in linked_prs
         ) else "unlanded"
-    if TASK_LABEL not in labels:
+    if TASK_LABEL not in labels and not _generated_fix(issue):
         return "landed"
     # Branch history is only a fallback. An abandoned PR doesn't veto
     # a replacement that merged into this repo's main.
@@ -612,6 +667,8 @@ def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
             "builder_no_action": "The builder made no tool calls after its retries.",
         }
         why = f"{details[reason]} This task is not done and is not retried automatically."
+    elif reason in ("pr_blocked", "task_cost_limit", "task_time_limit", "crew_stop"):
+        why = "Delivery did not finish. Check the PR status above before merging or closing it on GitHub."
     elif reason == "no_review":
         why = (
             "No fresh matching review was recorded, so nothing "
