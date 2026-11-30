@@ -162,6 +162,41 @@ resource gptAccount 'Microsoft.CognitiveServices/accounts@2025-10-01-preview' = 
   }
 }
 
+// Diagnostic settings mirror the hand-wired live setting
+// (foundry-to-loganalytics, created Nov 29): Foundry request logs go to
+// the workspace so attempts — including 429s, which consume no tokens
+// and so never appear in usage — are queryable per attempt. Same name
+// and same three categories so deploy.sh adopts the live setting
+// instead of creating a second one. Trace / ManagedNetworkEvent stay
+// off; metrics stay off (the 429 rate is already a platform metric).
+resource gptDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'foundry-to-loganalytics'
+  scope: gptAccount
+  properties: {
+    workspaceId: logAnalytics.id
+    logs: [
+      {
+        category: 'Audit'
+        enabled: true
+      }
+      {
+        category: 'RequestResponse'
+        enabled: true
+      }
+      {
+        category: 'AzureOpenAIRequestUsage'
+        enabled: true
+      }
+    ]
+    metrics: [
+      {
+        category: 'AllMetrics'
+        enabled: false
+      }
+    ]
+  }
+}
+
 resource gptProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-01-preview' = {
   parent: gptAccount
   name: gptProjectName
@@ -329,6 +364,36 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
         sharedKey: logAnalytics.listKeys().primarySharedKey
       }
     }
+  }
+}
+
+// The environment's appLogsConfiguration already points at the
+// workspace, yet the workspace returns zero ContainerAppConsoleLogs
+// rows over 12h while the container emits console output live — the
+// gap is ingestion-side, not a missing source. This diagnostic setting
+// is the second channel into the same tables; after the next deploy.sh
+// run, a real query decides whether it was the gap.
+resource containerEnvDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'cae-to-loganalytics'
+  scope: containerEnv
+  properties: {
+    workspaceId: logAnalytics.id
+    logs: [
+      {
+        category: 'ContainerAppConsoleLogs'
+        enabled: true
+      }
+      {
+        category: 'ContainerAppSystemLogs'
+        enabled: true
+      }
+    ]
+    metrics: [
+      {
+        category: 'AllMetrics'
+        enabled: false
+      }
+    ]
   }
 }
 
