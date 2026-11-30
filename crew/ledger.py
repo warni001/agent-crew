@@ -14,6 +14,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Keep each task's lesson context small even when every slot is filled.
+_LESSON_TEXT_MAX = 240
+_LESSON_LIMIT = 5
+
+
+def _lesson_line(field: str, value: object) -> str:
+    if (isinstance(value, str) and value.strip() and value.isprintable()
+            and len(value) <= _LESSON_TEXT_MAX):
+        return value.strip()
+    raise ValueError(f"{field} must be a nonempty printable line of at most {_LESSON_TEXT_MAX} characters")
+
+
 class Ledger:
     """Append-only event log at `path` (default crew-ledger.jsonl)."""
 
@@ -57,4 +69,40 @@ class Ledger:
                 if type(e.get("pr_number")) is int
                 and e["pr_number"] == pr_number
             ]
+        return rows
+
+    def record_lesson(self, repo: str, lesson_id: str, correction: str, rationale: str) -> dict:
+        """Append a new lesson or replace the current one with the same ID."""
+        return self.record(
+            "lesson", repo=repo, lesson_id=_lesson_line("lesson ID", lesson_id),
+            correction=_lesson_line("correction", correction),
+            rationale=_lesson_line("rationale", rationale),
+        )
+
+    def retire_lesson(self, repo: str, lesson_id: str, reason: str) -> dict:
+        """Append a retirement without deleting the lesson's history."""
+        return self.record(
+            "lesson_retired", repo=repo, lesson_id=_lesson_line("lesson ID", lesson_id),
+            reason=_lesson_line("retirement reason", reason),
+        )
+
+    def active_lessons(self, repo: str, *, limit: int | None = _LESSON_LIMIT) -> list[dict]:
+        """Newest active revisions first; use limit=None for an operator inventory."""
+        rows = []
+        seen = set()
+        for entry in reversed(self.entries()):
+            if limit is not None and len(rows) >= limit:
+                break
+            if entry.get("repo") != repo or entry.get("event") not in ("lesson", "lesson_retired"):
+                continue
+            lesson_id = _lesson_line("lesson ID", entry.get("lesson_id"))
+            if lesson_id in seen:
+                continue
+            seen.add(lesson_id)
+            if entry["event"] == "lesson":
+                rows.append({
+                    "lesson_id": lesson_id,
+                    "correction": _lesson_line("correction", entry.get("correction")),
+                    "rationale": _lesson_line("rationale", entry.get("rationale")),
+                })
         return rows

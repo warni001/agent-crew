@@ -245,7 +245,7 @@ def _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, notes=""
 def _run_task_recording_sign_off(ledger_mod, path, outputs, verdict="approved", **kw):
     """A mocked run_task that records a sign-off mid-run, like the
     real reviewer tool does, then returns the workflow outputs."""
-    async def _run(workflow, task, config, *, review):
+    async def _run(workflow, task, config, *, review, lessons):
         try:
             _snapshot(review, ledger_mod.Ledger(path), kw.get("pr_number", 1))
         except OSError:
@@ -309,7 +309,7 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
         return mock.Mock()
 
     monkeypatch.setattr(main_mod, "build_roles", build_roles)
-    async def _run(workflow, task, config, *, review):
+    async def _run(workflow, task, config, *, review, lessons):
         assert review.issue_number == 7 and review.branch == "crew/task-7"
         _snapshot(review, ledger)
         seen.append(task)
@@ -396,7 +396,7 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
 
-    async def _run(workflow, task, config, *, review):
+    async def _run(workflow, task, config, *, review, lessons):
         _snapshot(review, ledger, 8)
         _record_sign_off(
             ledger_mod, path, verdict="changes_requested",
@@ -515,7 +515,7 @@ def test_stale_sign_off_before_run_is_ignored(main_mod, config_mod, ledger_mod, 
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
 
 
-def test_ledger_failure_does_not_kill_run(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+def test_ledger_failure_does_not_kill_run(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, caplog):
     """A ledger PermissionError (the live crash-loop cause) warns and the
     task still runs: the ledger is an audit trail, not the work itself.
     The run still needs its approved sign-off to finish — recorded
@@ -525,7 +525,7 @@ def test_ledger_failure_does_not_kill_run(main_mod, config_mod, ledger_mod, tmp_
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = mock.Mock()
     ledger.record.side_effect = PermissionError("Permission denied")
-    ledger.entries.return_value = []
+    ledger.active_lessons.side_effect = OSError("read failed")
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     monkeypatch.setattr(
         main_mod, "run_task",
@@ -535,6 +535,8 @@ def test_ledger_failure_does_not_kill_run(main_mod, config_mod, ledger_mod, tmp_
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     run_task = main_mod.run_task
     run_task.assert_awaited_once()
+    assert run_task.await_args.kwargs["lessons"] == []
+    assert "could not read lessons: read failed" in caplog.text
 
 
 def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatch):
@@ -604,7 +606,7 @@ def test_rejection_requeues_original_issue(
     queued = [issue(42, "do the thing", "Original body")]
     head = "a" * 40
 
-    async def run(roles, task, config, *, review):
+    async def run(roles, task, config, *, review, lessons):
         assert review.issue_number == 42
         assert "Work on branch: crew/task-42" in task
         if "Re-queue notes" in task:
@@ -831,7 +833,7 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     elif mismatch == "stale":
         ledger.record("review_sign_off", **fields)
 
-    async def run(roles, task, config, *, review):
+    async def run(roles, task, config, *, review, lessons):
         _snapshot(review, ledger, 7)
         if mismatch != "stale":
             ledger.record("review_sign_off", **fields)

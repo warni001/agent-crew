@@ -28,7 +28,12 @@ from datetime import datetime, timezone
 from queue import Full, Queue
 from threading import Event, Thread
 
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+)
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobClient
 
@@ -104,8 +109,12 @@ class BlobLedger(Ledger):
         }
         if not self._blob_ready:
             try:
-                self._client.create_append_blob()
-            except ResourceExistsError:
+                # Create only when the blob does not exist (If-None-Match: *):
+                # an unconditional create can overwrite the shared ledger.
+                self._client.create_append_blob(match_condition=MatchConditions.IfMissing)
+            except (ResourceExistsError, ResourceModifiedError):
+                # Already exists (409), or the precondition failed (412):
+                # either way the blob is there, so append onto it.
                 pass
             self._blob_ready = True
         self._client.append_block(json.dumps(entry).encode("utf-8") + b"\n")
@@ -125,12 +134,15 @@ class BlobLedger(Ledger):
         return out
 
 
-def build_ledger(config, client: BlobClient | None = None) -> Ledger:
+def build_ledger(
+    config, client: BlobClient | None = None, *, allow_fallback: bool = True,
+) -> Ledger:
     """Blob ledger when CREW_LEDGER_BLOB_URL is set, else the local file.
 
     A blob that cannot be reached (auth, network, missing account)
     warns once and falls back to the local file — the ledger is an
-    audit trail, not the work itself.
+    audit trail, not the work itself. Operator commands disable fallback
+    so edits and retirements can't appear to succeed on the wrong ledger.
     """
     if not config.ledger_blob_url:
         return Ledger(config.ledger_path)
@@ -143,5 +155,7 @@ def build_ledger(config, client: BlobClient | None = None) -> Ledger:
         ledger.entries()  # Probe: fail fast here, not mid-task.
         return ledger
     except Exception as exc:  # noqa: BLE001 - any blob failure falls back
+        if not allow_fallback:
+            raise
         log.warning("blob ledger unavailable (%s); using local file", exc)
         return Ledger(config.ledger_path)

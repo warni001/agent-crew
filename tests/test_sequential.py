@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from agent_framework import AgentResponse, Content, Message
 import pytest
@@ -287,3 +287,58 @@ def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):
     monkeypatch.setattr(tools, "_run", Mock(return_value="crew/task-other"))
     with pytest.raises(RuntimeError, match="Expected the task checkout"):
         flow._verify_builder_pr(tools.ALLOWED_REPO, branch)
+
+
+def test_later_task_uses_saved_lesson(tmp_path, monkeypatch):
+    main = require_crew("__main__")
+    config = main.CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"))
+    ledger = main.Ledger(config.ledger_path)
+    correction, rationale = "Use the offline fixture", "CI has no credentials"
+    paths = []
+
+    class Planner(FakeAgent):
+        async def run(self, messages, *, session):
+            response = await super().run(messages, session=session)
+            if len(self.calls) == 1:
+                ledger.record_lesson(config.repo, "offline", correction, rationale)
+            # Deliberately do not repeat the lesson in the handoff.
+            return response
+
+    class Builder(FakeAgent):
+        async def run(self, messages, *, session):
+            response = await super().run(messages, session=session)
+            texts = [c.text for c in _contents(messages) if c.type == "text"]
+            paths.append("offline fixture" if any(
+                correction in text and rationale in text for text in texts
+            ) else "default fixture")
+            return response
+
+    roles = {
+        "planner": Planner([_pair_response("plan")] * 2),
+        "builder": Builder([_tool_response("built")] * 2),
+        "reviewer": FakeAgent([_text_response("review")] * 2),
+        "merger": FakeAgent([_text_response("not shipped")] * 2),
+    }
+    # No approval means a deliberate stall; none of the roles call GitHub.
+    monkeypatch.setattr(main, "ensure_task_branch", lambda branch, path: branch)
+    monkeypatch.setattr(main, "build_roles", lambda cfg: roles)
+    monkeypatch.setattr(main, "report_stalled", lambda *args, **kwargs: "mock URL")
+    orch_mod = require_crew("orchestration")
+    monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
+    # The builder gate and the CI wait are not what this test exercises:
+    # verify the fake PR and report no blockers, like the run_task tests.
+    monkeypatch.setattr(
+        orch_mod, "_verify_builder_pr",
+        lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40),
+    )
+    monkeypatch.setattr(orch_mod, "_wait_for_checks", AsyncMock(return_value=[]))
+    assert main.run_one_task(config, ledger, "First task") == 1
+    assert main.run_one_task(config, main.Ledger(config.ledger_path), "Later task") == 1
+    assert paths == ["default fixture", "offline fixture"]
+    planner_context = roles["planner"].calls[1][-1].contents[0].text
+    builder_context = roles["builder"].calls[1][-1].contents[0].text
+    assert planner_context == builder_context
+    assert planner_context.startswith("Repo lessons (advisory):")
+    assert correction in planner_context and rationale in planner_context
+    for role in ("reviewer", "merger"):
+        assert all("Repo lessons" not in (c.text or "") for c in _contents(roles[role].calls[1]))

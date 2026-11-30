@@ -5,7 +5,7 @@ Wiring verified against the installed agent-framework 1.26.0 package:
 `run_task` runs the four role agents directly, in order, with
 `await agent.run(messages, session=agent.create_session())` — each
 agent on its own fresh session, each receiving only the previous
-agent's response messages as its input. That is the same "last
+agent's response messages as its handoff. That is the same "last
 agent" message passing the old SequentialBuilder provided with
 `chain_only_agent_responses=True`, now in plain code — because the
 builder needs a gate between its turn and the reviewer's, and a
@@ -632,7 +632,8 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
 
 
 async def run_task(
-    roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None
+    roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None,
+    lessons: list[dict] | None = None,
 ) -> list[Any]:
     """Run one task through the crew, planner -> builder -> reviewer
     -> merger, in that order. `roles` is the dict `build_roles`
@@ -646,6 +647,8 @@ async def run_task(
     planner gets the task string; every later agent gets the
     previous response's messages verbatim (matched call+result
     pairs intact, never an orphan function_result).
+    Planner and Builder also get the same labeled lesson snapshot
+    as a separate user message, not as part of the handoff.
 
     The spend figure is the tracker's live total (crew/spend.py), not
     the config's starting offset — the offset only seeds the tracker
@@ -676,21 +679,22 @@ async def run_task(
     if review is None:
         review = ReviewAttempt(tools.task_branch_name(None, task))
     review.outputs = outputs
+    lesson_context = "Repo lessons (advisory):\n" + json.dumps(lessons) if lessons else ""
     for name in _PARTICIPANT_ORDER:
         agent = roles[name]
         session = agent.create_session()
         if previous is None:
             # The task enters as one user message — the same
             # normalization the old workflow's input step did.
-            response = await agent.run(
-                messages=[
-                    Message(
-                        role="user",
-                        contents=[Content.from_text(task)],
-                    )
-                ],
-                session=session,
-            )
+            messages = [
+                Message(
+                    role="user",
+                    contents=[Content.from_text(task)],
+                )
+            ]
+            if lesson_context and name in ("planner", "builder"):
+                messages.append(_user_message(lesson_context))
+            response = await agent.run(messages=messages, session=session)
         else:
             if name == "merger" and ship:
                 status = await _ship_task(
@@ -703,7 +707,10 @@ async def run_task(
             elif name == "reviewer":
                 response = await _run_reviewer(agent, previous, session, review, config, outputs)
             else:
-                response = await agent.run(messages=_input_messages(previous), session=session)
+                messages = _input_messages(previous)
+                if lesson_context and name in ("planner", "builder"):
+                    messages.append(_user_message(lesson_context))
+                response = await agent.run(messages=messages, session=session)
         if name == "builder":
             builder_session = session
             response = await _run_builder_with_retries(

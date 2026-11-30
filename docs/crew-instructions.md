@@ -109,6 +109,30 @@ Container App can pull it anonymously (public repo pulls
 anonymously; a private package would need credentials the app does
 not have).
 
+### Repo lessons
+
+Record a short correction and why it matters when you want a later task to
+avoid repeating a mistake. Use the same ledger settings as the crew
+(`CREW_LEDGER_BLOB_URL` or `CREW_LEDGER_PATH`). These commands don't start a
+task or require a chat endpoint. With a blob configured, they fail rather
+than silently switching to a local ledger.
+
+```bash
+python -m crew --record-lesson offline-tests 'Mock GitHub calls in tests.' 'The suite must run offline.'
+python -m crew --list-lessons
+python -m crew --record-lesson offline-tests 'Mock GitHub and Azure calls.' 'The suite must run without credentials.'
+python -m crew --retire-lesson offline-tests 'Network isolation is now enforced by the test harness.'
+```
+
+Keep the ID when editing. Each field must be a nonempty printable line of
+at most 240 characters. Do not include secrets: edits and retirements leave
+the prior entries in the append-only ledger. Retire a lesson explicitly when
+it is superseded, enforced in code, or no longer relevant because the code
+was removed. Listing shows all active lessons; each task gives Planner and
+Builder only the five most recently recorded or edited active lessons for
+the configured repo. Lessons are advisory and never override the task,
+scope, or gates.
+
 ## Scope lock
 
 You work in `warni001/agent-crew` only — agent-crew only. Your

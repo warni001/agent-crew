@@ -8,7 +8,12 @@ from __future__ import annotations
 import json
 
 import pytest
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+)
 
 from conftest import require_crew
 
@@ -31,10 +36,17 @@ class FakeAppendBlob:
         self.fail_append = False
         self.fail_download = False
 
-    def create_append_blob(self) -> None:
+    def create_append_blob(self, match_condition=None, **kwargs) -> None:
         self.create_calls += 1
         if self.created:
-            raise ResourceExistsError("blob already exists")
+            if match_condition is MatchConditions.IfMissing:
+                # Conditional create on an existing blob: 412.
+                raise ResourceModifiedError("blob already exists")
+            # No precondition: Azure overwrites the existing blob, and
+            # the shared ledger with it. The fake models that loss so a
+            # test can catch code that creates unconditionally.
+            self.data = b""
+            return
         self.created = True
 
     def append_block(self, data: bytes) -> None:
@@ -113,6 +125,36 @@ def test_sign_offs_work_through_blob_entries(blob_mod):
     assert len(ledger.sign_offs()) == 1
     assert ledger.sign_offs(pr_number=3)[0]["event"] == "review_sign_off"
     assert ledger.sign_offs(pr_number=99) == []
+
+
+def test_lesson_lifecycle_uses_blob_across_instances(blob_mod):
+    ledger, fake = _blob(blob_mod)
+    ledger.record_lesson("owner/repo", "tests", "Mock GitHub", "Tests run offline")
+    reopened, _ = _blob(blob_mod, fake)
+    assert reopened.active_lessons("owner/repo")[0]["correction"] == "Mock GitHub"
+    reopened.retire_lesson("owner/repo", "tests", "Enforced by test harness")
+    assert ledger.active_lessons("owner/repo") == []
+
+
+def test_second_writer_cannot_recreate_existing_blob(blob_mod):
+    """A fresh BlobLedger — one per lesson-CLI invocation — must not
+    clear the shared ledger when it first records: creation is
+    conditional on the blob not existing, and the already-exists
+    answer is expected, not fatal."""
+    first, fake = _blob(blob_mod)
+    first.record("task_started", task="a")
+    second, _ = _blob(blob_mod, fake)
+    second.record("task_finished", task="a")
+    assert [r["event"] for r in first.entries()] == ["task_started", "task_finished"]
+    assert fake.create_calls == 2
+
+
+def test_operator_can_disable_blob_fallback(blob_mod):
+    fake = FakeAppendBlob()
+    fake.fail_download = True
+    cfg = _Config(blob_url="https://st-test.blob.core.windows.net/ledger/crew-ledger.jsonl")
+    with pytest.raises(RuntimeError, match="blob read failed"):
+        blob_mod.build_ledger(cfg, client=fake, allow_fallback=False)
 
 
 def test_build_ledger_no_url_uses_local_file(blob_mod, ledger_mod, tmp_path):
