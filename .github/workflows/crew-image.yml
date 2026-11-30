@@ -192,8 +192,11 @@ jobs:
       # minutes means healthy. A crash-loop or silence reactivates the
       # last good revision, deactivates the new one, and fails this
       # job loudly (exit 1) so the rollback is visible, not silent.
-      # Exit 2 (cannot verify, e.g. the deploy SP has no Storage Blob
+      # Exit 2 (cannot verify, e.g. the deploy SP has no Storage Table
       # Data Reader yet) also fails the job, but rolls nothing back.
+      - name: Install the watch's Azure SDK
+        run: python3 -m pip install --quiet azure-data-tables==12.5.0 azure-identity==1.27.0
+
       - name: Watch the new revision, roll back if unhealthy
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
