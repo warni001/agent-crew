@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -330,6 +333,30 @@ def test_open_table_malformed_url_raises(rw):
     # except clause — never an empty ledger.
     with pytest.raises(RuntimeError):
         rw.open_table("https://example.com/not-a-table")
+
+
+def test_open_table_imports_crew_when_run_from_elsewhere(tmp_path):
+    # The workflow runs `python3 scripts/rollback_watch.py`, which puts
+    # scripts/ — not the repo root — on sys.path. open_table must still
+    # find crew.ledger. Nov 30: ModuleNotFoundError failed the deploy
+    # job on the #181 and #182 merges.
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    code = (
+        "import sys; sys.path.insert(0, %r); "
+        "from rollback_watch import open_table; "
+        "open_table('not-a-table-url')"
+        % str(SCRIPT.parent)
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "RuntimeError" in proc.stderr
 
 
 def test_open_table_probe_failure_raises(rw, monkeypatch):
