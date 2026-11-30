@@ -253,7 +253,7 @@ def test_issue_rework_ships_only_matching_pr_and_confirms_merge(
                        verdict="changes_requested", head_sha=HEAD)
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     monkeypatch.setattr(main, "ensure_task_branch", lambda *args: BRANCH)
-    for name in ("close_task_issue", "tag_task_stalled", "report_done", "report_stalled", "requeue_task_issue"):
+    for name in ("close_task_issue", "tag_task_stalled", "comment_on_task_issue", "report_stalled", "requeue_task_issue"):
         monkeypatch.setattr(main, name, Mock())
     monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=tools.TaskPR(BRANCH, 42, NEW)))
@@ -279,7 +279,7 @@ def test_issue_rework_ships_only_matching_pr_and_confirms_merge(
     else:
         arm.assert_not_called()
     assert checks.await_count == (end == "prepare")
-    assert main.report_done.call_count == (end in {"prepare", "merged"})
+    assert main.comment_on_task_issue.call_count == (end in {"prepare", "merged"})
     assert main.requeue_task_issue.call_count == (end == "requeue")
     assert main.report_stalled.call_count == (end == "already eligible")
     assert tools._pr_view.call_count == (end == "merged")
@@ -355,7 +355,7 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
     monkeypatch.setattr(main, "build_roles", lambda config: roles)
     monkeypatch.setattr(main, "close_task_issue", Mock())
     monkeypatch.setattr(main, "tag_task_stalled", Mock())
-    monkeypatch.setattr(main, "report_done", done := Mock())
+    monkeypatch.setattr(main, "comment_on_task_issue", comment := Mock())
     monkeypatch.setattr(main, "report_stalled", stalled := Mock())
     monkeypatch.setattr(flow, "spent_usd", lambda: 0)
     monkeypatch.setattr(spend, "TRACKER", spend.SpendTracker())
@@ -373,10 +373,13 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
     assert "CI FAILURE: test https://example.test/run/1" in builder.calls[1][0].text
     arm.assert_not_called()
     if end == "green":
-        done.assert_called_once()
+        comment.assert_called_once()
+        note = comment.call_args.args[2]
+        assert f"PR: https://github.com/{REPO}/pull/42" in note
+        assert f"Head SHA: `{NEW}`" in note
         stalled.assert_not_called()
         return
-    done.assert_not_called()
+    comment.assert_not_called()
     roles["reviewer"].run.assert_not_awaited()
     reason, detail = {
         "red": ("pr_blocked", "https://example.test/run/2"),

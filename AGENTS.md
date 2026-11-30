@@ -38,7 +38,9 @@ Planner, Builder, Reviewer, Merger. Read this file first, then
   `.env` reads, no literal tokens anywhere.
 - **No human in the loop — but never block waiting.** If you need
   something from a human, open a GitHub issue and keep working.
-  When a task finishes, post a "done" issue (see
+  When a task finishes, settle it on its own issue: post the full
+  done note as the final comment and close the issue. DEFAULT_TASK
+  keeps one marker: its done note as a comment on #1 (see
   `docs/crew-instructions.md`).
 - **GHCR flow:** you write code and open PRs; CI merges; GitHub
   Actions builds and pushes `ghcr.io/warni001/agent-crew:sha-<commit>`

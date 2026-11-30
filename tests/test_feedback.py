@@ -1,16 +1,19 @@
-"""Feedback "done" issue payload shape.
+"""Feedback: the stalled-issue payload and the settlement helpers.
 
 Contract under test (see docs/crew-instructions.md, "Module contract")::
 
-    crew.feedback.done_issue_payload(task_id, summary, pr_url=None) -> dict
+    crew.feedback.stalled_issue_payload(task_id, summary, reason="cap") -> dict
 
-The crew never blocks waiting for a human. When a task finishes it
-posts a "done" issue to GitHub: title names the task and says done,
-body carries the summary (and PR link when there is one), labels
-include ``"done"``. The payload shape is the contract — the posting
-itself goes through the mocked ``gh`` CLI, never the live API.
+The crew never blocks waiting for a human. When a task stalls it
+posts a "stalled" issue: title names the task and says stalled, body
+carries the summary and the reason. The payload shape is the contract
+— the posting itself goes through the mocked ``gh`` CLI, never the
+live API.
 
-Blocked until ``crew/feedback.py`` is merged; these tests skip until then.
+A finished task settles on its own issue instead: the full done
+note goes as the final comment and the issue closes, so there is no
+done payload to pin. DEFAULT_TASK keeps one marker: its done note
+as a comment on #1, checked by ``default_task_done``.
 """
 
 from __future__ import annotations
@@ -27,49 +30,6 @@ from conftest import require_crew
 @pytest.fixture
 def feedback_mod():
     return require_crew("feedback")
-
-
-def test_payload_has_required_keys(feedback_mod):
-    payload = feedback_mod.done_issue_payload("crew-v1", "Scaffold merged.")
-    assert set(payload) >= {"title", "body", "labels"}
-
-
-def test_title_names_task_and_done(feedback_mod):
-    payload = feedback_mod.done_issue_payload("crew-v1", "Scaffold merged.")
-    assert "crew-v1" in payload["title"]
-    assert "done" in payload["title"].lower()
-
-
-def test_body_carries_summary(feedback_mod):
-    payload = feedback_mod.done_issue_payload("crew-v1", "Scaffold merged, tests green.")
-    assert "Scaffold merged, tests green." in payload["body"]
-
-
-def test_labels_include_done(feedback_mod):
-    payload = feedback_mod.done_issue_payload("crew-v1", "Done.")
-    assert "done" in [str(label).lower() for label in payload["labels"]]
-
-
-def test_pr_url_included_in_body_when_given(feedback_mod):
-    payload = feedback_mod.done_issue_payload(
-        "crew-v1", "Done.", pr_url="https://github.com/warni001/agent-crew/pull/1"
-    )
-    assert "https://github.com/warni001/agent-crew/pull/1" in payload["body"]
-
-
-def test_pr_url_absent_when_not_given(feedback_mod):
-    payload = feedback_mod.done_issue_payload("crew-v1", "Done.")
-    assert "http" not in payload["body"]
-
-
-def test_empty_summary_rejected(feedback_mod):
-    with pytest.raises(ValueError):
-        feedback_mod.done_issue_payload("crew-v1", "")
-
-
-def test_empty_task_id_rejected(feedback_mod):
-    with pytest.raises(ValueError):
-        feedback_mod.done_issue_payload("", "Done.")
 
 
 def test_stalled_payload_review_reason(feedback_mod):
@@ -90,9 +50,6 @@ def test_long_task_title_truncated_to_github_cap(feedback_mod):
     payload = feedback_mod.stalled_issue_payload(long_task, "hit the cap")
     assert len(payload["title"]) == 256
     assert payload["title"].startswith("[crew] Stalled: Merge the approved")
-    done = feedback_mod.done_issue_payload(long_task, "finished")
-    assert len(done["title"]) == 256
-    assert done["title"].startswith("[crew] Done: Merge the approved")
 
 
 def test_stalled_payload_no_review_reason(feedback_mod):
@@ -237,6 +194,9 @@ def report_issues(feedback_mod, monkeypatch):
     issues = []
 
     def run(argv, **kwargs):
+        if argv[1:3] == ["api", "user"]:
+            # The crew-id fallback: the token authenticates as user 1.
+            return CompletedProcess(argv, 0, "1", "")
         if argv[1] == "api":
             assert "--paginate" in argv and "--slurp" in argv
             assert argv[-1] == "repos/warni001/agent-crew/issues?state=open&per_page=100"
@@ -277,78 +237,51 @@ def report_issues(feedback_mod, monkeypatch):
     return issues
 
 
-@pytest.mark.parametrize("outcome", ["done", "stalled"])
 @pytest.mark.parametrize("issue_number", [None, 84])
-def test_repeated_settlement_comments(feedback_mod, report_issues, outcome, issue_number):
-    report = getattr(feedback_mod, f"report_{outcome}")
+def test_repeated_settlement_comments(feedback_mod, report_issues, issue_number):
     repo = "warni001/agent-crew"
     task = "Fix X\n\n" + "x" * 300
-    first_url = report(repo, task, "First summary", issue_number=issue_number)
+    first_url = feedback_mod.report_stalled(repo, task, "First summary", issue_number=issue_number)
     later_task = task if issue_number is None else "Edited task title and body"
-    assert report(repo, later_task, "Second summary", issue_number=issue_number) == first_url
+    assert feedback_mod.report_stalled(repo, later_task, "Second summary", issue_number=issue_number) == first_url
     [issue] = report_issues
     assert issue["state"] == "open"
     [comment] = issue["comments"]
     assert "Second summary" in comment
 
 
-def test_done_supersedes_legacy_stall(feedback_mod, report_issues):
-    repo = "warni001/agent-crew"
-    task = "Fix X"
-    other = feedback_mod.stalled_issue_payload(task + "\n\nOther work", "Unrelated stall")
-    legacy = feedback_mod.stalled_issue_payload(task, "Previous stall")
-    feedback_mod.open_issue(repo, other["title"], other["body"])
-    feedback_mod.open_issue(repo, legacy["title"], legacy["body"])
-
-    done_url = feedback_mod.report_done(repo, task, "Finished", issue_number=84)
-
-    unrelated, stalled, done = report_issues
-    assert unrelated["state"] == "open"
-    assert stalled["state"] == "closed"
-    assert stalled["comments"] == [f"Superseded by {done_url}"]
-    assert done["state"] == "open"
-    assert done["title"].startswith(feedback_mod.DONE_TITLE_PREFIX)
-
-
 def test_capped_legacy_titles_cannot_identify_task(feedback_mod, report_issues):
     repo = "warni001/agent-crew"
     cap = feedback_mod.GITHUB_TITLE_MAX_LENGTH
-    task = "x" * (cap - len(feedback_mod.DONE_TITLE_PREFIX))
+    task = "x" * cap
     longer_task = task + "\n\nMore work"
-    for make_payload in (feedback_mod.done_issue_payload, feedback_mod.stalled_issue_payload):
-        legacy = make_payload(longer_task, "Earlier report")
-        shorter = make_payload(task, "Unused summary")
-        assert len(legacy["title"]) == cap and legacy["title"] == shorter["title"]
-        feedback_mod.open_issue(repo, legacy["title"], legacy["body"])
+    legacy = feedback_mod.stalled_issue_payload(longer_task, "Earlier report")
+    shorter = feedback_mod.stalled_issue_payload(task, "Unused summary")
+    assert len(legacy["title"]) == cap and legacy["title"] == shorter["title"]
+    feedback_mod.open_issue(repo, legacy["title"], legacy["body"])
 
-    url = feedback_mod.report_done(repo, task, "Finished", issue_number=84)
+    url = feedback_mod.report_stalled(repo, task, "Finished", issue_number=84)
 
-    legacy_done, legacy_stalled, fresh = report_issues
-    for issue in (legacy_done, legacy_stalled):
-        assert issue["state"] == "open"
-        assert issue["comments"] == []
+    legacy_stalled, fresh = report_issues
+    assert legacy_stalled["state"] == "open"
+    assert legacy_stalled["comments"] == []
     assert fresh["html_url"] == url
     assert fresh["body"].startswith("<!-- crew-settlement: issue:84 -->\n\n")
 
 
-@pytest.mark.parametrize("marked_outcome", ["done", "stalled"])
-def test_other_authors_are_not_reused_or_closed(feedback_mod, report_issues, marked_outcome):
+def test_other_authors_are_not_reused_or_closed(feedback_mod, report_issues):
     repo = "warni001/agent-crew"
     task = "Fix X"
-    for outcome in ("done", "stalled"):
-        payload = getattr(feedback_mod, f"{outcome}_issue_payload")(task, "Earlier report")
-        body = payload["body"]
-        if outcome == marked_outcome:
-            body = f"<!-- crew-settlement: issue:84 -->\n\n{body}"
-        feedback_mod.open_issue(repo, payload["title"], body)
-        report_issues[-1]["user"] = {"id": 2}
+    payload = feedback_mod.stalled_issue_payload(task, "Earlier report")
+    body = f"<!-- crew-settlement: issue:84 -->\n\n{payload['body']}"
+    feedback_mod.open_issue(repo, payload["title"], body)
+    report_issues[-1]["user"] = {"id": 2}
 
-    url = feedback_mod.report_done(repo, task, "Finished", issue_number=84)
+    url = feedback_mod.report_stalled(repo, task, "Finished", issue_number=84)
 
-    foreign_done, foreign_stalled, fresh = report_issues
-    for report in (foreign_done, foreign_stalled):
-        assert report["state"] == "open"
-        assert report["comments"] == []
+    foreign_stalled, fresh = report_issues
+    assert foreign_stalled["state"] == "open"
+    assert foreign_stalled["comments"] == []
     assert fresh["html_url"] == url
     assert fresh["user"] == {"id": 1}
     assert "Finished" in fresh["body"]
@@ -357,12 +290,15 @@ def test_other_authors_are_not_reused_or_closed(feedback_mod, report_issues, mar
 @pytest.mark.parametrize("crew_id", [None, "0", "1_0", "not an ID"])
 def test_unconfigured_author_posts_fresh(feedback_mod, report_issues, monkeypatch, crew_id):
     repo = "warni001/agent-crew"
-    first = feedback_mod.report_done(repo, "Fix X", "First report")
+    # Identity truly unknowable: the token lookup also fails, so no
+    # author check can match and every settlement posts fresh.
+    monkeypatch.setattr(feedback_mod, "_authenticated_user_id", lambda: 0)
+    first = feedback_mod.report_stalled(repo, "Fix X", "First report")
     if crew_id is None:
         monkeypatch.delenv("CREW_GITHUB_USER_ID")
     else:
         monkeypatch.setenv("CREW_GITHUB_USER_ID", crew_id)
-    assert feedback_mod.report_done(repo, "Fix X", "Second report") != first
+    assert feedback_mod.report_stalled(repo, "Fix X", "Second report") != first
     assert report_issues[0]["comments"] == []
     assert report_issues[0]["state"] == "open"
 
@@ -370,9 +306,9 @@ def test_unconfigured_author_posts_fresh(feedback_mod, report_issues, monkeypatc
 @pytest.mark.parametrize("author", [None, {}, {"id": True}, {"id": "1"}, {"id": 1.0}])
 def test_unverified_author_metadata_posts_fresh(feedback_mod, report_issues, author):
     repo = "warni001/agent-crew"
-    first = feedback_mod.report_done(repo, "Fix X", "First report")
+    first = feedback_mod.report_stalled(repo, "Fix X", "First report")
     report_issues[0]["user"] = author
-    assert feedback_mod.report_done(repo, "Fix X", "Second report") != first
+    assert feedback_mod.report_stalled(repo, "Fix X", "Second report") != first
     assert report_issues[0]["comments"] == []
     assert report_issues[0]["state"] == "open"
 
@@ -389,8 +325,92 @@ def test_lookup_failure_does_not_create_report(feedback_mod, monkeypatch):
 
     monkeypatch.setattr(feedback_mod.subprocess, "Popen", popen)
     with pytest.raises(RuntimeError, match="lookup failed"):
-        feedback_mod.report_done("warni001/agent-crew", "Fix X", "Finished")
+        feedback_mod.report_stalled("warni001/agent-crew", "Fix X", "Finished")
     assert calls == ["api"]
+
+
+# --- DEFAULT_TASK marker on #1 ---
+
+
+@pytest.fixture
+def issue_one_comments(feedback_mod, monkeypatch):
+    """Fake the #1 comments read for default_task_done."""
+    comments = {"pages": [[]]}
+    monkeypatch.setenv("CREW_GITHUB_USER_ID", "1")
+
+    def issue_api(repo, path, *args, paginate=False):
+        assert path == "/1/comments?per_page=100" and paginate
+        return comments["pages"]
+
+    monkeypatch.setattr(feedback_mod, "_issue_api", issue_api)
+    return comments
+
+
+def test_default_task_done_marker(feedback_mod, issue_one_comments):
+    marker = feedback_mod.DEFAULT_TASK_MARKER
+    pages = issue_one_comments["pages"]
+    assert not feedback_mod.default_task_done("warni001/agent-crew")
+    pages[0].append({"user": {"id": 2}, "body": f"{marker}\n\nDone"})
+    assert not feedback_mod.default_task_done("warni001/agent-crew")
+    pages[0].append({"user": {"id": 1}, "body": "Some other note"})
+    assert not feedback_mod.default_task_done("warni001/agent-crew")
+    pages[0].append({"user": {"id": 1}, "body": f"Prefix\n{marker}\n\nDone"})
+    assert not feedback_mod.default_task_done("warni001/agent-crew")
+    pages[0].append({"user": {"id": 1}, "body": f"{marker}\n\nDone"})
+    assert feedback_mod.default_task_done("warni001/agent-crew")
+
+
+def test_default_task_done_unknown_identity_raises(feedback_mod, issue_one_comments, monkeypatch):
+    monkeypatch.delenv("CREW_GITHUB_USER_ID")
+    monkeypatch.setattr(feedback_mod, "_authenticated_user_id", lambda: 0)
+    with pytest.raises(RuntimeError, match="cannot verify the crew account"):
+        feedback_mod.default_task_done("warni001/agent-crew")
+
+
+def test_default_task_done_lookup_failure_raises(feedback_mod, monkeypatch):
+    monkeypatch.setenv("CREW_GITHUB_USER_ID", "1")
+    monkeypatch.setattr(
+        feedback_mod, "_issue_api", Mock(side_effect=RuntimeError("gh down"))
+    )
+    with pytest.raises(RuntimeError, match="gh down"):
+        feedback_mod.default_task_done("warni001/agent-crew")
+
+
+def test_post_default_task_done_posts_marker_first_line(feedback_mod, monkeypatch):
+    posted = Mock(return_value="https://example/issues/1#issuecomment-9")
+    monkeypatch.setattr(feedback_mod, "comment_on_task_issue", posted)
+    url = feedback_mod.post_default_task_done(
+        "warni001/agent-crew", "Run summary\n\nPR: https://example/1"
+    )
+    assert url == "https://example/issues/1#issuecomment-9"
+    posted.assert_called_once()
+    repo, number, body = posted.call_args.args
+    assert (repo, number) == ("warni001/agent-crew", 1)
+    assert body.split("\n", 1)[0] == feedback_mod.DEFAULT_TASK_MARKER
+    assert "Run summary" in body
+
+
+def test_crew_user_id_falls_back_to_token_account(feedback_mod, monkeypatch):
+    monkeypatch.delenv("CREW_GITHUB_USER_ID", raising=False)
+    monkeypatch.setattr(feedback_mod, "_run", lambda *a, **k: "76012479")
+    assert feedback_mod._crew_user_id() == 76012479
+
+
+def test_crew_user_id_configured_value_wins(feedback_mod, monkeypatch):
+    monkeypatch.setenv("CREW_GITHUB_USER_ID", "5")
+    monkeypatch.setattr(
+        feedback_mod, "_run", Mock(side_effect=AssertionError("must not call gh"))
+    )
+    assert feedback_mod._crew_user_id() == 5
+
+
+def test_close_task_issue_without_comment_omits_flag(feedback_mod, monkeypatch):
+    calls = []
+    _ok_proc(monkeypatch, feedback_mod, calls)
+    feedback_mod.close_task_issue("warni001/agent-crew", 42)
+    assert calls == [
+        ["gh", "issue", "close", "42", "--repo", "warni001/agent-crew"]
+    ]
 
 
 def test_requeue_preserves_issue_after_bound_review(feedback_mod, monkeypatch, tmp_path):

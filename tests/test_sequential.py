@@ -252,7 +252,10 @@ def test_gate_stalls_and_reports_without_running_later_agents(
     monkeypatch.setattr(main, "build_roles", Mock(return_value=roles))
     monkeypatch.setattr(main, "ensure_task_branch", Mock(return_value="crew/task-126"))
     monkeypatch.setattr(main, "report_stalled", stalled := Mock())
-    monkeypatch.setattr(main, "report_done", done := Mock())
+    monkeypatch.setattr(main, "comment_on_task_issue", comment := Mock())
+    # The stall-fix proposal is not under test here; the real path
+    # is covered by test_stall_fix_handoff.
+    monkeypatch.setattr(main, "stall_fix_source", lambda *a, **k: None)
     monkeypatch.setattr(main, "close_task_issue", Mock())
     monkeypatch.setattr(main, "tag_task_stalled", Mock())
     monkeypatch.setattr(tools, "_run", Mock(return_value="crew/task-126"))
@@ -268,7 +271,7 @@ def test_gate_stalls_and_reports_without_running_later_agents(
     else:
         listing.assert_not_called()
     assert not roles["reviewer"].calls and not roles["merger"].calls
-    done.assert_not_called()
+    comment.assert_not_called()
 
 
 def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):

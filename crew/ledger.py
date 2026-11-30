@@ -62,9 +62,6 @@ class Ledger:
                 return [row]
         return []
 
-    def settled_tasks(self):
-        return {str(row["task"]) for row in self._partition("settled") if row.get("task")}
-
     def stall_count(self, issue_number: int) -> int:
         return sum(row.get("event") == "task_stalled" and row.get("issue_number") == issue_number
                    for row in self._newest("settled"))
