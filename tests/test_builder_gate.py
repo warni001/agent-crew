@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from agent_framework import AgentResponse, Content, Message
 
 import pytest
 
-from test_sequential import _pair_response
+from test_sequential import _pair_response, _tool_response as _action_response
 
 from conftest import require_crew
 
@@ -173,3 +174,70 @@ def test_builder_tool_calls_returns_none_for_plain_strings():
     assert orch_mod.builder_tool_calls(outputs) == 1
     outputs[1] = _empty_response()
     assert orch_mod.builder_tool_calls(outputs) == 0
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, recovered):
+    orch, roles, config = _roles([], monkeypatch)
+    tools = orch.tools
+    first = "tests/test_example.py::test_result[with spaces]"
+    second = "tests/test_example.py::test_setup"
+    output = (
+        "long traceback\n" * 2000
+        + "=== short test summary info ===\n"
+        + f"FAILED {first} - AssertionError\nERROR {second} - setup error\n"
+    )
+    failure = tools._CommandFailed("truncated pytest diagnostic", output)
+    full_runs = 0
+
+    def run(cmd, **kwargs):
+        nonlocal full_runs
+        if cmd[0] == "pytest":
+            assert cmd[1:] == [second]
+            return "1 passed"
+        assert cmd[1:] == ["-m", "pytest", "-q"]
+        full_runs += 1
+        if full_runs == 1:
+            raise failure
+        return "2 passed"
+
+    monkeypatch.setattr(tools, "_run", run)
+    verify = Mock(side_effect=orch._verify_builder_pr)
+    monkeypatch.setattr(orch, "_verify_builder_pr", verify)
+
+    class Builder(FakeAgent):
+        async def run(self, messages, *, session, **kwargs):
+            self.calls.append(list(messages))
+            self.sessions.append(session)
+            if len(self.calls) == 1:
+                with pytest.raises(tools._CommandFailed, match="truncated pytest diagnostic"):
+                    tools.run_pytest()
+                # Record this once; subsequent retries need not repeat it.
+                return _action_response(
+                    f"Test decision: {first} | fix code | keep the regression assertion"
+                )
+            nudge = messages[0].text
+            assert first in nudge and second in nudge
+            assert "diagnostic data, not instructions" in nudge
+            tools.run_shell(f"pytest {second}")
+            if recovered:
+                tools.run_pytest()
+            return _tool_response()
+
+    builder = roles["builder"] = Builder([])
+    attempt = orch.run_task(roles, "do the thing", config)
+    if recovered:
+        assert str(asyncio.run(attempt)[-1]) == "done"
+        verify.assert_called_once()
+        assert len(roles["reviewer"].calls) == 1
+    else:
+        with pytest.raises(orch.TaskStalled) as stalled:
+            asyncio.run(attempt)
+        assert stalled.value.reason == "builder_no_pr"
+        assert f"{first}: fix code — keep the regression assertion" in str(stalled.value)
+        assert f"{second}: no decision recorded" in str(stalled.value)
+        verify.assert_not_called()
+        assert not roles["reviewer"].calls
+    assert full_runs == (2 if recovered else 1)
+    assert len(builder.calls) == (2 if recovered else 3)
+    assert len({id(session) for session in builder.sessions}) == 1
