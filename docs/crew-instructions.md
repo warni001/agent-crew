@@ -69,7 +69,7 @@ the crew is fine — the GHCR push does not go through your token at
 all. The flow is:
 
 1. You write code and open PRs in `warni001/agent-crew`.
-2. CI merges (after the gates above).
+2. A PR merges to `main` after the gates above pass.
 3. GitHub Actions builds the image and pushes it with
    `GITHUB_TOKEN` (`packages: write`):
    `ghcr.io/warni001/agent-crew:sha-<commit-sha>` — the sha tag only,
@@ -393,11 +393,13 @@ mark a draft ready. Checks and repair share the original attempt limits
 while watching or repairing produce a stall report with the last PR status.
 
 To request shipping explicitly, start the task issue title (or the first
-line of the local task argument) with `[ship] `. The workflow arms
-GitHub auto-merge for the current task branch's PR and polls immediately
-and about every five minutes. It checks for conflicts, failed CI or
-Critical/High bot feedback before arming and while armed, disarming on
-blockers. The same one-repair limit applies, with green checks and fresh
+line of the local task argument) with `[ship] `. For authorized shipping,
+the workflow waits for green checks and confirmed mergeability on the
+approved head within the attempt limits. It rechecks CI and Critical/High
+bot feedback after waiting, and refuses to arm if the final check snapshot
+is not green. Once armed, it polls immediately and about every five minutes,
+disarming on conflicts, failed CI or Critical/High bot feedback.
+The same one-repair limit applies, with green checks and fresh
 approval required on the repaired head before rearming. A moved head stops
 shipping. Only GitHub-confirmed merge of the approved head counts as Done
 for a shipping attempt. If GitHub will not arm auto-merge because the PR
@@ -405,8 +407,9 @@ is already eligible, or delivery cannot finish within the attempt limits,
 check the stall report and merge or close the open PR on GitHub.
 
 The repository owner must enable `allow_auto_merge`; the crew does not
-change repository settings or fall back to a direct merge. Keep strict
-required checks and stale-review dismissal enabled. Advisory review bots
+change repository settings or fall back to a direct merge. GitHub still
+enforces required checks at merge time. Keep strict required checks and
+stale-review dismissal enabled. Advisory review bots
 can report a blocker after GitHub has already merged; make their result
 a required check if it must block shipping.
 

@@ -623,13 +623,18 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
         if sign_off.get("verdict") != "approved":
             raise TaskStalled("no_review", f"PR #{pr_number} needs a fresh approval of its current commit", outputs)
         review.note_delivery("checking GitHub before arming auto-merge")
-        _check_delivery_limits(config)
-        pr = tools._armable_pr(repo, pr_number, head)
-        findings = tools._ship_findings(repo, pr_number, pr)
-        if not findings:
+        while True:
+            _check_delivery_limits(config)
+            pr = tools._armable_pr(repo, pr_number, head)
+            findings = tools._ship_findings(repo, pr_number, pr)
             _, waiting = tools._pr_check_state(pr)
-            if waiting:
-                review.note_delivery("\n".join(waiting))
+            if findings or not waiting:
+                break
+            findings = await _wait_for_checks(config, review)
+            if findings:
+                break
+            # Refresh CI and bot findings on the approved head after waiting.
+        if not findings:
             _check_delivery_limits(config)
             try:
                 pr_id = tools.merge_pr(repo, pr_number, head)
