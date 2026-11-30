@@ -103,6 +103,10 @@ var containerEnvName = 'cae-${baseName}'
 var containerAppName = 'ca-${baseName}'
 var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
 var ledgerBlobUrl = 'https://${storageAccountName}.blob.${environment().suffixes.storage}/ledger/crew-ledger.jsonl'
+var ledgerTableName = 'CrewLedgerEvents'
+var ledgerTableUrl = 'https://${storageAccountName}.table.${environment().suffixes.storage}/${ledgerTableName}'
+var tableContributor = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
+var tableReader = '76199698-9eea-4c19-bc75-cec21354c6b6'
 
 // Built-in role definition IDs.
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
@@ -352,6 +356,10 @@ resource ledgerContainer 'Microsoft.Storage/storageAccounts/blobServices/contain
 // ingress (nothing calls into the crew). It starts on a public
 // placeholder image — shipping the crew's own image is the crew's
 // first task. GHCR public images pull anonymously, so no registry
+resource ledgerTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
+  name: '${ledgerStorage.name}/default/${ledgerTableName}'
+}
+
 // credential is needed for the replacement image.
 resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: containerEnvName
@@ -449,11 +457,8 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
               value: gptProjectEndpoint
             }
             {
-              // The run ledger lives in this append blob so it
-              // survives container restarts and redeploys. The URL
-              // is not a secret; unset means the local file.
-              name: 'CREW_LEDGER_BLOB_URL'
-              value: ledgerBlobUrl
+              name: 'CREW_LEDGER_TABLE_URL'
+              value: ledgerTableUrl
             }
             {
               name: 'FOUNDRY_CLAUDE_ENDPOINT'
@@ -564,7 +569,28 @@ output gptAccountName string = gptAccount.name
 output gptEndpoint string = gptAccount.properties.endpoint
 output gptProjectEndpoint string = gptProjectEndpoint
 output claudeAccountName string = claudeAccount.name
+resource crewTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(ledgerTable.id, crewApp.id, tableContributor)
+  scope: ledgerTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributor)
+    principalId: crewApp.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource deployTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployServicePrincipalId)) {
+  name: guid(ledgerTable.id, deployServicePrincipalId, tableReader)
+  scope: ledgerTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableReader)
+    principalId: deployServicePrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output claudeEndpoint string = claudeAccount.properties.endpoint
 output containerAppName string = crewApp.name
 output ledgerStorageAccountName string = ledgerStorage.name
 output ledgerBlobUrl string = ledgerBlobUrl
+output ledgerTableUrl string = ledgerTableUrl

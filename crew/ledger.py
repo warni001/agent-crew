@@ -1,20 +1,22 @@
-"""Append-only JSON-lines ledger. The reviewer sign-off and every gate
-decision land here, so a run can be audited after the fact without
-re-reading chat history.
-
-One line per event: {"ts": ..., "event": ..., ...fields}. No locking —
-single-process v1.
-shortcut: no file locking, single crew process only; add locking when a second writer exists.
-"""
-
+"""Append-only event ledger: JSONL offline, Azure Table in deployment."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import os
+import re
+from contextlib import contextmanager
+from collections import deque
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event, Thread
+from time import sleep, time_ns
+from urllib.parse import urlsplit
+from uuid import uuid4
 
-
-# Keep each task's lesson context small even when every slot is filled.
+_SETTLED = {"task_finished", "task_failed", "task_stalled"}
 _LESSON_TEXT_MAX = 240
 _LESSON_LIMIT = 5
 
@@ -26,53 +28,52 @@ def _lesson_line(field: str, value: object) -> str:
     raise ValueError(f"{field} must be a nonempty printable line of at most {_LESSON_TEXT_MAX} characters")
 
 
+def _entry(event, fields):
+    return {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
+
+
+def _valid_spend(row):
+    usd = row.get("usd")
+    return type(usd) in (int, float) and 0 <= usd < math.inf
+
+
 class Ledger:
-    """Append-only event log at `path` (default crew-ledger.jsonl)."""
+    """Append-only JSONL event log for offline use."""
 
     def __init__(self, path: str | Path = "crew-ledger.jsonl") -> None:
         self.path = Path(path)
 
     def record(self, event: str, **fields: object) -> dict:
-        """Append one event, return the entry written."""
-        entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "event": event,
-            **fields,
-        }
+        entry = _entry(event, fields)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
         return entry
 
     def entries(self) -> list[dict]:
-        """All entries in order; empty list when the ledger does not exist."""
-        if not self.path.exists():
-            return []
-        out = []
-        with self.path.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    out.append(json.loads(line))
-        return out
+        return _read_jsonl(self.path) if self.path.exists() else []
+
+    def _partition(self, partition):
+        return [row for row in self.entries() if _partition_key(row) == partition]
+
+    def spend_entries(self):
+        for row in self._newest("spend"):
+            if _valid_spend(row):
+                return [row]
+        return []
+
+    def settled_tasks(self):
+        return {str(row["task"]) for row in self._partition("settled") if row.get("task")}
+
+    def _newest(self, partition):
+        return reversed(self._partition(partition))
 
     def sign_offs(self, pr_number: int | None = None) -> list[dict]:
-        """Reviewer sign-off entries, optionally for one PR."""
-        rows = [e for e in self.entries() if e.get("event") == "review_sign_off"]
-        if pr_number is not None:
-            # A stored pr_number must be an actual integer to match:
-            # a JSON `true` compares equal to 1 in Python (bool is an
-            # int subclass), so a malformed approval with
-            # pr_number: true would otherwise count for PR #1.
-            rows = [
-                e for e in rows
-                if type(e.get("pr_number")) is int
-                and e["pr_number"] == pr_number
-            ]
-        return rows
+        if pr_number is None:
+            return [row for row in self.entries() if row.get("event") == "review_sign_off"]
+        return self._partition(f"review-{pr_number}") if type(pr_number) is int else []
 
     def record_lesson(self, repo: str, lesson_id: str, correction: str, rationale: str) -> dict:
-        """Append a new lesson or replace the current one with the same ID."""
         return self.record(
             "lesson", repo=repo, lesson_id=_lesson_line("lesson ID", lesson_id),
             correction=_lesson_line("correction", correction),
@@ -80,21 +81,17 @@ class Ledger:
         )
 
     def retire_lesson(self, repo: str, lesson_id: str, reason: str) -> dict:
-        """Append a retirement without deleting the lesson's history."""
         return self.record(
             "lesson_retired", repo=repo, lesson_id=_lesson_line("lesson ID", lesson_id),
             reason=_lesson_line("retirement reason", reason),
         )
 
     def active_lessons(self, repo: str, *, limit: int | None = _LESSON_LIMIT) -> list[dict]:
-        """Newest active revisions first; use limit=None for an operator inventory."""
         rows = []
         seen = set()
-        for entry in reversed(self.entries()):
+        for entry in self._newest(_lesson_partition(repo)):
             if limit is not None and len(rows) >= limit:
                 break
-            if entry.get("repo") != repo or entry.get("event") not in ("lesson", "lesson_retired"):
-                continue
             lesson_id = _lesson_line("lesson ID", entry.get("lesson_id"))
             if lesson_id in seen:
                 continue
@@ -106,3 +103,225 @@ class Ledger:
                     "rationale": _lesson_line("rationale", entry.get("rationale")),
                 })
         return rows
+
+
+def _read_jsonl(path):
+    with Path(path).open(encoding="utf-8") as source:
+        return [json.loads(line) for line in source if line.strip()]
+
+
+def _lesson_partition(repo):
+    return "lesson-" + hashlib.sha256(repo.encode()).hexdigest()
+
+
+def _partition_key(row):
+    event = row.get("event")
+    if event == "spend":
+        return "spend"
+    if event in _SETTLED:
+        return "settled"
+    if event in {"lesson", "lesson_retired"} and isinstance(row.get("repo"), str):
+        return _lesson_partition(row["repo"])
+    if event == "review_sign_off" and type(row.get("pr_number")) is int:
+        return f"review-{row['pr_number']}"
+    return "events"
+
+
+class TableError(Exception):
+    """Required durable ledger could not be read or written."""
+
+
+# Ascending Azure RowKey order is newest first. Imported rows always precede
+# live rows in append order, even if the source timestamps went backwards.
+_KEY_MAX = 10**20 - 1
+_IO = dict(timeout=4, connection_timeout=4, read_timeout=4, retry_total=0)
+
+
+def _serialize(row, key):
+    if not isinstance(row, dict) or not isinstance(row.get("event"), str):
+        raise ValueError("expected a ledger event object")
+    text = json.dumps(row, ensure_ascii=True, allow_nan=False, sort_keys=True)
+    # Azure caps strings at 64 KiB UTF-16 and entities at 1 MiB. Leave
+    # room for keys and encoding overhead; never truncate an event.
+    if len(text) > 400_000:
+        raise ValueError("ledger event exceeds supported Table entity size")
+    return {"PartitionKey": _partition_key(row), "RowKey": key,
+            **{f"Payload{i // 30000:02}": text[i:i + 30000] for i in range(0, len(text), 30000)}}
+
+
+def _decode(entity):
+    return json.loads("".join(entity[k] for k in sorted(entity) if k.startswith("Payload")))
+
+
+class TableLedger(Ledger):
+    """One durable table; indexed reads and a single FIFO runtime writer."""
+
+    def __init__(self, url, *, client=None):
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9]+\.table\.core\.windows\.net", parsed.netloc)
+                    or not re.fullmatch(r"/[A-Za-z][A-Za-z0-9]{2,62}", parsed.path)
+                    or parsed.query or parsed.fragment):
+                raise ValueError("expected an HTTPS Azure Storage Table URL without credentials")
+            if client is None:
+                from azure.data.tables import TableClient
+                from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+
+                credential_type = ManagedIdentityCredential if os.environ.get("CONTAINER_APP_NAME") else DefaultAzureCredential
+                client = TableClient(f"https://{parsed.netloc}", parsed.path[1:],
+                                     credential=credential_type(**_IO), **_IO)
+            self._client = client
+            next(iter(client.list_entities(results_per_page=1, select=["RowKey"], **_IO)), None)
+        except Exception as exc:
+            raise TableError(f"Table startup probe failed ({type(exc).__name__}): {exc}") from exc
+        self._queue = deque()
+        self._worker = None
+        self._failure = None
+        self.wake = Event()
+        self._closing = Event()
+        self._last_key_time = 0
+
+    def check(self):
+        if self._failure is not None:
+            raise TableError(f"Table operation failed: {self._failure}") from self._failure
+
+    def _query(self, partition=None):
+        self.check()
+        try:
+            if partition is None:
+                yield from self._client.list_entities(**_IO)
+            else:
+                yield from self._client.query_entities(
+                    "PartitionKey eq @partition", parameters={"partition": partition}, **_IO,
+                )
+        except Exception as exc:
+            self._failure = exc
+            self.wake.set()
+            raise TableError(f"Table read failed: {exc}") from exc
+
+    def entries(self):
+        return [_decode(entity) for entity in sorted(self._query(), key=lambda e: e["RowKey"], reverse=True)]
+
+    def _newest(self, partition):
+        # Azure Storage returns a partition in ascending RowKey order.
+        return (_decode(entity) for entity in self._query(partition))
+
+    def _partition(self, partition):
+        return list(reversed(list(self._newest(partition))))
+
+    def _write(self, entity):
+        from azure.core.exceptions import ResourceExistsError
+
+        try:
+            self._client.create_entity(entity, **_IO)
+        except ResourceExistsError:
+            existing = self._client.get_entity(entity["PartitionKey"], entity["RowKey"], **_IO)
+            if dict(existing) != entity:
+                raise TableError("conflicting Table event at an existing key")
+
+    def _consume(self):
+        while True:
+            try:
+                entity, done = self._queue.popleft()
+            except IndexError:
+                if self._closing.is_set():
+                    return
+                sleep(0.02)
+                continue
+            try:
+                self._write(entity)
+            except Exception as exc:
+                self._failure = exc
+                self.wake.set()
+            finally:
+                done.set()
+
+    def start_writer(self):
+        self._worker = Thread(target=self._consume, name="table-ledger", daemon=False)
+        self._worker.start()
+
+    def close(self):
+        self._closing.set()
+        if self._worker is not None:
+            self._worker.join()
+        self.check()
+
+    def enqueue(self, event, fields, *, acknowledge=False):
+        self.check()
+        if self._closing.is_set():
+            raise TableError("Table writer is closed")
+        row = _entry(event, fields)
+        # Single producer; preserve order within the process even across
+        # wall-clock adjustments. Across revisions, synchronize UTC clocks.
+        self._last_key_time = max(time_ns(), self._last_key_time + 1)
+        try:
+            entity = _serialize(row, f"0-{_KEY_MAX - self._last_key_time:020}-{uuid4().hex}")
+            if self._worker is None:
+                self._write(entity)
+            else:
+                done = Event()
+                while self._queue:
+                    self.check()
+                    sleep(0.02)
+                self.check()
+                # Atomic admission with one producer: a signal can interrupt
+                # before or after append, not between mutation and notification.
+                self._queue.append((entity, done))
+                if acknowledge:
+                    done.wait()
+                    self.check()
+        except TableError:
+            raise
+        except Exception as exc:
+            raise TableError(f"Table write failed: {exc}") from exc
+        return row
+
+    def record(self, event, **fields):
+        return self.enqueue(event, fields, acknowledge=True)
+
+    def import_jsonl(self, path):
+        """Import the frozen history and return the verified readback."""
+        try:
+            rows = _read_jsonl(path)
+            entities = [_serialize(row, f"1-{_KEY_MAX - i:020}") for i, row in enumerate(rows)]
+            expected = {e["RowKey"]: e for e in entities}
+            for existing in self._query():
+                if expected.get(existing["RowKey"]) != dict(existing):
+                    raise TableError("Table contains data outside the frozen import")
+            for entity in entities:
+                self._write(entity)
+            verified = self.entries()
+            if verified != rows:
+                raise TableError("Table history does not match the frozen export")
+            source_spend = next((row for row in reversed(rows) if row["event"] == "spend" and _valid_spend(row)), None)
+            if self.spend_entries() != ([source_spend] if source_spend is not None else []):
+                raise TableError("Table spend checkpoint does not match the frozen export")
+            return verified
+        except TableError:
+            raise
+        except Exception as exc:
+            raise TableError(f"Table import failed: {exc}") from exc
+
+
+def build_ledger(config):
+    if config.ledger_table_url:
+        return TableLedger(config.ledger_table_url)
+    if os.environ.get("CONTAINER_APP_NAME") or os.environ.get("CREW_LEDGER_BLOB_URL"):
+        raise TableError("CREW_LEDGER_TABLE_URL is required; no local fallback")
+    return Ledger(config.ledger_path)
+
+
+_review_ledger = ContextVar("review_ledger", default=None)
+
+
+@contextmanager
+def use_review_ledger(ledger):
+    token = _review_ledger.set(ledger)
+    try:
+        yield
+    finally:
+        _review_ledger.reset(token)
+
+
+def review_ledger(path=None):
+    return _review_ledger.get() or Ledger(path or os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl"))

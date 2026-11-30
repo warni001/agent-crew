@@ -1,255 +1,150 @@
-"""Blob ledger: append-blob persistence with a local-file fallback.
-
-Offline only — the blob client is faked; no network, no Azure login.
-"""
-
-from __future__ import annotations
-
+"""Offline Table ledger contract, including runtime shutdown."""
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
-from azure.core import MatchConditions
-from azure.core.exceptions import (
-    ResourceExistsError,
-    ResourceModifiedError,
-    ResourceNotFoundError,
-)
+from azure.core.exceptions import ResourceExistsError
 
-from conftest import require_crew
+from crew import __main__ as main
+from crew.ledger import TableError, TableLedger, build_ledger
+
+URL = 'https://example.table.core.windows.net/CrewLedgerEvents'
 
 
-class _FakeDownload:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
+class FakeTable:
+    def __init__(self):
+        self.rows = {}
+        self.partitions = []
 
-    def readall(self) -> bytes:
-        return self._data
+    def list_entities(self, *, select=None, **_):
+        yield from sorted(self.rows.values(), key=lambda row: (row['PartitionKey'], row['RowKey']))
 
+    def query_entities(self, query_filter, *, parameters, **_):
+        assert query_filter == 'PartitionKey eq @partition'
+        partition = parameters['partition']
+        self.partitions.append(partition)
+        yield from (row for row in self.list_entities() if row['PartitionKey'] == partition)
 
-class FakeAppendBlob:
-    """In-memory AppendBlobClient: create/append/download, nothing else."""
+    def create_entity(self, entity, **_):
+        key = entity['PartitionKey'], entity['RowKey']
+        if key in self.rows:
+            raise ResourceExistsError('exists')
+        self.rows[key] = entity
 
-    def __init__(self) -> None:
-        self.data = b""
-        self.created = False
-        self.create_calls = 0
-        self.fail_append = False
-        self.fail_download = False
-
-    def create_append_blob(self, match_condition=None, **kwargs) -> None:
-        self.create_calls += 1
-        if self.created:
-            if match_condition is MatchConditions.IfMissing:
-                # Conditional create on an existing blob: 412.
-                raise ResourceModifiedError("blob already exists")
-            # No precondition: Azure overwrites the existing blob, and
-            # the shared ledger with it. The fake models that loss so a
-            # test can catch code that creates unconditionally.
-            self.data = b""
-            return
-        self.created = True
-
-    def append_block(self, data: bytes) -> None:
-        if self.fail_append:
-            raise RuntimeError("blob write failed")
-        self.data += data
-
-    def download_blob(self) -> _FakeDownload:
-        if self.fail_download:
-            raise RuntimeError("blob read failed")
-        if not self.created:
-            raise ResourceNotFoundError("blob not found")
-        return _FakeDownload(self.data)
+    def get_entity(self, partition, key, **_):
+        return self.rows[partition, key]
 
 
-@pytest.fixture
-def blob_mod():
-    return require_crew("blob_ledger")
+def test_import_repeats_and_indexes_preserve_append_order(tmp_path):
+    repo = main.CrewConfig.repo
+    data = [dict(event='spend', usd=151, ts='later'),
+            dict(event='task_finished', task='done', outputs=['💡' * 5000]),
+            dict(event='spend', usd=190, ts='earlier', by_model={'example': {'input': 5}}),
+            dict(event='review_sign_off', pr_number=8, verdict='approved', notes='notes')]
+    path = tmp_path / 'export.jsonl'
+    path.write_text(''.join(json.dumps(row) + '\n' for row in data))
+    client = FakeTable()
+    ledger = TableLedger(URL, client=client)
+    assert ledger.import_jsonl(path) == ledger.import_jsonl(path) == data
+    assert ledger.spend_entries() == [data[2]]
+    assert ledger.settled_tasks() == {'done'}
+    assert ledger.sign_offs(8) == [data[3]]
+    assert client.partitions[-3:] == ['spend', 'settled', 'review-8']
+    ledger.record_lesson(repo, 'example', 'Correction', 'Reason')
+    reopened = TableLedger(URL, client=client)
+    assert reopened.active_lessons(repo)[0]['correction'] == 'Correction'
+    reopened.retire_lesson(repo, 'example', 'Superseded')
+    assert ledger.active_lessons(repo) == []
+    with pytest.raises(TableError, match='outside the frozen import'):
+        ledger.import_jsonl(path)
 
 
-@pytest.fixture
-def ledger_mod():
-    return require_crew("ledger")
-
-
-def _blob(blob_mod, fake=None):
-    fake = fake or FakeAppendBlob()
-    return blob_mod.BlobLedger(
-        "https://st-test.blob.core.windows.net/ledger/crew-ledger.jsonl",
-        client=fake,
-    ), fake
-
-
-def test_record_appends_one_json_line_per_event(blob_mod):
-    ledger, fake = _blob(blob_mod)
-    entry = ledger.record("task_started", task="do the thing")
-    assert entry["event"] == "task_started"
-    assert entry["task"] == "do the thing"
-    assert "ts" in entry
-    lines = fake.data.decode("utf-8").strip().split("\n")
-    assert len(lines) == 1
-    assert json.loads(lines[0])["event"] == "task_started"
-
-
-def test_entries_round_trips_in_order(blob_mod):
-    ledger, _ = _blob(blob_mod)
-    ledger.record("task_started", task="a")
-    ledger.record("task_finished", task="a")
-    rows = ledger.entries()
-    assert [r["event"] for r in rows] == ["task_started", "task_finished"]
-
-
-def test_entries_empty_when_blob_missing(blob_mod):
-    ledger, _ = _blob(blob_mod)
-    assert ledger.entries() == []
-
-
-def test_create_called_once_across_records(blob_mod):
-    ledger, fake = _blob(blob_mod)
-    ledger.record("task_started", task="a")
-    ledger.record("task_finished", task="a")
-    assert fake.create_calls == 1
-
-
-def test_record_failure_propagates_for_caller_to_handle(blob_mod):
-    ledger, fake = _blob(blob_mod)
-    fake.fail_append = True
-    with pytest.raises(RuntimeError):
-        ledger.record("task_started", task="a")
-
-
-def test_sign_offs_work_through_blob_entries(blob_mod):
-    ledger, _ = _blob(blob_mod)
-    ledger.record("review_sign_off", pr_number=3)
-    ledger.record("task_started", task="a")
-    assert len(ledger.sign_offs()) == 1
-    assert ledger.sign_offs(pr_number=3)[0]["event"] == "review_sign_off"
-    assert ledger.sign_offs(pr_number=99) == []
-
-
-def test_lesson_lifecycle_uses_blob_across_instances(blob_mod):
-    ledger, fake = _blob(blob_mod)
-    ledger.record_lesson("owner/repo", "tests", "Mock GitHub", "Tests run offline")
-    reopened, _ = _blob(blob_mod, fake)
-    assert reopened.active_lessons("owner/repo")[0]["correction"] == "Mock GitHub"
-    reopened.retire_lesson("owner/repo", "tests", "Enforced by test harness")
-    assert ledger.active_lessons("owner/repo") == []
-
-
-def test_second_writer_cannot_recreate_existing_blob(blob_mod):
-    """A fresh BlobLedger — one per lesson-CLI invocation — must not
-    clear the shared ledger when it first records: creation is
-    conditional on the blob not existing, and the already-exists
-    answer is expected, not fatal."""
-    first, fake = _blob(blob_mod)
-    first.record("task_started", task="a")
-    second, _ = _blob(blob_mod, fake)
-    second.record("task_finished", task="a")
-    assert [r["event"] for r in first.entries()] == ["task_started", "task_finished"]
-    assert fake.create_calls == 2
-
-
-def test_operator_can_disable_blob_fallback(blob_mod):
-    fake = FakeAppendBlob()
-    fake.fail_download = True
-    cfg = _Config(blob_url="https://st-test.blob.core.windows.net/ledger/crew-ledger.jsonl")
-    with pytest.raises(RuntimeError, match="blob read failed"):
-        blob_mod.build_ledger(cfg, client=fake, allow_fallback=False)
-
-
-def test_build_ledger_no_url_uses_local_file(blob_mod, ledger_mod, tmp_path):
-    cfg = _Config(blob_url="", path=str(tmp_path / "crew-ledger.jsonl"))
-    built = blob_mod.build_ledger(cfg)
-    assert type(built) is ledger_mod.Ledger
-
-
-def test_build_ledger_with_url_uses_blob(blob_mod):
-    cfg = _Config(blob_url="https://st-test.blob.core.windows.net/ledger/crew-ledger.jsonl")
-    built = blob_mod.build_ledger(cfg, client=FakeAppendBlob())
-    assert isinstance(built, blob_mod.BlobLedger)
-
-
-def test_build_ledger_blob_failure_falls_back_to_local(
-    blob_mod, ledger_mod, tmp_path, caplog
-):
-    fake = FakeAppendBlob()
-    fake.fail_download = True
-    cfg = _Config(
-        blob_url="https://st-test.blob.core.windows.net/ledger/crew-ledger.jsonl",
-        path=str(tmp_path / "crew-ledger.jsonl"),
-    )
-    with caplog.at_level("WARNING", logger="crew"):
-        built = blob_mod.build_ledger(cfg, client=fake)
-    assert type(built) is ledger_mod.Ledger
-    assert "blob ledger unavailable" in caplog.text
-
-
-class _Config:
-    """Minimal stand-in for CrewConfig (only the ledger fields)."""
-
-    def __init__(self, blob_url="", path="crew-ledger.jsonl"):
-        self.ledger_blob_url = blob_url
-        self.ledger_path = path
-
-
-@pytest.mark.parametrize("blocked_event", ["task_started", "spend"])
-def test_stuck_blob_append_does_not_block_task_deadline(
-    blocked_event, blob_mod, tmp_path, monkeypatch, caplog,
-):
-    import asyncio
-    from threading import Event
-    from time import monotonic
-
-    main = require_crew("__main__")
-    spend = require_crew("spend")
-    entered, release, checkpoint = Event(), Event(), Event()
-
-    class SlowAppendBlob(FakeAppendBlob):
-        def append_block(self, data):
-            event = json.loads(data)["event"]
-            if event == blocked_event and not entered.is_set():
-                entered.set()
-                if not release.wait(4):
-                    raise RuntimeError("test did not release append")
-            super().append_block(data)
-            if event == "spend" and len(self.data.splitlines()) == 4:
-                checkpoint.set()
-
-    ledger, fake = _blob(blob_mod, SlowAppendBlob())
-    config = main.CrewConfig(
-        azure_openai_endpoint="https://example.openai.azure.com",
-        ledger_path=str(tmp_path / "signoffs.jsonl"), task_time_limit_minutes=0.01,
-    )
-
-    async def pending(*args, **kwargs):
-        spend.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
-        # The boundary total differs from the milestone total: assert
-        # the newer checkpoint cannot be overtaken by the blocked write.
-        spend.record_usage("gpt-6-2-sol", {"output_token_count": 50_000})
-        await asyncio.Future()
-
-    monkeypatch.setattr(main.CrewConfig, "from_env", lambda: config)
-    monkeypatch.setattr(main, "build_ledger", lambda cfg: ledger)
-    monkeypatch.setattr(main, "ensure_task_branch", lambda branch, ledger_path: branch)
-    monkeypatch.setattr(main, "build_roles", lambda cfg: {})
-    monkeypatch.setattr(main, "run_task", pending)
-    tracker = spend.SpendTracker(milestone_usd=1)
-    monkeypatch.setattr(spend, "TRACKER", tracker)
-    monkeypatch.setattr(main, "TRACKER", tracker)
-
-    start = monotonic()
+def test_startup_and_restored_stop(monkeypatch, caplog):
+    monkeypatch.setenv('CONTAINER_APP_NAME', 'crew')
+    with pytest.raises(TableError, match='CREW_LEDGER_TABLE_URL'):
+        build_ledger(main.CrewConfig())
+    client = FakeTable()
+    ledger = TableLedger(URL, client=client)
+    ledger.record('spend', usd=190)
+    monkeypatch.setattr(main, 'build_ledger', lambda _: ledger)
+    monkeypatch.setattr(main.CrewConfig, 'from_env', lambda: main.CrewConfig(
+        azure_openai_endpoint='https://example.openai.azure.com', deadline_iso='2099-01-01T00:00:00Z'))
+    poll = Mock()
+    monkeypatch.setattr(main, '_poll_tasks', poll)
     try:
-        assert main.main(["blocked audit write"]) == 1
-        assert monotonic() - start < 2
-        assert entered.is_set()
-        assert not checkpoint.is_set()
-        assert "blob ledger flush timed out" in caplog.text
+        assert main.main([]) == 0
+        poll.assert_not_called()
+        assert '$190.00' in caplog.text or main.spent_usd() == 190
     finally:
-        release.set()
-    assert checkpoint.wait(2)
-    started, milestone, failed, boundary = ledger.entries()
-    assert started["event"] == "task_started"
-    assert milestone["event"] == boundary["event"] == "spend"
-    assert failed["event"] == "task_failed"
-    assert failed["reason"] == "task_time_limit"
-    assert [milestone["usd"], boundary["usd"]] == [1.0, 1.5]
+        main.reset_spend()
+        main.TRACKER.on_milestone = None
+
+
+def test_failed_probe_and_worker_failure():
+    client = FakeTable()
+    with pytest.raises(TableError, match='startup probe'):
+        TableLedger(URL, client=Mock(list_entities=Mock(side_effect=OSError('denied'))))
+    ledger = TableLedger(URL, client=client)
+    client.create_entity = Mock(side_effect=OSError('offline'))
+    ledger.start_writer()
+    ledger.enqueue('task_started', {})
+    assert ledger.wake.wait(2)
+    with pytest.raises(TableError, match='offline'):
+        ledger.close()
+
+
+def test_sigterm_drains_active_and_queued_events(tmp_path):
+    # The fake persists entity JSON to disk, which the parent opens independently.
+    child = '''
+import asyncio, json, sys, time
+from pathlib import Path
+from crew import __main__ as main
+from crew.ledger import TableLedger
+root = Path(sys.argv[1])
+class Client:
+    def list_entities(self, **kw): return iter(())
+    def query_entities(self, *args, **kw): return iter(())
+    def create_entity(self, entity, **kw):
+        if json.loads(entity['Payload00'])['event'] == 'task_started':
+            (root / 'writing').touch()
+            while not (root / 'release').exists(): time.sleep(.02)
+        with (root / 'data').open('a') as stream:
+            stream.write(json.dumps(entity) + '\\n')
+ledger = TableLedger(sys.argv[2], client=Client())
+main.build_ledger = lambda config: ledger
+main.ensure_task_branch = lambda branch, path: branch
+main.build_roles = lambda config: {}
+async def active(*args, **kw):
+    while not (root / 'writing').exists(): await asyncio.sleep(.02)
+    ledger.enqueue('audit', {'detail': 'queued'})
+    (root / 'active').touch()
+    await asyncio.Future()
+main.run_task = active
+raise SystemExit(main.main(['active task']))
+'''
+    env = dict(os.environ, AZURE_OPENAI_ENDPOINT='https://example.openai.azure.com',
+               CREW_DEADLINE='2099-01-01T00:00:00Z')
+    with subprocess.Popen([sys.executable, '-c', child, str(tmp_path), URL], env=env) as proc:
+        try:
+            import time
+            until = time.monotonic() + 10
+            while not (tmp_path / 'active').exists() and time.monotonic() < until:
+                assert proc.poll() is None
+                time.sleep(.02)
+            assert (tmp_path / 'active').exists()
+            proc.terminate()
+            (tmp_path / 'release').touch()
+            assert proc.wait(timeout=10) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    client = FakeTable()
+    for line in (tmp_path / 'data').read_text().splitlines():
+        client.create_entity(json.loads(line))
+    rows = TableLedger(URL, client=client).entries()
+    assert [row['event'] for row in rows] == ['task_started', 'audit', 'spend']
