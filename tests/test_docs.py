@@ -122,6 +122,20 @@ def test_deploy_sh_keeps_crew_image_and_env_capacities(repo_root):
     assert "never downgrades a capacity" in readme
 
 
+def test_bicep_declares_diagnostic_settings(repo_root):
+    bicep = _read(repo_root, "infra/main.bicep")
+    assert "Microsoft.Insights/diagnosticSettings" in bicep
+    # Foundry: mirrors the live hand-wired setting, same name and categories.
+    assert "'foundry-to-loganalytics'" in bicep
+    for category in ("Audit", "RequestResponse", "AzureOpenAIRequestUsage"):
+        assert f"category: '{category}'" in bicep
+    # Container environment: second channel into the console/system tables.
+    assert "'cae-to-loganalytics'" in bicep
+    assert "category: 'ContainerAppConsoleLogs'" in bicep
+    assert "category: 'ContainerAppSystemLogs'" in bicep
+    assert "workspaceId: logAnalytics.id" in bicep
+
+
 def test_crew_instructions_has_feedback_rule(repo_root):
     text = _read(repo_root, "docs/crew-instructions.md").lower()
     assert "never blocks waiting" in text
