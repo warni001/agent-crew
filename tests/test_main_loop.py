@@ -544,7 +544,6 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", PROJECT_ENDPOINT)
     monkeypatch.setenv("KEY_VAULT_URL", "https://kv-example.vault.azure.net/")
     monkeypatch.setenv("CREW_LEDGER_PATH", path)
-    monkeypatch.delenv("CREW_LEDGER_BLOB_URL", raising=False)
     done = mock.Mock(return_value="https://example/1")
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     # One-shot runs have no issue number: the branch is the task hash.

@@ -306,7 +306,7 @@ class TableLedger(Ledger):
 def build_ledger(config):
     if config.ledger_table_url:
         return TableLedger(config.ledger_table_url)
-    if os.environ.get("CONTAINER_APP_NAME") or os.environ.get("CREW_LEDGER_BLOB_URL"):
+    if os.environ.get("CONTAINER_APP_NAME"):
         raise TableError("CREW_LEDGER_TABLE_URL is required; no local fallback")
     return Ledger(config.ledger_path)
 

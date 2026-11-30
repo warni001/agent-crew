@@ -161,7 +161,6 @@ def clean_env(monkeypatch):
     """
     for var in ("KEY_VAULT_URL", "FOUNDRY_GPT_ENDPOINT", "GITHUB_TOKEN"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.delenv("CREW_LEDGER_BLOB_URL", raising=False)
     monkeypatch.setenv("KEY_VAULT_URL", "https://kv-agentcrew-vaxvu3c2.vault.azure.net/")
     monkeypatch.setenv("FOUNDRY_GPT_ENDPOINT", "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_test-token-placeholder")
