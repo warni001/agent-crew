@@ -96,13 +96,39 @@ automatic image-only redeploy on merge.
 ## Ledger (persists across restarts)
 
 The run ledger (task_started / task_finished / task_failed, reviewer
-sign-offs) lives in an append blob at `CREW_LEDGER_BLOB_URL`, so a
-deploy restart no longer wipes it. When the URL is unset the crew
-falls back to the local `crew-ledger.jsonl` file, and a blob failure
-warns and falls back too — the ledger never kills a run. Cost is
-fractions of a cent at this scale (Hot tier, kilobytes, a handful of
-writes per task). One limit to know: an append blob caps at 50,000
-appends, so rotate to a new blob when entries approach 45,000.
+sign-offs) lives in an Azure Storage Table at `CREW_LEDGER_TABLE_URL`,
+so a deploy restart no longer wipes it. The table is created by
+bicep, never by the runtime: on startup you probe the table and
+refuse to run if you cannot read it, and a Table failure while
+running is loud — the loop stops instead of silently falling back
+to a local file. The local `crew-ledger.jsonl` file exists only for
+offline tests and development. Spend and settled-task reads are
+indexed queries, not a full download. On SIGTERM you checkpoint
+spend, drain the writer queue, and exit cleanly.
+
+### Ledger cutover (blob → Table)
+
+One-time, and it needs an Owner login — ask for it, do not run it
+yourself. First create the table and grants without starting the
+crew:
+
+```bash
+infra/deploy.sh --prepare-ledger
+```
+
+Then freeze the blob history (download `crew-ledger.jsonl` from the
+ledger container) and import it, with readback verification and a
+spend-parity check. The import refuses if the table already holds
+anything outside the frozen export:
+
+```bash
+python -m crew --import-ledger crew-ledger.jsonl
+```
+
+Then run the normal `infra/deploy.sh`: the new image wires
+`CREW_LEDGER_TABLE_URL` into the app and the loop runs on the Table.
+Do not leave the new image deployed long before the table exists —
+the loop fails loudly until deploy.sh runs.
 
 After the first push, the package must be made public so the
 Container App can pull it anonymously (public repo pulls
@@ -113,8 +139,8 @@ not have).
 
 Record a short correction and why it matters when you want a later task to
 avoid repeating a mistake. Use the same ledger settings as the crew
-(`CREW_LEDGER_BLOB_URL` or `CREW_LEDGER_PATH`). These commands don't start a
-task or require a chat endpoint. With a blob configured, they fail rather
+(`CREW_LEDGER_TABLE_URL` or `CREW_LEDGER_PATH`). These commands don't start a
+task or require a chat endpoint. With a table configured, they fail rather
 than silently switching to a local ledger.
 
 ```bash

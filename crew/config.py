@@ -80,10 +80,8 @@ class CrewConfig:
     # Hard deadline: Sat Dec 26 3:08:36pm ET == 20:08:36 UTC.
     deadline_iso: str = "2026-12-26T20:08:36Z"
     ledger_path: str = "crew-ledger.jsonl"
-    # Append-blob URL for the run ledger (bicep sets CREW_LEDGER_BLOB_URL
-    # on the container app). Empty means the local file — the blob is
-    # persistence, not a requirement.
-    ledger_blob_url: str = ""
+    # Full Table URL; mandatory in Container Apps.
+    ledger_table_url: str = ""
     # Round cap for one Magentic run. Unused under sequential
     # orchestration (there are no rounds, only one pass per agent);
     # retained so CREW_MAX_ROUNDS stays a valid knob if a loop-back
@@ -137,7 +135,7 @@ class CrewConfig:
             budget_spent_usd=float(env.get("CREW_BUDGET_SPENT_USD", "0")),
             deadline_iso=env.get("CREW_DEADLINE", cls.deadline_iso),
             ledger_path=env.get("CREW_LEDGER_PATH", "crew-ledger.jsonl"),
-            ledger_blob_url=env.get("CREW_LEDGER_BLOB_URL", ""),
+            ledger_table_url=env.get("CREW_LEDGER_TABLE_URL", ""),
             max_rounds=int(env.get("CREW_MAX_ROUNDS", "30")),
         )
 

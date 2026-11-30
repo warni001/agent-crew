@@ -564,7 +564,7 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
     elif _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
         raise RuntimeError("PR head moved since the diff was read; review the new head")
 
-    from .ledger import Ledger
+    from .ledger import review_ledger
 
     # The explicit commit_id also handles a push between the read and POST.
     _run([
@@ -574,7 +574,7 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         "-f", "event=" + ("APPROVE" if verdict == "approved" else "REQUEST_CHANGES"),
         "-f", f"body={notes if notes.strip() else verdict}",
     ], review_token=token)
-    entry = Ledger(os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")).record(
+    entry = review_ledger().record(
         "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
         **({"issue_number": issue_number} if issue_number is not None else {}),
     )
@@ -592,14 +592,12 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
 
 
 def _approved_head(pr_number: int) -> str:
-    from .ledger import Ledger
+    from .ledger import review_ledger
 
     if type(pr_number) is not int or pr_number <= 0:
         raise RuntimeError("expected a positive integer PR number")
     try:
-        sign_offs = Ledger(
-            os.environ.get("CREW_LEDGER_PATH", "crew-ledger.jsonl")
-        ).sign_offs(pr_number)
+        sign_offs = review_ledger().sign_offs(pr_number)
     except (OSError, ValueError, AttributeError) as exc:
         raise RuntimeError("reviewer sign-off ledger is unreadable") from exc
     if not sign_offs:

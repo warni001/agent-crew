@@ -47,6 +47,12 @@
 # repo secret to match.
 set -euo pipefail
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--prepare-ledger" ]; }; then
+  echo 'Usage: infra/deploy.sh [--prepare-ledger]' >&2
+  exit 2
+fi
+PREPARE_LEDGER="${1:-}"
+
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-agent-crew}"
 LOCATION="${LOCATION:-westus3}"
 CLAUDE_LOCATION="${CLAUDE_LOCATION:-eastus2}"
@@ -164,7 +170,10 @@ echo "Deploying infra/main.bicep ..."
 # CREW_CONTAINER_REVISION_SUFFIX is set, so Azure generates the
 # revision name (a fixed suffix could collide with an existing
 # revision of the same sha).
-if [ -z "${CREW_CONTAINER_IMAGE:-}" ]; then
+if [ "$PREPARE_LEDGER" = "--prepare-ledger" ]; then
+  CREW_CONTAINER_IMAGE='mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+  unset CREW_CONTAINER_REVISION_SUFFIX
+elif [ -z "${CREW_CONTAINER_IMAGE:-}" ]; then
   if HEAD_SHA="$(git -C .. rev-parse HEAD 2>/dev/null)"; then
     CURRENT_BRANCH="$(git -C .. branch --show-current 2>/dev/null || true)"
     if [ -n "$CURRENT_BRANCH" ] && [ "$CURRENT_BRANCH" != "main" ]; then

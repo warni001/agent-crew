@@ -12,7 +12,7 @@ Health needs BOTH signals, unless nothing is queued:
 - a replica of the new revision is Running (a crash-looping revision
   never holds a running replica), and
 - a ledger heartbeat: a task_started, task_finished, or spend event
-  in the blob ledger timestamped at or after the new revision was
+  in the Table ledger timestamped at or after the new revision was
   created. The loop writes task_started at the start of every run, so
   a live loop writes within ~2 minutes of replica start.
 - When no task is queued (the default task is settled and no open
@@ -26,11 +26,11 @@ Exit codes: 0 healthy (deploy stands), 1 unhealthy and rolled back,
 could not be read) — no rollback happens on 2, the failure is loud
 instead of guessing.
 
-Prerequisite: whoever runs this needs Storage Blob Data Reader on the
+Prerequisite: whoever runs this needs Storage Table Data Reader on the
 ledger storage account to read the heartbeat. The deploy service
 principal does NOT have it by default — grant it once (the bicep
 takes an optional deployServicePrincipalId for this), e.g.:
-  az role assignment create --role "Storage Blob Data Reader" \
+  az role assignment create --role "Storage Table Data Reader" \
     --assignee-object-id <deploy-SP-object-id> \
     --assignee-principal-type ServicePrincipal \
     --scope <ledger-storage-account-resource-id>
@@ -47,10 +47,8 @@ import argparse
 import json
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend"})
 SETTLED_EVENTS = frozenset({"task_finished", "task_failed", "task_stalled"})
@@ -218,51 +216,30 @@ def replica_states(runner, resource_group: str, app: str, revision: str) -> list
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def ledger_blob_url(runner, resource_group: str, app: str) -> str:
-    """The ledger blob URL from the app's own env (authoritative, no guessing)."""
+def revision_table_url(runner, resource_group: str, app: str, revision: str) -> str:
+    """Read the ledger backend from the exact revision, not the app template."""
     out = runner(
         [
-            "az", "containerapp", "show",
-            "-g", resource_group, "-n", app,
+            "az", "containerapp", "revision", "show",
+            "-g", resource_group, "-n", app, "--revision", revision,
             "--query",
-            "properties.template.containers[0].env[?name=='CREW_LEDGER_BLOB_URL'].value | [0]",
-            "-o", "tsv",
+            "properties.template.containers[0].{image:image,url:env[?name=='CREW_LEDGER_TABLE_URL'].value | [0]}",
+            "-o", "json",
         ]
-    ).strip()
-    if not out:
-        raise RuntimeError("CREW_LEDGER_BLOB_URL is not set on the container app")
-    return out
+    )
+    container = json.loads(out)
+    if not container or "containerapps-helloworld" in container.get("image", ""):
+        return ""
+    return container.get("url") or ""
 
 
-def ledger_entries(runner, blob_url: str) -> list[dict]:
-    """All entries in the ledger blob, via `az storage blob download`.
+def open_table(url):
+    from crew.ledger import TableError, TableLedger
 
-    A blob that does not exist yet means no entries, not an unreadable
-    ledger: the crew only creates the blob when it records its first
-    event, so a fresh deploy with an idle crew has no blob. Any other
-    download failure (e.g. no Storage Blob Data Reader) is still an
-    error, and the watch fails loudly without rolling back.
-    """
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "crew-ledger.jsonl"
-            runner(
-                [
-                    "az", "storage", "blob", "download",
-                    "--blob-url", blob_url, "--auth-mode", "login",
-                    "--file", str(path), "--overwrite", "-o", "none",
-                ]
-            )
-            entries: list[dict] = []
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line:
-                    entries.append(json.loads(line))
-            return entries
-    except RuntimeError as exc:
-        if "BlobNotFound" in str(exc):
-            return []
-        raise
+        return TableLedger(url)
+    except TableError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def rollback(runner, resource_group: str, app: str, previous: str, new: str) -> None:
@@ -288,6 +265,7 @@ def watch(
     sleep=time.sleep,
     now=lambda: datetime.now(timezone.utc),
     repo: str = DEFAULT_REPO,
+    table_factory=open_table,
 ) -> int:
     """Watch the new revision; roll back on crash-loop or silence.
 
@@ -304,8 +282,11 @@ def watch(
         return EXIT_CANNOT_VERIFY
     try:
         since = revision_created_time(runner, resource_group, app, new_revision)
-        blob_url = ledger_blob_url(runner, resource_group, app)
-    except RuntimeError as exc:
+        url = revision_table_url(runner, resource_group, app, new_revision)
+        if not url:
+            raise RuntimeError("new revision does not have a Table ledger")
+        table = table_factory(url)
+    except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
         print(f"cannot verify new revision: {exc}", file=sys.stderr)
         return EXIT_CANNOT_VERIFY
 
@@ -316,14 +297,14 @@ def watch(
             running = replica_running(
                 replica_states(runner, resource_group, app, new_revision)
             )
-            entries = ledger_entries(runner, blob_url)
+            entries = table.entries()
             heartbeat = has_heartbeat(entries, since)
             queued = has_queued_task(runner, repo, entries)
-        except RuntimeError as exc:
+        except Exception as exc:
             # A failed read is not a signal either way: fail loudly
             # without rolling back. Rolling back on an unverifiable
             # signal would revert healthy deploys (e.g. the deploy SP
-            # has no Storage Blob Data Reader yet).
+            # has no Storage Table Data Reader yet).
             print(f"cannot verify new revision: {exc}", file=sys.stderr)
             return EXIT_CANNOT_VERIFY
         verdict = decide(running, heartbeat, queued)
@@ -336,6 +317,13 @@ def watch(
         if now() >= deadline:
             break
         sleep(poll_seconds)
+
+    try:
+        if revision_table_url(runner, resource_group, app, previous_revision) != url:
+            raise RuntimeError("previous revision does not use the same Table ledger")
+    except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
+        print(f"revision {new_revision} is unhealthy ({verdict}); no rollback: {exc}", file=sys.stderr)
+        return EXIT_CANNOT_VERIFY
 
     print(f"revision {new_revision} is unhealthy: {verdict}. Rolling back to {previous_revision}.")
     try:

@@ -69,7 +69,7 @@ from agent_framework import AgentResponse, Content, Message
 from . import tools
 from .config import ALLOWED_REPO, CrewConfig
 from .credit import should_stop, stop_reason
-from .ledger import Ledger
+from .ledger import review_ledger
 from .spend import TaskLimitExceeded, TaskTimeLimitExceeded, check_task_cost, remaining_task_seconds, spent_usd, task_limits
 
 # Pipeline order, used as the fallback agent name when a response
@@ -133,7 +133,7 @@ class ReviewAttempt:
             if self.target is not None:
                 raise RuntimeError("could not snapshot the sign-off ledger")
             return {}
-        rows = Ledger(config.ledger_path).sign_offs(self.target.number)[self.before:]
+        rows = review_ledger(config.ledger_path).sign_offs(self.target.number)[self.before:]
         latest = rows[-1] if rows else {}
         issue = latest.get("issue_number")
         if (type(issue) is not type(self.issue_number) or issue != self.issue_number
@@ -456,7 +456,7 @@ def _user_message(text: str) -> Message:
 async def _run_reviewer(agent, previous, session, review, config, outputs):
     target = review.target
     try:
-        review.before = len(Ledger(config.ledger_path).sign_offs(target.number))
+        review.before = len(review_ledger(config.ledger_path).sign_offs(target.number))
     except (OSError, ValueError, AttributeError) as exc:
         raise TaskStalled("review_unavailable", str(exc), outputs) from exc
     messages = _input_messages(previous)

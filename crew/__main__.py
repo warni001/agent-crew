@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 import time
+import signal
 
 from .config import CrewConfig
 from .credit import stop_reason
@@ -35,8 +36,7 @@ from .feedback import (
     tag_task_stalled,
     task_issue_runnable,
 )
-from .blob_ledger import BlobLedger, build_ledger
-from .ledger import Ledger
+from .ledger import Ledger, TableError, TableLedger, build_ledger, use_review_ledger
 from .orchestration import ReviewAttempt, TaskStalled, builder_tool_calls, format_run_summary, run_task
 from .roles import build_roles
 from .spend import (
@@ -75,25 +75,10 @@ def setup_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.INFO)
 
 
-def _settled_task_texts(ledger: Ledger) -> set[str]:
-    """Task strings the ledger says are finished, failed, or stalled.
-
-    Stalled counts as settled for the auto-loop: re-running a stalled
-    task immediately would just burn another run on the same stall. A
-    human re-queues it with a refined issue instead.
-    """
-    return {
-        str(e.get("task", ""))
-        for e in ledger.entries()
-        if e.get("event") in ("task_finished", "task_failed", "task_stalled")
-        and e.get("task")
-    }
-
-
 def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
     """Snapshot up to limit distinct eligible tasks, oldest issue first after self-build."""
     log = logging.getLogger("crew")
-    done = _settled_task_texts(ledger)
+    done = ledger.settled_tasks()
     try:
         done |= list_done_tasks(config.repo)
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
@@ -147,17 +132,13 @@ def next_task(config: CrewConfig, ledger: Ledger) -> str | None:
     return picked["task"] if picked else None
 
 
-def _record(ledger: Ledger, event: str, *, wait: float = 0, **fields: object) -> None:
-    """Best-effort ledger write: a ledger failure warns, never kills a run.
-
-    The ledger is an audit trail, not the work itself. (A PermissionError
-    here once crash-looped the whole container before any model call.)
-    """
+def _record(ledger: Ledger, event: str, *, acknowledge: bool = False, **fields: object) -> None:
+    """Only offline audit writes are best effort."""
+    if isinstance(ledger, TableLedger):
+        ledger.enqueue(event, fields, acknowledge=acknowledge)
+        return
     try:
-        if isinstance(ledger, BlobLedger):
-            ledger.enqueue(event, fields, wait=wait)
-        else:
-            ledger.record(event, **fields)
+        ledger.record(event, **fields)
     except Exception as exc:  # noqa: BLE001 - ledger must not kill a run
         logging.getLogger("crew").warning("ledger %s failed: %s", event, exc)
 
@@ -172,8 +153,7 @@ def _record_spend(ledger: Ledger) -> None:
     _record(
         ledger,
         "spend",
-        # Outside the task timer: allow a short drain, not an Azure retry.
-        wait=0.25,
+        acknowledge=True,
         usd=round(spent_usd(), 4),
         by_model=TRACKER.snapshot()["by_model"],
     )
@@ -206,14 +186,14 @@ def _requeue_after_review(config, ledger, task, issue_number, latest) -> bool:
     if issue_number is None or not latest or latest.get("verdict") != "changes_requested":
         return False
     log = logging.getLogger("crew")
+    _record(ledger, "task_rework", task=task, issue_number=issue_number,
+            pr_number=latest["pr_number"], head_sha=latest["head_sha"], acknowledge=True)
     try:
         # Only workflow settlement updates the source issue.
         url = requeue_task_issue(config.repo, issue_number, latest)
         log.info("re-queued task issue: %s", url)
     except Exception as exc:  # noqa: BLE001 - never close the task on feedback failure
         log.warning("could not update re-queue notes for issue #%s: %s", issue_number, exc)
-    _record(ledger, "task_rework", task=task, issue_number=issue_number,
-            pr_number=latest["pr_number"], head_sha=latest["head_sha"])
     return True
 
 
@@ -237,10 +217,10 @@ def run_one_task(
     config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None
 ) -> int:
     """Run one attempt and checkpoint cumulative spend on every exit."""
-    try:
-        return _run_one_task(config, ledger, task, issue_number)
-    finally:
-        _record_spend(ledger)
+    with use_review_ledger(ledger if isinstance(ledger, TableLedger) else None):
+        result = _run_one_task(config, ledger, task, issue_number)
+    _record_spend(ledger)
+    return result
 
 
 def _run_one_task(
@@ -266,6 +246,8 @@ def _run_one_task(
             review = ReviewAttempt(branch, issue_number)
             try:
                 lessons = ledger.active_lessons(config.repo)
+            except TableError:
+                raise
             except Exception as exc:  # noqa: BLE001 - memory is optional
                 log.warning("could not read lessons: %s", exc)
                 lessons = []
@@ -279,6 +261,8 @@ def _run_one_task(
             outputs = asyncio.run(_run_with_deadline(roles, workflow_task, config, review, lessons))
     except TaskStalled as exc:
         stall, outputs = exc, exc.outputs
+    except TableError:
+        raise
     except Exception as exc:  # noqa: BLE001 - settle after checking for a matching rejection
         if review is not None and review.delivery_status:
             reason = exc.reason if isinstance(exc, TaskLimitExceeded) else "pr_blocked"
@@ -302,7 +286,7 @@ def _run_one_task(
     if failure is not None:
         exc = failure
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
-        _record(ledger, "task_failed", task=task, error=str(exc), **fields)
+        _record(ledger, "task_failed", task=task, error=str(exc), acknowledge=True, **fields)
         log.error("task failed: %s", exc)
         comment = f"Failed: {exc}." if fields else "Failed: the run raised an exception."
         if branch is None and not fields:
@@ -322,7 +306,7 @@ def _run_one_task(
     if stall is not None:
         reason = stall.reason
         summary = f"{stall}\n\n{summary}"
-        _record(ledger, "task_stalled", task=task, reason=reason)
+        _record(ledger, "task_stalled", task=task, reason=reason, acknowledge=True)
         log.warning("task stalled (%s):\n%s", reason, summary)
         try:
             url = report_stalled(config.repo, task, summary, reason=reason, issue_number=issue_number)
@@ -331,7 +315,7 @@ def _run_one_task(
             print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
         _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True)
         return 1
-    _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"],
+    _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"], acknowledge=True,
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs])
     log.info("task finished:\n%s", summary)
     try:
@@ -356,7 +340,7 @@ def poll_seconds() -> int:
 def _manage_lessons(config: CrewConfig, args: argparse.Namespace) -> int:
     try:
         assert_repo_allowed(config.repo)
-        ledger = build_ledger(config, allow_fallback=False)
+        ledger = build_ledger(config)
         if args.record_lesson:
             row = ledger.record_lesson(config.repo, *args.record_lesson)
             print(f"Recorded lesson {row['lesson_id']}")
@@ -387,23 +371,68 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_argument("--list-lessons", action="store_true", help="list active lessons")
     commands.add_argument("--retire-lesson", nargs=2, metavar=("ID", "REASON"),
                           help="retire a lesson by ID")
+    commands.add_argument("--import-ledger", metavar="JSONL", help="import and verify a frozen JSONL export")
     args = parser.parse_args(argv)
-    lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson
+    lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson or args.import_ledger
     if lesson_command and args.task is not None:
-        parser.error("lesson commands cannot be combined with a task")
+        parser.error("ledger commands cannot be combined with a task")
     setup_logging()
     log = logging.getLogger("crew")
 
     try:
         config = CrewConfig.from_env()
+        if args.import_ledger:
+            assert_repo_allowed(config.repo)
+            ledger = build_ledger(config)
+            if not isinstance(ledger, TableLedger):
+                raise TableError("import requires CREW_LEDGER_TABLE_URL")
+            history = ledger.import_jsonl(args.import_ledger)
+            from .spend import SpendTracker
+            tracker = SpendTracker()
+            tracker.reset(config.budget_spent_usd)
+            print(f"Verified {len(history)} Table events; restored spend ${tracker.restore(ledger.spend_entries()):.4f}")
+            return 0
         if lesson_command:
             return _manage_lessons(config, args)
         config.validate()
-    except ValueError as exc:
+    except (ValueError, TableError) as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
 
-    ledger = build_ledger(config)
+    try:
+        ledger = build_ledger(config)
+        if not isinstance(ledger, TableLedger):
+            return _run_loop(config, ledger, args.task)
+        old_handler = signal.signal(signal.SIGTERM, _terminate)
+        try:
+            ledger.start_writer()
+            return _run_loop(config, ledger, args.task)
+        except _Terminate:
+            log.info("SIGTERM: checkpointing accounted spend and draining Table writes")
+            _record_spend(ledger)
+            return 0
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                ledger.close()
+            finally:
+                signal.signal(signal.SIGTERM, old_handler)
+    except TableError as exc:
+        log.error("required ledger: %s", exc)
+        return 1
+
+
+class _Terminate(BaseException):
+    pass
+
+
+def _terminate(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise _Terminate()
+
+
+def _run_loop(config, ledger, task):
+    log = logging.getLogger("crew")
 
     # Spend tracking starts here: seed from the manual offset (spend
     # incurred before this guard existed), restore the total from the
@@ -413,17 +442,22 @@ def main(argv: list[str] | None = None) -> int:
     TRACKER.on_milestone = lambda usd, snap: _record(
         ledger, "spend", usd=usd, by_model=snap["by_model"]
     )
-    restore_spend(ledger.entries())
+    restore_spend(ledger.spend_entries())
     log.info("tracked spend at startup: $%.2f", spent_usd())
 
     # One-shot mode: an explicit task runs once and exits.
-    if args.task:
-        return run_one_task(config, ledger, args.task)
+    if task:
+        if reason := stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
+            log.info("stopping: %s", reason)
+            return 0
+        return run_one_task(config, ledger, task)
 
     # Loop mode: default task first, then the issue queue, until the
     # credit/deadline stop rule fires.
     interval = poll_seconds()
     while True:
+        if isinstance(ledger, TableLedger):
+            ledger.check()
         reason = stop_reason(
             spent_usd(), config.budget_limit_usd, config.deadline_iso
         )
@@ -448,7 +482,10 @@ def main(argv: list[str] | None = None) -> int:
                     continue
             log.info("picked up task: %s", picked["task"][:120])
             run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
-        time.sleep(interval)
+        if isinstance(ledger, TableLedger):
+            ledger.wake.wait(interval)
+        else:
+            time.sleep(interval)
 
 
 if __name__ == "__main__":
