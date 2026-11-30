@@ -28,10 +28,11 @@
 #      (CREW_CONTAINER_IMAGE overrides it), and model capacities come
 #      from the environment (GPT_SOL_CAPACITY, GPT_MINI_CAPACITY,
 #      CLAUDE_CAPACITY).
-#   5. Stores the crew's GitHub fine-grained token in the Key Vault as
-#      GitHubToken — from GITHUB_CREW_TOKEN in the environment (or a
-#      repo-root .env, never committed). Warns and skips when the token
-#      is not supplied; the crew cannot reach GitHub until it is stored.
+#   5. Stores the crew's classic PAT (repo scope) in the Key Vault as
+#      foundry-agent-crew-gh-pat-repo — from GITHUB_CREW_TOKEN in the
+#      environment (or a repo-root .env, never committed). Warns and
+#      skips when the token is not supplied; the crew cannot reach
+#      GitHub until it is stored.
 #   6. Stores the reviewer's classic token in the Key Vault as
 #      ReviewerGitHubToken — from REVIEWER_GITHUB_TOKEN in the
 #      environment (or a repo-root .env, never committed). Skips when
@@ -206,15 +207,15 @@ RESULT="$(az deployment group create \
 
 KEY_VAULT_NAME="$(echo "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["keyVaultName"]["value"])')"
 
-# GitHub token: the crew's fine-grained PAT, stored as GitHubToken.
-# Skips when the vault already has it; warns and skips when no token
-# was supplied. The token value is never printed.
+# GitHub token: the crew's classic PAT (repo scope), stored as
+# foundry-agent-crew-gh-pat-repo. Skips when the vault already has it;
+# warns and skips when no token was supplied. The token value is never printed.
 # The vault is RBAC-only and the template gives the crew read access
 # only, so the deployer needs Key Vault Secrets Officer to store the
 # token (Nov 19: the first deploy failed ForbiddenByRbac here until
 # the role was granted manually). Grant it idempotently first.
-if az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name GitHubToken >/dev/null 2>&1; then
-  echo "GitHubToken already in Key Vault $KEY_VAULT_NAME; skipping."
+if az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name foundry-agent-crew-gh-pat-repo >/dev/null 2>&1; then
+  echo "foundry-agent-crew-gh-pat-repo already in Key Vault $KEY_VAULT_NAME; skipping."
 elif [ -n "${GITHUB_CREW_TOKEN:-}" ]; then
   DEPLOYER_OID="$(az ad signed-in-user show --query id -o tsv)"
   VAULT_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$KEY_VAULT_NAME"
@@ -223,13 +224,13 @@ elif [ -n "${GITHUB_CREW_TOKEN:-}" ]; then
     echo "Granted Key Vault Secrets Officer on $KEY_VAULT_NAME to the deployer; waiting 45s for propagation..."
     sleep 45
   fi
-  az keyvault secret set --vault-name "$KEY_VAULT_NAME" --name GitHubToken --value "$GITHUB_CREW_TOKEN" -o none
+  az keyvault secret set --vault-name "$KEY_VAULT_NAME" --name foundry-agent-crew-gh-pat-repo --value "$GITHUB_CREW_TOKEN" -o none
   unset GITHUB_CREW_TOKEN
-  echo "Stored GitHubToken in Key Vault $KEY_VAULT_NAME."
+  echo "Stored foundry-agent-crew-gh-pat-repo in Key Vault $KEY_VAULT_NAME."
 else
-  echo "warning: GITHUB_CREW_TOKEN not set and GitHubToken is not in the vault; the crew cannot reach GitHub until it is stored." >&2
-  echo "  Create the fine-grained token in the GitHub web UI (Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens), scoped to agent-crew only, then run:" >&2
-  echo "    az keyvault secret set --vault-name $KEY_VAULT_NAME --name GitHubToken --value \"\$TOKEN\" -o none" >&2
+  echo "warning: GITHUB_CREW_TOKEN not set and foundry-agent-crew-gh-pat-repo is not in the vault; the crew cannot reach GitHub until it is stored." >&2
+  echo "  Create the classic token in the GitHub web UI (Settings -> Developer settings -> Personal access tokens -> Tokens (classic)), repo scope, for agent-crew only, then run:" >&2
+  echo "    az keyvault secret set --vault-name $KEY_VAULT_NAME --name foundry-agent-crew-gh-pat-repo --value \"\$TOKEN\" -o none" >&2
 fi
 
 # Reviewer token: the muse-code-agent classic token (public_repo scope),
