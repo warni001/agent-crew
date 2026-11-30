@@ -1,10 +1,13 @@
 """Run loop: default task first, then the `crew-task` issue queue.
 
 Contract (see docs/crew-instructions.md): with no task argument the crew
-runs its default self-build task first, then polls open issues labelled
-`crew-task` every 60 seconds and takes the oldest one it has not already
-finished or failed. A GitHub failure during polling warns and retries
-instead of crashing the loop. All GitHub access is mocked; no network.
+runs its default self-build task first (unless its done note stands
+on #1), then polls open issues labelled `crew-task` every 60 seconds
+and takes the oldest open one. GitHub state selects the work, not
+audit history: a closed issue is done and is never re-read, and the
+ledger is never asked whether work is done. A GitHub failure during
+polling warns and retries instead of crashing the loop. All GitHub
+access is mocked; no network.
 """
 
 from __future__ import annotations
@@ -99,16 +102,6 @@ def test_list_task_issues_oldest_first(feedback_mod, monkeypatch):
     assert rows[0]["task"] == "Second\n\nb"
 
 
-def test_list_done_tasks_strips_prefix(feedback_mod, monkeypatch):
-    payload = [
-        {"title": "[crew] Done: Fix X"},
-        {"title": "Some other issue"},
-    ]
-    proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
-    monkeypatch.setattr(feedback_mod.subprocess, "run", lambda *a, **k: proc)
-    assert feedback_mod.list_done_tasks("warni001/agent-crew") == {"Fix X"}
-
-
 def test_list_task_issues_rejects_other_repos(feedback_mod):
     with pytest.raises(ValueError):
         feedback_mod.list_task_issues("someone-else/other-repo")
@@ -120,7 +113,7 @@ def test_list_task_issues_rejects_other_repos(feedback_mod):
 def test_default_task_first(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: False)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: [])
     assert main_mod.next_task(config, ledger) == main_mod.DEFAULT_TASK
 
@@ -128,51 +121,43 @@ def test_default_task_first(main_mod, config_mod, ledger_mod, tmp_path, monkeypa
 def test_default_task_skipped_when_done(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
     queued = [issue(1, "Next job", "do it")]
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
     assert main_mod.next_task(config, ledger) == "Next job\n\ndo it"
 
 
-def test_picks_oldest_unfinished(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+def test_picks_oldest_open_issue(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
-    ledger.record("task_finished", task="Old job")
     queued = [issue(1, "Old job"), issue(2, "New job")]
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
-    assert main_mod.next_task(config, ledger) == "New job"
+    assert main_mod.next_task(config, ledger) == "Old job"
 
 
-def test_failed_task_is_not_retried(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+@pytest.mark.parametrize("event", ["task_finished", "task_failed", "task_stalled"])
+def test_open_issue_runs_despite_settled_ledger_record(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, event,
+):
+    """GitHub state selects the work, not audit history: a settled
+    ledger record does not hold an open issue. In production the
+    issue is closed at settlement, so it never re-appears — but an
+    open issue with the same text runs again (the accepted
+    trade-off for dropping the settled read)."""
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
-    ledger.record("task_failed", task="Broken job", error="boom")
+    ledger.record(event, task="Broken job")
     queued = [issue(1, "Broken job")]
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
-    assert main_mod.next_task(config, ledger) is None
-
-
-def test_stalled_task_is_not_retried(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
-    config = make_config(config_mod)
-    ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
-    ledger.record("task_stalled", task="Capped job", limit="round")
-    queued = [issue(1, "Capped job")]
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
-    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
-    assert main_mod.next_task(config, ledger) is None
+    assert main_mod.next_task(config, ledger) == "Broken job"
 
 
 def test_none_when_queue_empty_and_default_done(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: [])
     assert main_mod.next_task(config, ledger) is None
 
@@ -180,14 +165,36 @@ def test_none_when_queue_empty_and_default_done(main_mod, config_mod, ledger_mod
 def test_gh_failure_returns_none_not_crash(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
 
     def boom(repo):
         raise RuntimeError("gh down")
 
-    monkeypatch.setattr(main_mod, "list_done_tasks", boom)
+    monkeypatch.setattr(main_mod, "default_task_done", boom)
     monkeypatch.setattr(main_mod, "list_task_issues", boom)
     assert main_mod.next_task(config, ledger) is None
+
+
+def test_marker_lookup_failure_skips_default_task_only(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+    """A failed #1 marker check skips DEFAULT_TASK for that poll
+    without blocking numbered work."""
+    config = make_config(config_mod)
+    ledger = make_ledger(ledger_mod, tmp_path)
+    queued = [issue(1, "Next job", "do it")]
+    monkeypatch.setattr(main_mod, "default_task_done", mock.Mock(side_effect=RuntimeError("gh down")))
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
+    assert main_mod.next_task(config, ledger) == "Next job\n\ndo it"
+
+
+def test_batch_dedups_identical_text(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+    """Deduplication is within a single batch only: two open issues
+    with identical text start once per poll, never twice."""
+    config = make_config(config_mod)
+    ledger = make_ledger(ledger_mod, tmp_path)
+    queued = [issue(1, "Same"), issue(2, "Same"), issue(3, "Other")]
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
+    batch = main_mod._poll_tasks(config, ledger, limit=2)
+    assert [row["number"] for row in batch] == [1, 3]
 
 
 # --- config: project endpoint required ---
@@ -281,8 +288,8 @@ def test_changes_requested_sign_off_records_stalled(main_mod, config_mod, ledger
     )
     stalled = mock.Mock(return_value="https://example/2")
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
-    done = mock.Mock()
-    monkeypatch.setattr(main_mod, "report_done", done)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
@@ -290,7 +297,7 @@ def test_changes_requested_sign_off_records_stalled(main_mod, config_mod, ledger
     stalled.assert_called_once()
     assert stalled.call_args.kwargs["reason"] == "review"
     assert "fix the test" in stalled.call_args.args[2]
-    done.assert_not_called()
+    comment.assert_not_called()
 
 
 def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -318,7 +325,8 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
 
     monkeypatch.setattr(main_mod, "run_task", _run)
     monkeypatch.setattr(main_mod, "report_stalled", mock.Mock())
-    monkeypatch.setattr(main_mod, "report_done", lambda *a, **k: "https://example/1")
+    comment = mock.Mock(return_value="https://example/issues/7#issuecomment-1")
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=7) == 0
     ensure.assert_called_once_with("crew/task-7", path)
     assert seen == [
@@ -329,6 +337,13 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
     started = [e for e in ledger.entries() if e["event"] == "task_started"][0]
     assert started["task"] == "do the thing"
     assert started["branch"] == "crew/task-7"
+    # The run settles on its own issue: the full done note as a
+    # comment first, then a bare close — no new issue is opened.
+    note = comment.call_args.args[2]
+    assert "PR: https://github.com/warni001/agent-crew/pull/1" in note
+    assert f"Head SHA: `{HEAD}`" in note
+    assert "approved" in note.lower()
+    main_mod.close_task_issue.assert_called_once_with(config.repo, 7)
 
 
 @pytest.mark.parametrize("error", ["git fetch failed", "workspace still dirty on main:\n D infra/main.bicep"])
@@ -375,9 +390,9 @@ def test_unreadable_sign_off_ledger_stalls(
         main_mod, "run_task", _run_task_recording_sign_off(ledger_mod, path, ["output"]),
     )
     stalled = mock.Mock()
-    done = mock.Mock()
+    comment = mock.Mock()
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
-    monkeypatch.setattr(main_mod, "report_done", done)
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
 
     assert main_mod.run_one_task(config, ledger, "task") == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
@@ -386,7 +401,7 @@ def test_unreadable_sign_off_ledger_stalls(
     stalled.assert_called_once()
     assert stalled.call_args.kwargs["reason"] == "review_unavailable"
     assert "unknown (sign-off ledger unreadable)" in stalled.call_args.args[2]
-    done.assert_not_called()
+    comment.assert_not_called()
 
 
 def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -411,7 +426,6 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     monkeypatch.setattr(main_mod, "run_task", _run)
     stalled = mock.Mock(return_value="https://example/2")
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
-    monkeypatch.setattr(main_mod, "report_done", lambda *a, **k: "https://example/1")
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert [e["event"] for e in task_events] == ["task_started", "task_finished"]
@@ -429,14 +443,14 @@ def test_no_sign_off_records_stalled(main_mod, config_mod, ledger_mod, tmp_path,
     monkeypatch.setattr(main_mod, "run_task", mock.AsyncMock(return_value=["done"]))
     stalled = mock.Mock(return_value="https://example/2")
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
-    done = mock.Mock()
-    monkeypatch.setattr(main_mod, "report_done", done)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
     assert task_events[1]["reason"] == "no_review"
     assert stalled.call_args.kwargs["reason"] == "no_review"
-    done.assert_not_called()
+    comment.assert_not_called()
 
 
 def test_builder_no_action_stalls(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -473,14 +487,14 @@ def test_builder_no_action_stalls(main_mod, config_mod, ledger_mod, tmp_path, mo
     )
     stalled = mock.Mock(return_value="https://example/2")
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
-    done = mock.Mock()
-    monkeypatch.setattr(main_mod, "report_done", done)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
     assert task_events[1]["reason"] == "builder_no_action"
     assert stalled.call_args.kwargs["reason"] == "builder_no_action"
-    done.assert_not_called()
+    comment.assert_not_called()
 
 
 def test_approved_sign_off_finishes(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -493,7 +507,6 @@ def test_approved_sign_off_finishes(main_mod, config_mod, ledger_mod, tmp_path, 
         main_mod, "run_task",
         _run_task_recording_sign_off(ledger_mod, path, ["merged PR #1"]),
     )
-    monkeypatch.setattr(main_mod, "report_done", lambda *a, **k: "https://example/1")
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert [e["event"] for e in task_events] == ["task_started", "task_finished"]
@@ -511,7 +524,6 @@ def test_stale_sign_off_before_run_is_ignored(main_mod, config_mod, ledger_mod, 
         main_mod, "run_task",
         _run_task_recording_sign_off(ledger_mod, path, ["merged PR #4"]),
     )
-    monkeypatch.setattr(main_mod, "report_done", lambda *a, **k: "https://example/1")
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
 
 
@@ -531,7 +543,6 @@ def test_ledger_failure_does_not_kill_run(main_mod, config_mod, ledger_mod, tmp_
         main_mod, "run_task",
         _run_task_recording_sign_off(ledger_mod, path, ["done"]),
     )
-    monkeypatch.setattr(main_mod, "report_done", lambda *a, **k: "https://example/1")
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     run_task = main_mod.run_task
     run_task.assert_awaited_once()
@@ -546,7 +557,6 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     monkeypatch.setenv("CREW_LEDGER_PATH", path)
     monkeypatch.delenv("CREW_LEDGER_TABLE_URL", raising=False)
     monkeypatch.delenv("CONTAINER_APP_NAME", raising=False)
-    done = mock.Mock(return_value="https://example/1")
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     # One-shot runs have no issue number: the branch is the task hash.
     monkeypatch.setattr(
@@ -554,9 +564,13 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     )
     run_task = _run_task_recording_sign_off(ledger_mod, path, ["done"])
     monkeypatch.setattr(main_mod, "run_task", run_task)
-    monkeypatch.setattr(main_mod, "report_done", done)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.main(["do the thing"]) == 0
-    done.assert_called_once()
+    # A one-shot run settles without touching any issue: no done
+    # note, no close, no new issue.
+    comment.assert_not_called()
+    main_mod.close_task_issue.assert_not_called()
     task_events = [e["event"] for e in ledger_mod.Ledger(path).entries() if e["event"].startswith("task_")]
     assert task_events == ["task_started", "task_finished"]
     run_task.assert_awaited_once()
@@ -569,14 +583,14 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
 
 
 def _stall_mocks(main_mod, monkeypatch):
-    """Mock the three feedback calls a stall makes; return them."""
+    """Mock the feedback calls a stall makes; return them."""
     stalled = mock.Mock(return_value="https://example/stalled")
     close = mock.Mock()
     tag = mock.Mock()
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
     monkeypatch.setattr(main_mod, "close_task_issue", close)
     monkeypatch.setattr(main_mod, "tag_task_stalled", tag)
-    monkeypatch.setattr(main_mod, "report_done", mock.Mock())
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", mock.Mock())
     return stalled, close, tag
 
 
@@ -587,12 +601,15 @@ def test_stalled_run_closes_and_tags_original_issue(main_mod, config_mod, ledger
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     monkeypatch.setattr(main_mod, "run_task", mock.AsyncMock(return_value=["done"]))
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
+    # The stall-fix proposal is not under test here; the real path
+    # is covered by test_stall_fix_handoff.
+    monkeypatch.setattr(main_mod, "stall_fix_source", lambda *a, **k: None)
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=42) == 1
     stalled.assert_called_once()
     summary = stalled.call_args.args[2]
     close.assert_called_once_with(config.repo, 42, f"Stalled: no_review\n\n{summary}", not_planned=True)
     tag.assert_called_once_with("warni001/agent-crew", 42)
-    main_mod.report_done.assert_not_called()
+    main_mod.comment_on_task_issue.assert_not_called()
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -632,20 +649,23 @@ def test_rejection_requeues_original_issue(
 
     monkeypatch.setattr(main_mod, "run_task", run)
     monkeypatch.setattr(main_mod, "requeue_task_issue", requeue)
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
     first = main_mod.next_task_issue(config, ledger)
     assert main_mod.run_one_task(config, ledger, first["task"], first["number"]) == 1
     assert [row["event"] for row in ledger.entries()][-2:] == ["task_rework", "spend"]
-    for feedback in (stalled, close, tag, main_mod.report_done):
+    for feedback in (stalled, close, tag, main_mod.comment_on_task_issue):
         feedback.assert_not_called()
 
     retry = main_mod.next_task_issue(config, ledger)
     assert retry["number"] == first["number"] == 42
     assert "fix the test" in retry["task"]
     assert main_mod.run_one_task(config, ledger, retry["task"], retry["number"]) == 0
-    close.assert_called_once_with(config.repo, 42, "Done: the task finished.")
+    note = main_mod.comment_on_task_issue.call_args.args[2]
+    assert "PR: https://github.com/warni001/agent-crew/pull/7" in note
+    assert f"Head SHA: `{'b' * 40}`" in note
+    close.assert_called_once_with(config.repo, 42)
     assert [row["branch"] for row in ledger.entries() if row["event"] == "task_started"] == [
         "crew/task-42", "crew/task-42",
     ]
@@ -681,7 +701,7 @@ def test_review_unavailable_stall_closes_source_issue_once(
         config.repo, 42, f"Stalled: review_unavailable\n\n{summary}", not_planned=True,
     )
     tag.assert_called_once_with(config.repo, 42)
-    main_mod.report_done.assert_not_called()
+    main_mod.comment_on_task_issue.assert_not_called()
 
 
 def test_stalled_run_without_issue_number_skips_marking(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -722,14 +742,19 @@ def test_done_or_failed_run_closes_only_source_issue(
     assert [e["event"] for e in ledger.entries()][-2:] == [event, "spend"]
     if issue_number is None:
         close.assert_not_called()
-    else:
+        main_mod.comment_on_task_issue.assert_not_called()
+    elif failed:
         close.assert_called_once_with(
-            config.repo, issue_number, comment, **({"not_planned": True} if failed else {}),
+            config.repo, issue_number, comment, not_planned=True,
         )
-    if failed:
-        main_mod.report_done.assert_not_called()
+        main_mod.comment_on_task_issue.assert_not_called()
     else:
-        main_mod.report_done.assert_called_once()
+        # The done note lands as a comment first, then a bare close.
+        note = main_mod.comment_on_task_issue.call_args.args[2]
+        assert "PR: https://github.com/warni001/agent-crew/pull/1" in note
+        assert f"Head SHA: `{HEAD}`" in note
+        assert "approved" in note.lower()
+        close.assert_called_once_with(config.repo, issue_number)
     stalled.assert_not_called()
     tag.assert_not_called()
 
@@ -757,9 +782,8 @@ def test_stall_tolerates_close_and_label_failure(main_mod, config_mod, ledger_mo
 def test_next_task_issue_returns_number(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
     queued = [issue(1, "Old job"), issue(2, "New job")]
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: queued)
     picked = main_mod.next_task_issue(config, ledger)
     assert picked == {"task": "Old job", "number": 1}
@@ -768,7 +792,7 @@ def test_next_task_issue_returns_number(main_mod, config_mod, ledger_mod, tmp_pa
 def test_next_task_issue_default_task_has_no_number(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: False)
     picked = main_mod.next_task_issue(config, ledger)
     assert picked == {"task": main_mod.DEFAULT_TASK, "number": None}
 
@@ -782,14 +806,13 @@ def test_main_limits_task_starts_per_poll(
     main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, cap, stop_after_first, expected,
 ):
     ledger = make_ledger(ledger_mod, tmp_path)
-    ledger.record("task_finished", task=main_mod.DEFAULT_TASK)
     monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", PROJECT_ENDPOINT)
     if cap is None:
         monkeypatch.delenv("CREW_MAX_TASKS_PER_POLL", raising=False)
     else:
         monkeypatch.setenv("CREW_MAX_TASKS_PER_POLL", cap)
     monkeypatch.setattr(main_mod, "build_ledger", lambda config: ledger)
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     queued = [issue(1, "Oldest"), issue(2, "Oldest"), issue(3, "Next"), issue(4, "Later")]
     listing = mock.Mock(return_value=queued)
     monkeypatch.setattr(main_mod, "list_task_issues", listing)
@@ -799,6 +822,9 @@ def test_main_limits_task_starts_per_poll(
     def run(config, ledger, task, *, issue_number):
         started.append(issue_number)
         ledger.record("task_failed", task=task)
+        # The real run closes the issue at settlement; list_task_issues
+        # returns only open issues, so the run leaves the queue.
+        queued.remove(next(row for row in queued if row["number"] == issue_number))
         return 1
 
     def stop(*args):
@@ -812,7 +838,9 @@ def test_main_limits_task_starts_per_poll(
     listing.assert_called_once()
     assert bool(slept) is not stop_after_first
     next_issue = main_mod.next_task_issue(make_config(config_mod), ledger)
-    assert next_issue["number"] == (4 if expected == [1, 3] else 3)
+    # The duplicate-text issue can run on a later poll: only the
+    # within-batch dedup holds, so #2 ("Oldest") is next.
+    assert next_issue["number"] == 2
 
 
 @pytest.mark.parametrize("verdict", ["approved", "changes_requested"])
@@ -855,9 +883,12 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     monkeypatch.setattr(main_mod, "build_roles", mock.Mock())
     monkeypatch.setattr(main_mod, "requeue_task_issue", requeue := mock.Mock())
     _stall_mocks(main_mod, monkeypatch)
+    # The stall-fix proposal is not under test here; the real path
+    # is covered by test_stall_fix_handoff.
+    monkeypatch.setattr(main_mod, "stall_fix_source", lambda *a, **k: None)
     assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
     requeue.assert_not_called()
-    main_mod.report_done.assert_not_called()
+    main_mod.comment_on_task_issue.assert_not_called()
     assert ledger.entries()[-2]["event"] == (
         "task_stalled" if verdict == "approved" else "task_failed"
     )
@@ -943,7 +974,7 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
     monkeypatch.setattr(feedback_mod, "comment_on_task_issue", comment)
     monkeypatch.setattr(main_mod, "reconcile_blocked_tasks", feedback_mod.reconcile_blocked_tasks)
     monkeypatch.setattr(main_mod, "task_issue_runnable", feedback_mod.task_issue_runnable)
-    monkeypatch.setattr(main_mod, "list_done_tasks", lambda repo: set())
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
     return config, ledger, source, blocker, report, foreign, settings, comments
 
 

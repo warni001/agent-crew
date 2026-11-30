@@ -265,8 +265,16 @@ def task_runner(tmp_path, monkeypatch):
     main = require_crew("__main__")
     ledger = main.Ledger(tmp_path / "ledger.jsonl")
     monkeypatch.setattr(main, "ensure_task_branch", lambda branch, ledger_path: branch)
-    monkeypatch.setattr(main, "report_done", Mock(return_value="https://example/done"))
+    # Settlement is a no-op for these one-shot runs; record the calls
+    # so the tests can tell a done settle from a stall settle.
+    monkeypatch.setattr(main, "_settle_task_issue", Mock(return_value=False))
     return main, ledger
+
+
+def _done_settles(main):
+    """_settle_task_issue calls that settled a run as done (not stalled/failed)."""
+    return [c for c in main._settle_task_issue.call_args_list
+            if not c.kwargs.get("stalled") and not c.kwargs.get("failed")]
 
 
 def _approve_attempt(review, ledger, monkeypatch):
@@ -331,10 +339,12 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
         _approve_attempt(review, ledger, monkeypatch)
         return ["done"]
 
-    main.report_done.assert_not_called()
+    assert _done_settles(main) == []
     monkeypatch.setattr(main, "run_task", next_workflow)
     assert main.run_one_task(config, ledger, "next task") == 0
-    main.report_done.assert_called_once()
+    [done] = _done_settles(main)
+    assert f"PR: https://github.com/{main.CrewConfig.repo}/pull/1" in done.args[2]
+    assert f"Head SHA: `{'a' * 40}`" in done.args[2]
     assert ledger.entries()[-1]["usd"] == pytest.approx(total + 1)
 
 
@@ -365,10 +375,12 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
         _approve_attempt(review, ledger, monkeypatch)
         return ["done"]
 
-    main.report_done.assert_not_called()
+    assert _done_settles(main) == []
     monkeypatch.setattr(main, "run_task", next_workflow)
     assert main.run_one_task(config, ledger, "next task") == 0
-    main.report_done.assert_called_once()
+    [done] = _done_settles(main)
+    assert f"PR: https://github.com/{main.CrewConfig.repo}/pull/1" in done.args[2]
+    assert f"Head SHA: `{'a' * 40}`" in done.args[2]
 
 
 def test_task_deadline_bounds_branch_subprocess(task_runner, monkeypatch, spend_mod):

@@ -51,10 +51,13 @@ without sign-off.
 - The crew never blocks waiting for a human. If something needs a
   human decision, open an issue describing the question and keep
   working on the next step.
-- When a task finishes, post a **"done"** issue: title names the
-  task and says done, body carries the summary and the PR link,
-  labels include `done`. Example payload shape is pinned by
-  `tests/test_feedback.py` (`done_issue_payload`).
+- When a task finishes, settle it on its own issue: post the full
+  done note — run summary, PR link, review verdict, head SHA — as
+  the final comment and close the issue. No new issue is opened.
+  DEFAULT_TASK has no issue to close, so its done note lives as a
+  comment on #1 with the stable `<!-- crew-done: default-task -->`
+  marker, checked once per poll. The ledger is an audit trail, not
+  the work: never ask it whether work is done.
 - The repo (GitHub issues) is the source of truth and the feedback
   channel. New questions surface there; the crew never waits on a
   reply.
@@ -82,7 +85,8 @@ all. The flow is:
    digest. The image for a commit is
    `crew.tools.image_for_commit(<sha>)`. A deploy restarts the
    container, so an in-flight task restarts — finished work is never
-   re-run (the "[crew] Done:" issue guard). The manual fallback, if
+   re-run (a closed task issue is done; DEFAULT_TASK is guarded by
+   its done note on #1). The manual fallback, if
    the deploy job ever needs bypassing, is:
 
    ```bash
@@ -109,8 +113,8 @@ bicep, never by the runtime: on startup you probe the table and
 refuse to run if you cannot read it, and a Table failure while
 running is loud — the loop stops instead of silently falling back
 to a local file. The local `crew-ledger.jsonl` file exists only for
-offline tests and development. Spend and settled-task reads are
-indexed queries, not a full download. On SIGTERM you checkpoint
+offline tests and development. Spend reads are indexed queries,
+not a full download. On SIGTERM you checkpoint
 spend, drain the writer queue, and exit cleanly.
 
 ### Ledger cutover (blob → Table) — done Nov 30, 2026
@@ -433,11 +437,15 @@ matching stall report. Keep the `crew-unblock` markers in the body: they
 record the two automatic retries allowed per issue across restarts. If
 a blocker closed without landing or the retries are used up, the crew
 leaves the task stalled and adds a human-action note to the matching
-report. Only reports owned by `CREW_GITHUB_USER_ID` are updated or closed.
+report. Only reports owned by the crew account are updated or closed.
+The crew resolves its account id from `CREW_GITHUB_USER_ID`, falling
+back to the authenticated token's account when the variable is unset.
 
 ### Stall fixes
 
-With `CREW_GITHUB_USER_ID` configured for the crew account, an eligible
+The crew resolves its account id from `CREW_GITHUB_USER_ID`,
+falling back to the authenticated token's account when the variable
+is unset. With that identity, an eligible
 stall can get one tool-free diagnostic turn. If the evidence identifies a
 concrete crew-loop fix, the crew opens an **unlabelled** `[ship]` issue and
 links it from the still-stalled source. Add `crew-task` to authorize the
@@ -460,10 +468,10 @@ missing or mismatched committed PR stalls as `builder_no_pr` before review.
 
 Only the latest fresh verdict for the verified branch, PR, head SHA and
 source issue can settle the task. The workflow snapshots the ledger before
-review and checks the PR again at settlement. A matching approval can
-report Done; a matching rejection re-queues the original issue (one-shot
-runs stall instead). Missing or unverifiable review stalls without a Done
-report. After a ship repair, the same PR must have a new verified commit
+review and checks the PR again at settlement. A matching approval
+settles the task on its own issue; a matching rejection re-queues the
+original issue (one-shot runs stall instead). Missing or unverifiable
+review stalls without settling. After a ship repair, the same PR must have a new verified commit
 and a new review. The reviewer does not update the task issue directly.
 
 ## Orchestration (sequential — verified against agent-framework 1.26.0)
@@ -516,9 +524,11 @@ in the same PR.
 - `crew.gates.REVIEWER_ROLE = "reviewer"`;
   `crew.gates.can_merge(reviews) -> bool` — true only with a
   reviewer approval.
-- `crew.feedback.done_issue_payload(task_id, summary, pr_url=None)
-  -> dict` with `title` (task + "done"), `body` (summary, PR link),
-  `labels` (includes `"done"`).
+- `crew.feedback.default_task_done(repo) -> bool` — true when #1
+  carries a crew-authored DEFAULT_TASK completion note;
+  `crew.feedback.post_default_task_done(repo, note) -> str` posts
+  it. A finished task settles on its own issue (full done note as
+  the final comment, then close); no new issue is opened.
 - `crew.tools.ALLOWED_REPOS = frozenset({"warni001/agent-crew"})`,
   `crew.tools.GHCR_IMAGE = "ghcr.io/warni001/agent-crew:latest"`,
   `crew.tools.assert_repo_allowed(repo)` raising `ValueError`.

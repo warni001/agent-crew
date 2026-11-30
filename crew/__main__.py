@@ -27,12 +27,13 @@ from .config import CrewConfig
 from .credit import stop_reason
 from .feedback import (
     close_task_issue,
+    comment_on_task_issue,
+    default_task_done,
     file_stall_fix,
-    list_done_tasks,
     list_task_issues,
+    post_default_task_done,
     reconcile_blocked_tasks,
     requeue_task_issue,
-    report_done,
     report_stalled,
     stall_fix_source,
     tag_task_stalled,
@@ -78,19 +79,27 @@ def setup_logging() -> None:
 
 
 def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
-    """Snapshot up to limit distinct eligible tasks, oldest issue first after self-build."""
+    """Snapshot up to limit distinct eligible tasks, oldest issue first after self-build.
+
+    GitHub state selects the work, not audit history: numbered work
+    comes only from open `crew-task` issues, so a closed issue is done
+    and needs no settled read. Only DEFAULT_TASK needs a marker — its
+    done note on #1, checked once per poll. A lookup failure skips
+    DEFAULT_TASK for that poll without blocking numbered work.
+    Deduplication is within this batch only: a later open issue with
+    identical text can still run.
+    """
     log = logging.getLogger("crew")
-    done = ledger.settled_tasks()
-    try:
-        done |= list_done_tasks(config.repo)
-    except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
-        log.warning("could not list done issues: %s", exc)
     batch = []
-    if DEFAULT_TASK not in done:
-        batch.append({"task": DEFAULT_TASK, "number": None})
-        done.add(DEFAULT_TASK)
-        if len(batch) == limit:
-            return batch
+    seen = set()
+    try:
+        if not default_task_done(config.repo):
+            batch.append({"task": DEFAULT_TASK, "number": None})
+            seen.add(DEFAULT_TASK)
+            if len(batch) == limit:
+                return batch
+    except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
+        log.warning("could not check #1 for the default-task marker: %s", exc)
     try:
         reconcile_blocked_tasks(config.repo)
     except Exception as exc:  # noqa: BLE001 - reconcile again next poll
@@ -102,7 +111,7 @@ def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
         return batch
     for issue in issues:
         task = issue["task"]
-        if task not in done:
+        if task not in seen:
             try:
                 if not task_issue_runnable(config.repo, issue["number"], task):
                     continue
@@ -110,7 +119,7 @@ def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
                 log.warning("could not check task #%s: %s", issue["number"], exc)
                 continue
             batch.append({"task": task, "number": issue["number"]})
-            done.add(task)
+            seen.add(task)
             if len(batch) == limit:
                 break
     return batch
@@ -124,10 +133,10 @@ def next_task_issue(config: CrewConfig, ledger: Ledger) -> dict | None:
 def next_task(config: CrewConfig, ledger: Ledger) -> str | None:
     """Pick the next task, or None when there is nothing to do.
 
-    First run: the default self-build task, unless it is already done.
-    After that: the oldest open `crew-task` issue whose task is not
-    finished, failed, stalled, or already covered by a "[crew] Done:"
-    issue. A GitHub failure warns and returns None (sleep and retry)
+    First run: the default self-build task, unless its done note
+    stands on #1. After that: the oldest open `crew-task` issue that
+    is runnable. A closed issue is done and is never re-read for
+    work. A GitHub failure warns and returns None (sleep and retry)
     instead of crashing the loop.
     """
     picked = next_task_issue(config, ledger)
@@ -162,13 +171,45 @@ def _record_spend(ledger: Ledger) -> None:
 
 
 def _settle_task_issue(
-    config: CrewConfig, issue_number: int | None, comment: str, *, stalled: bool = False,
-    failed: bool = False,
+    config: CrewConfig, issue_number: int | None, comment: str, *, task: str | None = None,
+    stalled: bool = False, failed: bool = False,
 ) -> bool:
-    """Close the original issue and, for stalls, tag it independently."""
-    if issue_number is None:
-        return False
+    """Settle a run on its source issue, or on #1 for DEFAULT_TASK.
+
+    Done: post the full note as a comment first, then close — the
+    comment lands even when GitHub already closed the issue through
+    a linked PR (`gh issue close` succeeds on an already-closed
+    issue). DEFAULT_TASK has no issue to close: its note goes on #1
+    with the stable marker and #1 stays open. Any other issue-less
+    run logs and audits without touching an issue. Stalled and
+    failed runs keep the single close-with-comment call.
+    """
     log = logging.getLogger("crew")
+    if issue_number is None:
+        if not stalled and not failed and task == DEFAULT_TASK:
+            try:
+                post_default_task_done(config.repo, comment)
+            except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
+                log.warning("could not post default-task note on #1: %s", exc)
+                return False
+            log.info("posted default-task done note on #1")
+            return True
+        if not stalled and not failed:
+            log.info("one-shot run finished; no issue to settle")
+        return False
+    if not stalled and not failed:
+        try:
+            comment_on_task_issue(config.repo, issue_number, comment)
+        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
+            log.warning("could not comment on task issue #%s: %s", issue_number, exc)
+            return False
+        try:
+            close_task_issue(config.repo, issue_number)
+        except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
+            log.warning("could not close task issue #%s: %s", issue_number, exc)
+            return False
+        log.info("closed task issue #%s", issue_number)
+        return True
     closed = False
     try:
         close_task_issue(
@@ -328,7 +369,7 @@ def _run_one_task(
         comment = f"Failed: {exc}." if fields else "Failed: the run raised an exception."
         if branch is None and not fields:
             comment = f"Failed to prepare the task workspace:\n\n{exc}"
-        _settle_task_issue(config, issue_number, comment, failed=True)
+        _settle_task_issue(config, issue_number, comment, task=task, failed=True)
         return 1
 
     if stall is None:
@@ -353,20 +394,19 @@ def _run_one_task(
             log.info("stalled issue posted: %s", url)
         except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
             print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        if _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}", stalled=True):
+        if _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}",
+                              task=task, stalled=True):
             _propose_stall_fix(config, ledger, task, issue_number, reason, summary)
         return 1
     _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"], acknowledge=True,
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs])
     log.info("task finished:\n%s", summary)
-    try:
-        url = report_done(config.repo, task, summary,
-                          pr_url=f"https://github.com/{config.repo}/pull/{latest['pr_number']}",
-                          issue_number=issue_number)
-        log.info("done issue posted: %s", url)
-    except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
-        print(f"warning: could not post done issue: {exc}", file=sys.stderr)
-    _settle_task_issue(config, issue_number, "Done: the task finished.")
+    note = (
+        f"{summary}\n\n"
+        f"PR: https://github.com/{config.repo}/pull/{latest['pr_number']}\n"
+        f"Head SHA: `{latest['head_sha']}`"
+    )
+    _settle_task_issue(config, issue_number, note, task=task)
     return 0
 
 

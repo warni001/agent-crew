@@ -52,9 +52,10 @@ def test_import_repeats_and_indexes_preserve_append_order(tmp_path):
     ledger = TableLedger(URL, client=client)
     assert ledger.import_jsonl(path) == ledger.import_jsonl(path) == data
     assert ledger.spend_entries() == [data[2]]
-    assert ledger.settled_tasks() == {'done'}
     assert ledger.sign_offs(8) == [data[3]]
-    assert client.partitions[-3:] == ['spend', 'settled', 'review-8']
+    # The settled read is gone: only spend and review partitions are
+    # queried during the import verification now.
+    assert client.partitions[-3:] == ['spend', 'spend', 'review-8']
     ledger.record_lesson(repo, 'example', 'Correction', 'Reason')
     reopened = TableLedger(URL, client=client)
     assert reopened.active_lessons(repo)[0]['correction'] == 'Correction'

@@ -271,8 +271,8 @@ GHCR push never uses the crew token. The flow is:
    string mints no new revision, and a `:latest` pull can resolve to
    a stale cached manifest. A sha tag can only ever point at one
    digest. A deploy restarts the container, so an in-flight task
-   restarts — finished work is never re-run (the "[crew] Done:"
-   issue guard). The manual fallback, if the deploy job ever needs
+   restarts — finished work is never re-run (a closed task issue is
+   done; DEFAULT_TASK is guarded by its done note on #1). The manual fallback, if the deploy job ever needs
    bypassing, is:
 
    ```bash

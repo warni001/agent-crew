@@ -1,8 +1,10 @@
 """Feedback channel: GitHub issues in the crew repo.
 
 The crew reports progress and asks questions via issues and never blocks
-waiting for an answer. When a task finishes, `report_done` posts a
-"done" issue update.
+waiting for an answer. When a task finishes, it settles on its own
+issue: the full done note goes as the final comment and the issue
+closes. No new issue is opened. DEFAULT_TASK has no issue to close,
+so its done note lives as a comment on #1 with a stable marker.
 """
 
 from __future__ import annotations
@@ -26,9 +28,6 @@ TASK_LABEL = "crew-task"
 STALLED_LABEL = "stalled"
 STALLED_LABEL_DESCRIPTION = "Task stalled; see the crew's comment for the reason"
 STALLED_LABEL_COLOR = "d73a4a"
-
-# Prefix of the title of a "done" issue posted by report_done().
-DONE_TITLE_PREFIX = "[crew] Done: "
 
 # Prefix of the title of a "stalled" issue posted by report_stalled().
 # A stalled task is NOT done: the run hit the round/reset cap, so the
@@ -120,16 +119,56 @@ def comment_on_task_issue(repo: str, issue_number: int, body: str) -> str:
 
 
 def close_task_issue(
-    repo: str, issue_number: int, comment: str, *, not_planned: bool = False
+    repo: str, issue_number: int, comment: str | None = None, *, not_planned: bool = False
 ) -> str:
-    """Close the original task issue with an outcome comment."""
+    """Close the original task issue, with an outcome comment when given.
+
+    The comment is optional because the done note is posted separately
+    first: `gh issue close` succeeds on an already-closed issue, so a
+    separate comment is the only way the note lands when GitHub already
+    closed the issue through a linked PR.
+    """
     _check_repo(repo)
     if type(issue_number) is not int or issue_number < 1:
         raise ValueError("issue number must be a positive integer")
-    args = ["issue", "close", str(issue_number), "--comment", comment]
+    args = ["issue", "close", str(issue_number)]
+    if comment is not None:
+        args += ["--comment", comment]
     if not_planned:
         args += ["--reason", "not planned"]
     return _gh(repo, args)
+
+
+# Stable first line of the completion note for DEFAULT_TASK, posted as a
+# comment on #1. #1 has no issue to close, so this comment is the only
+# durable marker that the self-build finished.
+DEFAULT_TASK_MARKER = "<!-- crew-done: default-task -->"
+
+
+def default_task_done(repo: str) -> bool:
+    """True when #1 carries a crew-authored DEFAULT_TASK completion note.
+
+    Raises when the crew account cannot be verified or the lookup
+    fails: the caller warns and skips DEFAULT_TASK for that poll
+    rather than re-running the self-build on an unverified read.
+    """
+    crew_id = _crew_user_id()
+    if not crew_id:
+        raise RuntimeError("cannot verify the crew account for the #1 marker check")
+    pages = _issue_api(repo, "/1/comments?per_page=100", paginate=True)
+    return any(
+        _by_crew(comment, crew_id)
+        and (comment.get("body") or "").split("\n", 1)[0].strip() == DEFAULT_TASK_MARKER
+        for page in pages for comment in page
+    )
+
+
+def post_default_task_done(repo: str, note: str) -> str:
+    """Post the DEFAULT_TASK completion note on #1. Returns the comment URL.
+
+    #1 stays open: the marker is a comment, not a close.
+    """
+    return comment_on_task_issue(repo, 1, f"{DEFAULT_TASK_MARKER}\n\n{note}")
 
 
 def requeue_task_issue(repo: str, issue_number: int, sign_off: dict) -> str:
@@ -248,28 +287,6 @@ def list_task_issues(repo: str) -> list[dict]:
     return out
 
 
-def list_done_tasks(repo: str) -> set[str]:
-    """Task strings that already have an open "[crew] Done:" issue.
-
-    The ledger lives in the container's filesystem and does not survive
-    a replica restart, so the done issues on GitHub are the durable
-    record of what is finished. The caller strips the title prefix to
-    recover the task string.
-    """
-    _check_repo(repo)
-    rows = _gh_json(
-        repo,
-        ["issue", "list", "--state", "open", "--search", DONE_TITLE_PREFIX,
-         "--limit", "50", "--json", "title"],
-    )
-    done = set()
-    for row in rows:
-        title = row.get("title", "")
-        if title.startswith(DONE_TITLE_PREFIX):
-            done.add(title[len(DONE_TITLE_PREFIX):])
-    return done
-
-
 def open_issue(repo: str, title: str, body: str) -> str:
     """Open an issue. Returns the issue URL."""
     _check_repo(repo)
@@ -295,35 +312,32 @@ def ask_question(repo: str, question: str, context: str = "") -> str:
     return open_issue(repo, f"[crew] Question: {question[:80]}", body)
 
 
-def done_issue_payload(task: str, summary: str, pr_url: str = "") -> dict:
-    """Pure payload for a "done" issue: title, body, labels. No gh call."""
-    if not task:
-        raise ValueError("task must not be empty")
-    if not summary:
-        raise ValueError("summary must not be empty")
-    lines = [f"Task finished: {task}", "", summary]
-    if pr_url:
-        lines += ["", f"PR: {pr_url}"]
-    return {
-        "title": _issue_title(DONE_TITLE_PREFIX, task),
-        "body": "\n".join(lines),
-        "labels": ["done"],
-    }
-
-
+_REPORT_MARKER = "<!-- crew-settlement: "
 _REPORT_MARKER = "<!-- crew-settlement: "
 _REPORT_BODY_PREFIXES = {
-    DONE_TITLE_PREFIX: "Task finished: ",
     STALLED_TITLE_PREFIX: "Task stalled: ",
 }
 
 
+def _authenticated_user_id() -> int:
+    """GitHub user id for the token `gh` authenticates with. 0 when unknown."""
+    try:
+        return int(json.loads(_run(["gh", "api", "user", "--jq", ".id"], raw_stdout=True)))
+    except (RuntimeError, OSError, ValueError, TypeError):
+        return 0
+
+
 def _crew_user_id() -> int:
+    configured = 0
     raw_id = os.environ.get("CREW_GITHUB_USER_ID", "").strip()
     try:
-        return int(raw_id) if raw_id.isascii() and raw_id.isdecimal() else 0
+        configured = int(raw_id) if raw_id.isascii() and raw_id.isdecimal() else 0
     except ValueError:
-        return 0
+        configured = 0
+    # The container never sets CREW_GITHUB_USER_ID (verified Nov 30,
+    # 2026): without this fallback every author-ID check reads 0 and
+    # silently matches nothing. The token's own account is the crew.
+    return configured or _authenticated_user_id()
 
 def _by_crew(row: dict, crew_id: int) -> bool:
     author = row.get("user")
@@ -637,14 +651,6 @@ def task_issue_runnable(repo: str, number: int, task: str) -> bool:
             and all(_blocker_outcome(repo, blocker) == "landed" for blocker in _native_blockers(repo, number)))
 
 
-def report_done(
-    repo: str, task: str, summary: str, pr_url: str = "", *, issue_number: int | None = None
-) -> str:
-    """Post or update the open "done" report for a task."""
-    payload = done_issue_payload(task, summary, pr_url)
-    return _post_settlement(repo, task, payload, DONE_TITLE_PREFIX, issue_number)
-
-
 def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
     """Pure payload for a "stalled" issue: title, body, labels. No gh call.
 
@@ -712,10 +718,11 @@ def report_stalled(
 
 __all__ = [
     "open_issue", "comment_issue", "comment_on_task_issue", "close_task_issue", "ensure_label",
-    "tag_task_stalled", "ask_question", "report_done",
-    "report_stalled", "done_issue_payload", "stalled_issue_payload",
+    "tag_task_stalled", "ask_question",
+    "report_stalled", "stalled_issue_payload",
     "task_text", "list_task_issues",
-    "list_done_tasks", "TASK_LABEL", "STALLED_LABEL",
+    "default_task_done", "post_default_task_done", "DEFAULT_TASK_MARKER",
+    "TASK_LABEL", "STALLED_LABEL",
     "STALLED_LABEL_DESCRIPTION", "STALLED_LABEL_COLOR",
-    "DONE_TITLE_PREFIX", "STALLED_TITLE_PREFIX",
+    "STALLED_TITLE_PREFIX",
 ]
