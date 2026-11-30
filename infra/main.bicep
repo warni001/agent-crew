@@ -60,7 +60,7 @@ param deployModels bool = true
 @description('Data Zone Standard capacity (thousands of TPM) for the gpt-5.4-mini deployment.')
 param gptMiniCapacity int = 10
 
-@description('Global Standard capacity (thousands of TPM) for the gpt-6.2-sol deployment. The bicepparam default is the live capacity (250, raised by CLI Nov 28).')
+@description('Global Standard capacity (thousands of TPM) for the gpt-6.2-sol deployment. The bicepparam default is the live capacity (500, raised by CLI Nov 28).')
 param gptSolCapacity int = 10
 
 @description('Global Standard capacity (thousands of TPM) for the Sonnet deployment.')
