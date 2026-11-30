@@ -45,10 +45,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+
+# The workflow runs this as `python3 scripts/rollback_watch.py`, which puts
+# scripts/ — not the repo root — on sys.path, so the `from crew.ledger
+# import ...` in open_table fails with ModuleNotFoundError in the runner
+# (Nov 30: the deploy job failed on the #181 and #182 merges). Add the
+# repo root so the script works wherever it is run from.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend"})
 SETTLED_EVENTS = frozenset({"task_finished", "task_failed", "task_stalled"})
