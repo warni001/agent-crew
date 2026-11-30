@@ -480,11 +480,33 @@ def read_pr(repo: str, pr_number: int) -> str:
     return result
 
 
+def _require_pr_footer(body: str) -> None:
+    """Refuse a PR body that does not end with the Ponytail footer.
+
+    The description must end with the skipped/not-checked/risk note
+    (ponytail.md): the last three non-empty lines start with
+    "Skipped:", "Not checked:", "Risk:" in that order. A missing footer
+    used to reach the reviewer as a changes_requested; catching it here
+    lets the builder add it and retry instead of stalling the PR.
+    """
+    lines = [line.strip() for line in body.strip().splitlines() if line.strip()]
+    tail = lines[-3:]
+    expected = ("Skipped:", "Not checked:", "Risk:")
+    if len(tail) < 3 or any(
+        not line.startswith(prefix) for line, prefix in zip(tail, expected)
+    ):
+        raise ValueError(
+            "PR body must end with the skipped/not-checked/risk note "
+            "(Skipped: / Not checked: / Risk:) — add it and retry"
+        )
+
+
 def open_pr(
     repo: str, title: str, body: str, head: str, base: str = "main", draft: bool = True,
 ) -> str:
     """Open a draft pull request by default. Returns the PR URL. Call only after tests pass."""
     _check_repo(repo)
+    _require_pr_footer(body)
     cmd = ["gh", "pr", "create", "--repo", repo, "--head", head,
            "--base", base, "--title", title, "--body", body]
     if draft:

@@ -65,15 +65,33 @@ def test_review_posts_then_records_sign_off(monkeypatch, review_env, verdict, fl
         assert len(calls) == (3 if verdict == "approved" else 2)
 
 
+FOOTER_BODY = (
+    "Fix details.\n\nSkipped: live deploy.\nNot checked: Azure validation.\nRisk: none to the live app."
+)
+
+
 @pytest.mark.parametrize(("kwargs", "draft"), [({}, True), ({"draft": False}, False)])
 def test_open_pr_draft_default(monkeypatch, kwargs, draft):
     url = f"https://github.com/{tools.ALLOWED_REPO}/pull/42"
     run = Mock(return_value=url)
     monkeypatch.setattr(tools, "_run", run)
-    assert tools.open_pr(tools.ALLOWED_REPO, "Title", "Body", "crew/task-42", **kwargs) == url
+    assert tools.open_pr(tools.ALLOWED_REPO, "Title", FOOTER_BODY, "crew/task-42", **kwargs) == url
     cmd = ["gh", "pr", "create", "--repo", tools.ALLOWED_REPO, "--head", "crew/task-42",
-           "--base", "main", "--title", "Title", "--body", "Body"]
+           "--base", "main", "--title", "Title", "--body", FOOTER_BODY]
     run.assert_called_once_with(cmd + (["--draft"] if draft else []))
+
+
+@pytest.mark.parametrize("body", [
+    "Body without a footer",
+    "Details.\n\nSkipped: live deploy.\nRisk: none.",
+    "Details.\n\nRisk: none.",
+])
+def test_open_pr_refuses_body_without_footer(monkeypatch, body):
+    run = Mock()
+    monkeypatch.setattr(tools, "_run", run)
+    with pytest.raises(ValueError, match="skipped/not-checked/risk"):
+        tools.open_pr(tools.ALLOWED_REPO, "Title", body, "crew/task-42")
+    run.assert_not_called()
 
 
 def test_missing_review_token_never_falls_back(monkeypatch, review_env, mock_gh):
