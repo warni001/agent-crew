@@ -40,7 +40,7 @@ def test_planner_names_existing_branch_or_states_none():
     import re
 
     # Collapse whitespace so line-wrapped prose still matches phrases.
-    text = re.sub(r"\s+", " ", roles_mod._PLANNER_INSTRUCTIONS)
+    text = re.sub(r"\s+", " ", roles_mod._role_instructions("planner"))
     assert "list_branches" in text
     assert "list_open_prs" in text
     assert "name the branch" in text
@@ -68,7 +68,7 @@ def test_builder_is_told_the_branch_is_already_created():
 
     roles_mod = require_crew("roles")
     # Collapse whitespace so line-wrapped prose still matches phrases.
-    text = re.sub(r"\s+", " ", roles_mod._BUILDER_INSTRUCTIONS)
+    text = re.sub(r"\s+", " ", roles_mod._role_instructions("builder"))
     assert "already on the task branch" in text
     assert "already created and checked out for this task" in text
     assert "git branch --show-current" in text
@@ -85,7 +85,7 @@ def test_builder_must_call_a_tool_before_refusing():
     import re
 
     roles_mod = require_crew("roles")
-    text = re.sub(r"\s+", " ", roles_mod._BUILDER_INSTRUCTIONS)
+    text = re.sub(r"\s+", " ", roles_mod._role_instructions("builder"))
     assert "Read them with read_file" in text
     assert "If any read fails, stop and name the path" in text
     assert "without first calling at least one tool" in text
@@ -257,7 +257,7 @@ def test_merger_judges_each_pr_on_its_own_sign_off():
     """A changes_requested verdict on another PR never blocks merging
     an approved one — the #36 case."""
     roles_mod = require_crew("roles")
-    text = roles_mod._MERGER_INSTRUCTIONS
+    text = roles_mod._role_instructions("merger")
     assert "Judge each PR on its own sign-off" in text
     assert "never blocks merging this one" in text
 

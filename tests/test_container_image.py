@@ -9,6 +9,10 @@ PR could ever open.
 
 from pathlib import Path
 
+import pytest
+
+from conftest import require_crew
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -26,6 +30,33 @@ def test_dockerfile_copies_whole_repo() -> None:
     dockerfile = _read("Dockerfile")
     assert "COPY . ." in dockerfile
     assert "COPY crew/" not in dockerfile
+
+
+def test_dockerfile_copies_skills_outside_writable_checkout() -> None:
+    dockerfile = _read("Dockerfile")
+    assert "WORKDIR /app\n" in dockerfile
+    assert "COPY --chown=0:0 --chmod=755 skills/ /opt/crew/skills/\n" in dockerfile
+    assert "chown -R appuser:appuser /app" in dockerfile
+    assert "USER appuser\n" in dockerfile
+
+
+def test_image_skill_takes_precedence_and_does_not_fall_back(tmp_path, monkeypatch):
+    roles = require_crew("roles")
+    assert roles._IMAGE_ASSETS == Path("/opt/crew")
+    image = tmp_path / "image"
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr(roles, "_IMAGE_ASSETS", image)
+    monkeypatch.setattr(roles, "__file__", str(checkout / "crew" / "roles.py"))
+    installed = image / "skills" / "reviewer" / "SKILL.md"
+    editable = checkout / "skills" / "reviewer" / "SKILL.md"
+    for path, text in ((installed, "Image procedure"), (editable, "Task branch procedure")):
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+    assert roles._role_instructions("reviewer").startswith("Image procedure")
+    installed.unlink()
+    with pytest.raises(FileNotFoundError) as error:
+        roles._role_instructions("reviewer")
+    assert error.value.filename == str(installed)
 
 
 def test_entrypoint_wires_git_auth() -> None:

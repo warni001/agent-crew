@@ -80,12 +80,35 @@ def test_list_repo_files_in_read_and_all_tools(tools_mod):
     assert "list_repo_files" in [t.name for t in tools_mod.ALL_TOOLS]
 
 
+def test_role_trigger_loads_only_its_own_skill(tmp_path, monkeypatch):
+    roles_mod = require_crew("roles")
+    monkeypatch.setattr(roles_mod, "__file__", str(tmp_path / "crew" / "roles.py"))
+    monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "image")
+    paths = {}
+    for role in ("builder", "reviewer", "planner", "merger"):
+        path = tmp_path / "skills" / role / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"Procedure for {role}: {{literal braces}}", encoding="utf-8")
+        paths[role] = path
+    for role in paths:
+        instructions = roles_mod._role_instructions(role)
+        assert instructions.startswith(f"Procedure for {role}: {{literal braces}}")
+        assert all(f"Procedure for {other}" not in instructions for other in paths if other != role)
+    paths["builder"].write_text("Revised builder procedure", encoding="utf-8")
+    assert roles_mod._role_instructions("builder").startswith("Revised builder procedure")
+    with pytest.raises(ValueError, match="Unknown role"):
+        roles_mod._role_instructions("run builder")
+    paths["builder"].unlink()
+    with pytest.raises(OSError, match=re.escape(str(paths["builder"]))):
+        roles_mod._role_instructions("builder")
+
+
 def test_planner_instruction_lists_files_first():
     roles_mod = require_crew("roles")
-    text = re.sub(r"\s+", " ", roles_mod._PLANNER_INSTRUCTIONS)
+    text = re.sub(r"\s+", " ", roles_mod._role_instructions("planner"))
     assert "call list_repo_files to list the tracked files" in text
     assert "For existing targets, use their exact paths from the listing and read every file to change with read_file" in text
-    assert 'Files: ["crew/roles.py", {"create": "skills/planner.md"}]' in text
+    assert 'Files: ["crew/roles.py", {"create": "skills/planner/SKILL.md"}]' in text
     assert "declare it with a create entry and do not try to read it" in text
 
 
@@ -107,7 +130,7 @@ def test_gate_accepts_new_skills_with_existing_edit(tmp_path, monkeypatch):
     response = _plan_response(
         listing="crew/roles.py\n",
         reads=("crew/roles.py",),
-        files=["crew/roles.py", {"create": "skills/planner.md"}, {"create": "skills/builder.md"}],
+        files=["crew/roles.py", {"create": "skills/planner/SKILL.md"}, {"create": "skills/builder/SKILL.md"}],
     )
     assert orch_mod._plan_read_problem(response) is None
     index.assert_called_once_with(["git", "ls-files", "-z"], raw_stdout=True)

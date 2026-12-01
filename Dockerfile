@@ -34,6 +34,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # branching and pushing.
 COPY . .
 
+# Role procedures must not change when the crew checks out a task branch.
+COPY --chown=0:0 --chmod=755 skills/ /opt/crew/skills/
+
 # /app was built as root; the crew runs as appuser and must be able to
 # write here (the ledger, and any file the builder writes). Without
 # this, the first ledger write dies with PermissionError and the
