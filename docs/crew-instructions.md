@@ -422,6 +422,39 @@ that PR and source issue authorizes shipping the rework after a fresh
 approval of the verified head. Re-queue notes alone never authorize
 shipping. One-shot runs have no source issue to re-queue.
 
+### Heartbeat tasks
+
+To wait for a state change before starting a task, label an issue `crew-task`
+with a title like one of these (use a future UTC deadline):
+
+```text
+[heartbeat pr 123 until 2026-12-01T18:00:00Z] Follow up on CI
+[heartbeat deployment 456 until 2026-12-01T18:00:00Z] Investigate rollout
+```
+
+Use a PR number or the Actions run ID of a `crew-image.yml` push to `main`
+in this repo. The deployment watch compares the `deploy` job's status and
+conclusion, including when the job first appears. The PR watch compares
+lifecycle state, head SHA, mergeability, and check status, not check order,
+timestamps, or URLs.
+
+The first successful read is the baseline. A later successful read must
+show a change before the deadline; failed reads do not release the task.
+The ledger keeps the baseline and first observed change across restarts and
+review rework. Waiting uses no model credits, attempt time, or start slot.
+The loop checks eligible watches on each poll, including when the batch is
+full. A change makes the issue eligible at that check; it does not preempt an
+active sequential attempt or bypass normal review or shipping gates.
+
+If the deadline passes without a verified change, the crew reports
+`heartbeat_timeout` and closes and tags the issue as stalled without starting
+an attempt. Invalid directives stall with usage help; one-shot runs reject
+them. To rearm, file a new issue or change the directive (for example, use a
+new deadline), reopen the issue, and remove `stalled`. Editing only the task
+text or body does not rearm it. Polling can miss changes that revert between
+successful reads. A poll that services watches records a liveness event for
+the deploy rollback watch without recording a task start or spend.
+
 ### Blocked tasks
 
 On a stalled `crew-task`, add a same-repo GitHub **Blocked by** issue

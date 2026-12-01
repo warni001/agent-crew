@@ -38,8 +38,14 @@ def test_invalid_lesson_text_is_not_stored(tmp_path, value):
     assert ledger.entries() == []
 
 
-def test_lesson_commands_do_not_start_task(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def local_ledger(tmp_path, monkeypatch):
+    monkeypatch.delenv("CREW_LEDGER_TABLE_URL", raising=False)
+    monkeypatch.delenv("CONTAINER_APP_NAME", raising=False)
     monkeypatch.setenv("CREW_LEDGER_PATH", str(tmp_path / "ledger.jsonl"))
+
+
+def test_lesson_commands_do_not_start_task(local_ledger, monkeypatch, capsys):
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
     monkeypatch.delenv("FOUNDRY_PROJECT_ENDPOINT", raising=False)
     monkeypatch.delenv("FOUNDRY_GPT_ENDPOINT", raising=False)
@@ -56,7 +62,7 @@ def test_lesson_commands_do_not_start_task(tmp_path, monkeypatch, capsys):
     run.assert_not_called()
 
 
-def test_lesson_command_does_not_confirm_failed_append(monkeypatch, capsys):
+def test_lesson_command_does_not_confirm_failed_append(local_ledger, monkeypatch, capsys):
     monkeypatch.setattr(Ledger, "record", mock.Mock(side_effect=OSError("read only")))
     assert main.main(["--record-lesson", "example", "A correction", "A reason"]) == 1
     captured = capsys.readouterr()

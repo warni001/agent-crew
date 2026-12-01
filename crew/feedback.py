@@ -651,6 +651,26 @@ def task_issue_runnable(repo: str, number: int, task: str) -> bool:
             and all(_blocker_outcome(repo, blocker) == "landed" for blocker in _native_blockers(repo, number)))
 
 
+def settle_heartbeat_stall(repo: str, number: int, task: str, reason: str, summary: str) -> None:
+    """Retry while the source is open; close and tag in one issue update."""
+    if not task_issue_runnable(repo, number, task):
+        return
+    report_stalled(repo, task, summary, reason=reason, issue_number=number)
+    issue = _issue_api(repo, f"/{number}")
+    labels = {label["name"] for label in issue["labels"]}
+    body = issue["body"] or ""
+    if (not _source_task(issue, number) or issue["state"] != "open"
+            or task_text(issue["title"], body) != task or _task_on_hold(body, labels)):
+        return
+    ensure_label(repo, STALLED_LABEL, STALLED_LABEL_DESCRIPTION, STALLED_LABEL_COLOR)
+    # shortcut: report and source comment can repeat on a failed close;
+    # use a settlement marker if retries become noisy. GitHub has no issue CAS.
+    comment_on_task_issue(repo, number, f"Stalled: {reason}\n\n{summary}")
+    _issue_api(repo, f"/{number}", "--method", "PATCH", "-f", "state=closed",
+               "-f", "state_reason=not_planned",
+               *(arg for label in sorted(labels | {STALLED_LABEL}) for arg in ("-f", f"labels[]={label}")))
+
+
 def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
     """Pure payload for a "stalled" issue: title, body, labels. No gh call.
 
@@ -673,6 +693,8 @@ def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
             "builder_no_action": "The builder made no tool calls after its retries.",
         }
         why = f"{details[reason]} This task is not done and is not retried automatically."
+    elif reason in ("heartbeat_timeout", "heartbeat_invalid"):
+        why = "No attempt started. To rearm the watch, use a new issue or change the directive."
     elif reason in ("pr_blocked", "task_cost_limit", "task_time_limit", "crew_stop"):
         why = "Delivery did not finish. Check the PR status above before merging or closing it on GitHub."
     elif reason == "no_review":

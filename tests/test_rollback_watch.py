@@ -66,8 +66,12 @@ def test_has_heartbeat_counts_only_listed_events_after_since(rw):
     assert rw.has_heartbeat([_entry("task_finished", _ts(6, 35, 17))], since)
     assert rw.has_heartbeat([_entry("spend", _ts(6, 35, 17))], since)
     assert not rw.has_heartbeat([_entry("task_started", _ts(6, 33, 0))], since)
-    # A stalled run writes task_started first, so task_stalled alone is
-    # not a heartbeat signal — only the three listed events count.
+    fresh = _entry("heartbeat_poll", _ts(6, 35, 17)) | {"revision": "new"}
+    stale = _entry("heartbeat_poll", _ts(6, 33, 0)) | {"revision": "new"}
+    assert rw.has_heartbeat([fresh], since, "new")
+    assert not rw.has_heartbeat([stale], since, "new")
+    assert not rw.has_heartbeat([fresh], since, "other")
+    # A stall record itself is not a heartbeat signal.
     assert not rw.has_heartbeat([_entry("task_stalled", _ts(6, 35, 17))], since)
     assert not rw.has_heartbeat([{"event": "task_started"}], since)
     assert not rw.has_heartbeat([], since)
@@ -262,6 +266,30 @@ def test_watch_healthy_when_running_and_heartbeat(rw):
     runner = FakeRunner(ledger_text=_ledger(_entry("task_started", _ts(6, 35, 17))))
     assert _watch(rw, runner, clock) == rw.EXIT_HEALTHY
     assert runner.rollback_commands() == []
+
+
+@pytest.mark.parametrize(("fields", "healthy"), [
+    pytest.param({"revision": "ca-agent-crew--deploy-abcdef0"}, True, id="matching"),
+    pytest.param({"revision": "ca-agent-crew--deploy-1234567"}, False, id="other"),
+    pytest.param({}, False, id="missing"),
+])
+def test_watch_requires_matching_revision_for_heartbeat_poll(rw, fields, healthy):
+    clock = FakeClock(_ts(6, 35, 17))
+    runner = FakeRunner(
+        ledger_text=_ledger(_entry("heartbeat_poll", clock.now()) | fields),
+        done_issues_json=json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}]),
+        task_issues_json=json.dumps([{"number": 48, "title": "Follow up", "body": ""}]),
+    )
+    result = _watch(rw, runner, clock)
+    if healthy:
+        assert result == rw.EXIT_HEALTHY
+        assert runner.rollback_commands() == []
+    else:
+        assert result == rw.EXIT_ROLLED_BACK
+        assert [(c[3], c[-1]) for c in runner.rollback_commands()] == [
+            ("activate", "ca-agent-crew--deploy-1234567"),
+            ("deactivate", "ca-agent-crew--deploy-abcdef0"),
+        ]
 
 
 def test_watch_crash_loop_rolls_back(rw):

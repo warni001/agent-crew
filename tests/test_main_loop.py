@@ -197,6 +197,121 @@ def test_batch_dedups_identical_text(main_mod, config_mod, ledger_mod, tmp_path,
     assert [row["number"] for row in batch] == [1, 3]
 
 
+def test_heartbeat_waits_without_using_a_start_slot(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
+    config = make_config(config_mod)
+    ledger = make_ledger(ledger_mod, tmp_path)
+    watched = issue(1, "[heartbeat pr 123 until 2099-01-01T18:00:00Z] Follow up")
+    ordinary = issue(2, "Normal work")
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: [watched, ordinary])
+    probe = mock.Mock(return_value={"state": "OPEN"})
+    monkeypatch.setattr(main_mod, "heartbeat_snapshot", probe)
+    assert main_mod.next_task_issue(config, ledger) == {"task": ordinary["task"], "number": 2}
+    probe.assert_called_once_with(config.repo, "pr", 123)
+    assert [row["event"] for row in ledger.entries()] == ["heartbeat_checkpoint", "heartbeat_poll"]
+
+
+@pytest.mark.parametrize("kind", ["pr", "deployment"])
+def test_heartbeat_requires_verified_change_and_stays_released(
+    main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, kind,
+):
+    tools = require_crew("tools")
+    config = make_config(config_mod)
+    ledger = make_ledger(ledger_mod, tmp_path)
+    prefix = f"[heartbeat {kind} 123 until 2099-01-01T18:00:00Z]"
+    title = f"{prefix} Follow up"
+    watched = [issue(42, title, "Details")]
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: watched)
+    if kind == "pr":
+        baseline = dict(number=123, state="OPEN", headRefOid="a" * 40, mergeable="UNKNOWN",
+                        statusCheckRollup=[dict(name="test", status="IN_PROGRESS", conclusion="", detailsUrl="a"),
+                                           dict(context="lint", state="SUCCESS")])
+        unchanged = {**baseline, "statusCheckRollup": [baseline["statusCheckRollup"][1],
+                     {**baseline["statusCheckRollup"][0], "detailsUrl": "b"}]}
+        malformed = {**baseline, "statusCheckRollup": [{}]}
+        changed = {**baseline, "mergeable": "MERGEABLE"}
+        responses = [baseline, unchanged, malformed, RuntimeError("gh down"), changed]
+    else:
+        run = dict(id=123, path=".github/workflows/crew-image.yml", head_branch="main", event="push", run_attempt=1)
+        deploy = dict(name="deploy", status="in_progress", conclusion=None, id=1)
+        baseline = dict(total_count=1, jobs=[deploy])
+        unchanged = dict(total_count=1, jobs=[dict(deploy, id=2)])
+        changed = dict(total_count=1, jobs=[dict(deploy, status="completed", conclusion="success")])
+        responses = [run, baseline, run, unchanged, dict(run, head_branch="topic"),
+                     RuntimeError("gh down"), run, changed]
+    responses = iter(responses)
+
+    def read(cmd, *, timeout, raw_stdout):
+        assert cmd[0] == "gh" and timeout < main_mod.POLL_SECONDS and raw_stdout
+        assert any("123" in arg for arg in cmd)
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return json.dumps(response)
+
+    monkeypatch.setattr(tools, "_run", probe := mock.Mock(side_effect=read))
+    for _ in range(4):
+        assert main_mod.next_task_issue(config, ledger) is None
+    assert ledger.heartbeat_checkpoint(42, prefix)["phase"] == "waiting"
+    # Service the watch even when self-build has already filled the batch.
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: False)
+    assert main_mod.next_task_issue(config, ledger)["number"] is None
+    assert ledger.heartbeat_checkpoint(42, prefix)["phase"] == "released"
+    assert sum(row["event"] == "heartbeat_poll" for row in ledger.entries()) == 5
+    calls = probe.call_count
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
+    watched[0] = issue(42, title, "Re-queue notes\n\nDetails")
+    picked = main_mod.next_task_issue(config, type(ledger)(ledger.path))
+    assert picked["task"] == watched[0]["task"]
+    assert picked["workflow_text"].startswith("Follow up\n\nRe-queue notes")
+    assert "Before:" in picked["workflow_text"] and "After:" in picked["workflow_text"]
+    assert probe.call_count == calls
+
+
+@pytest.mark.parametrize(("title", "reason"), [
+    ("[heartbeat pr 123 until 2000-01-01T00:00:00Z] Follow up", "heartbeat_timeout"),
+    ("[heartbeat pr 0 until never] Follow up", "heartbeat_invalid"),
+])
+def test_heartbeat_stall_retries_settlement_without_probing(
+    main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monkeypatch, title, reason,
+):
+    config = make_config(config_mod)
+    ledger = make_ledger(ledger_mod, tmp_path)
+    watched = issue(42, title, "Details")
+    monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
+    monkeypatch.setattr(main_mod, "list_task_issues", lambda repo: [watched])
+    source = dict(watched, state="open", labels=[{"name": "crew-task"}, {"name": "bug"}])
+    monkeypatch.setattr(feedback_mod, "task_issue_runnable", mock.Mock(return_value=True))
+    monkeypatch.setattr(feedback_mod, "report_stalled", report := mock.Mock())
+    monkeypatch.setattr(feedback_mod, "ensure_label", mock.Mock())
+    monkeypatch.setattr(feedback_mod, "comment_on_task_issue", mock.Mock())
+    monkeypatch.setattr(feedback_mod, "_issue_api", api := mock.Mock(side_effect=[
+        source, RuntimeError("close unavailable"), source, {},
+    ]))
+    guards = ("heartbeat_snapshot", "ensure_task_branch", "build_roles", "diagnose_stall", "task_limits")
+    for guard in guards:
+        monkeypatch.setattr(main_mod, guard, mock.Mock(side_effect=AssertionError(guard)))
+    assert main_mod.next_task_issue(config, ledger) is None
+    assert main_mod.next_task_issue(config, type(ledger)(ledger.path)) is None
+    for guard in guards:
+        getattr(main_mod, guard).assert_not_called()
+    [stalled] = [row for row in ledger.entries() if row["event"].startswith("task_")]
+    assert stalled["reason"] == reason
+    if reason == "heartbeat_invalid":
+        assert "Use [heartbeat" in stalled["evidence"]
+    assert report.call_count == 2
+    assert report.call_args.kwargs == dict(reason=reason, issue_number=42)
+    assert "state=closed" in api.call_args.args
+    assert "labels[]=stalled" in api.call_args.args and "labels[]=bug" in api.call_args.args
+    assert not ledger.spend_entries()
+
+
+def test_one_shot_rejects_heartbeat(main_mod, capsys):
+    assert main_mod.main(["[heartbeat pr 123 until 2099-01-01T18:00:00Z] Follow up"]) == 2
+    assert "one-shot mode cannot watch" in capsys.readouterr().err
+
+
 # --- config: project endpoint required ---
 
 
@@ -793,8 +908,13 @@ def test_next_task_issue_default_task_has_no_number(main_mod, config_mod, ledger
     config = make_config(config_mod)
     ledger = make_ledger(ledger_mod, tmp_path)
     monkeypatch.setattr(main_mod, "default_task_done", lambda repo: False)
+    # Polling still lists issues when the default task fills the batch:
+    # waiting watches must be serviced independently of the start cap.
+    listing = mock.Mock(return_value=[])
+    monkeypatch.setattr(main_mod, "list_task_issues", listing)
     picked = main_mod.next_task_issue(config, ledger)
     assert picked == {"task": main_mod.DEFAULT_TASK, "number": None}
+    listing.assert_called_once_with(config.repo)
 
 
 @pytest.mark.parametrize(("cap", "stop_after_first", "expected"), [

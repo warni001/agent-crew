@@ -70,6 +70,9 @@ class Ledger:
         return any(row.get("generation") == generation
                    for row in self._newest(f"stall-fix-{issue_number}"))
 
+    def heartbeat_checkpoint(self, issue_number: int, directive: str) -> dict | None:
+        return next(self._newest(_heartbeat_partition(issue_number, directive)), None)
+
     def _newest(self, partition):
         return reversed(self._partition(partition))
 
@@ -119,8 +122,15 @@ def _lesson_partition(repo):
     return "lesson-" + hashlib.sha256(repo.encode()).hexdigest()
 
 
+def _heartbeat_partition(issue_number, directive):
+    return f"heartbeat-{issue_number}-" + hashlib.sha256(directive.encode()).hexdigest()
+
+
 def _partition_key(row):
     event = row.get("event")
+    if (event in {"heartbeat_checkpoint", "task_stalled"} and type(row.get("issue_number")) is int
+            and isinstance(row.get("directive"), str)):
+        return _heartbeat_partition(row["issue_number"], row["directive"])
     if event == "spend":
         return "spend"
     if event in _SETTLED:

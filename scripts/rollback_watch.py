@@ -11,10 +11,10 @@ the new one, then fails the workflow loudly so the rollback is visible.
 Health needs BOTH signals, unless nothing is queued:
 - a replica of the new revision is Running (a crash-looping revision
   never holds a running replica), and
-- a ledger heartbeat: a task_started, task_finished, or spend event
-  in the Table ledger timestamped at or after the new revision was
-  created. The loop writes task_started at the start of every run, so
-  a live loop writes within ~2 minutes of replica start.
+- a ledger heartbeat: a task_started, task_finished, spend, or
+  heartbeat_poll event in the Table ledger timestamped at or after the
+  new revision was created. A poll servicing heartbeat tasks can show
+  liveness without starting an attempt.
 - When no task is queued (the default task is settled and no open
   crew-task issue has an unsettled task string), a running replica
   with no heartbeat is healthy, not silent — an idle loop is not a
@@ -58,7 +58,7 @@ from datetime import datetime, timedelta, timezone
 # repo root so the script works wherever it is run from.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend"})
+HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend", "heartbeat_poll"})
 SETTLED_EVENTS = frozenset({"task_finished", "task_failed", "task_stalled"})
 
 EXIT_HEALTHY = 0
@@ -92,10 +92,12 @@ def parse_ts(value: object) -> datetime | None:
     return parsed
 
 
-def has_heartbeat(entries: list[dict], since: datetime) -> bool:
-    """True if any heartbeat event is timestamped at or after `since`."""
+def has_heartbeat(entries: list[dict], since: datetime, revision: str | None = None) -> bool:
+    """True if a fresh heartbeat exists, pinning watch events to the revision."""
     for entry in entries:
         if entry.get("event") not in HEARTBEAT_EVENTS:
+            continue
+        if entry["event"] == "heartbeat_poll" and revision is not None and entry.get("revision") != revision:
             continue
         ts = parse_ts(entry.get("ts"))
         if ts is not None and ts >= since:
@@ -306,7 +308,7 @@ def watch(
                 replica_states(runner, resource_group, app, new_revision)
             )
             entries = table.entries()
-            heartbeat = has_heartbeat(entries, since)
+            heartbeat = has_heartbeat(entries, since, revision=new_revision)
             queued = has_queued_task(runner, repo, entries)
         except Exception as exc:
             # A failed read is not a signal either way: fail loudly

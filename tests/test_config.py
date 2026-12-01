@@ -77,8 +77,8 @@ def test_load_config_does_not_read_dotenv(config_mod, tmp_path, monkeypatch):
         config_mod.load_config()
 
 
-def test_from_env_ledger_table_url_defaults_empty(config_mod, clean_env):
-    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+def test_from_env_ledger_table_url_defaults_empty(config_mod):
+    cfg = config_mod.CrewConfig.from_env(env={})
     assert cfg.ledger_table_url == ""
 
 
