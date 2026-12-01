@@ -13,12 +13,20 @@ instead of requesting changes again.
 
 from __future__ import annotations
 
+import pytest
+
 from conftest import require_crew
 
 
-def test_reviewer_uses_verified_pr_and_head():
+@pytest.fixture
+def reviewer_instructions():
     roles_mod = require_crew("roles")
-    text = roles_mod._REVIEWER_INSTRUCTIONS
+    config = require_crew("config").CrewConfig(azure_openai_endpoint="https://example.openai.azure.com")
+    return roles_mod.build_roles(config)["reviewer"].default_options["instructions"]
+
+
+def test_reviewer_uses_verified_pr_and_head(reviewer_instructions):
+    text = reviewer_instructions
     assert "head SHA supplied by the workflow" in text
     assert "If the head moved, stop" in text
 
@@ -35,9 +43,8 @@ def test_list_open_prs_is_in_reviewer_toolset():
     assert "list_open_prs" in all_names
 
 
-def test_reviewer_weighs_objections_against_another_round():
-    roles_mod = require_crew("roles")
-    text = roles_mod._REVIEWER_INSTRUCTIONS
+def test_reviewer_weighs_objections_against_another_round(reviewer_instructions):
+    text = reviewer_instructions
     assert "roughly $3" in text
     assert "30 minutes" in text
     assert "not a reason to block" in text
