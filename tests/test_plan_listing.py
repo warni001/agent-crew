@@ -84,7 +84,7 @@ def test_planner_instruction_lists_files_first():
     roles_mod = require_crew("roles")
     text = re.sub(r"\s+", " ", roles_mod._PLANNER_INSTRUCTIONS)
     assert "call list_repo_files to list the tracked files" in text
-    assert "use its exact path from the listing and read it with read_file" in text
+    assert "For existing targets, use their exact paths from the listing and read every file to change with read_file" in text
     assert 'Files: ["crew/roles.py", {"create": "skills/planner.md"}]' in text
     assert "declare it with a create entry and do not try to read it" in text
 
