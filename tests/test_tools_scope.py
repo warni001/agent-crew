@@ -110,26 +110,12 @@ def test_no_direct_ghcr_push_in_crew_instructions(repo_root):
     assert "packages: write" in text
 
 
-def test_run_shell_passes_quoted_regex_as_one_argument(tools_mod, monkeypatch):
-    run = Mock(return_value="matches")
-    monkeypatch.setattr(tools_mod, "_run", run)
-
-    assert tools_mod.run_shell("git grep -E 'a|b' -- tests") == "matches"
-    run.assert_called_once_with(["git", "grep", "-E", "a|b", "--", "tests"], timeout=300)
-
-
-@pytest.mark.parametrize(
-    ("command", "message"),
-    [
-        ("git status | cat tests/test_tools_scope.py", r"shell metacharacters.*tests/test_tools_scope\.py"),
-        ("echo hello", "outside the allowlist"),
-    ],
-)
-def test_run_shell_refuses_disallowed_commands(tools_mod, monkeypatch, command, message):
-    run = Mock()
-    monkeypatch.setattr(tools_mod, "_run", run)
-
-    with pytest.raises(ValueError, match=message):
-        tools_mod.run_shell(command)
-
-    run.assert_not_called()
+def test_builder_edits_with_edit_tool_not_whole_file_write(tools_mod):
+    """The builder edits only with the edit tool (issue #199): a whole
+    file written back from a stale read is how patches stopped
+    applying. write_file stays available as the whole-file primitive,
+    but it is not in the builder's tool set."""
+    tools = [t.name for t in tools_mod.BUILD_TOOLS]
+    for name in ("view_file", "create_file", "edit_file", "insert_file"):
+        assert name in tools
+    assert "write_file" not in tools

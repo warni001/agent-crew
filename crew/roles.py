@@ -23,7 +23,14 @@ from agent_framework_openai import OpenAIChatClient
 from .clients import build_chat_client
 from .config import CrewConfig
 from .spend import check_task_cost, remaining_task_seconds
-from .tools import BUILD_TOOLS, MERGE_TOOLS, READ_TOOLS, REVIEW_TOOLS, list_repo_files
+from .tools import (
+    BUILD_TOOLS,
+    MERGE_TOOLS,
+    READ_TOOLS,
+    REVIEW_TOOLS,
+    build_builder_shell,
+    list_repo_files,
+)
 
 PONYTAIL_CHECKLIST = """Ponytail rules — check every PR against these:
 1. Does it need to exist? Skip features nobody asked for.
@@ -86,7 +93,20 @@ check `git status` and `git log` for work an earlier attempt left
 behind — continue that work instead of starting over. Never create a
 branch, and never implement on main.
 
-Step 2 — implement, commit, merge the fetched origin/main into the task branch, push, open the PR.
+Step 2 — reproduce first. Before editing, reproduce the issue: write
+a small reproduction (a failing test or a script) and run it with
+run_pytest to confirm it fails. Keep the reproduction and re-run it
+after the patch, plus the relevant tests, before you submit. A task
+with no reproducible issue reports that instead of patching blind.
+
+Step 3 — implement, commit, merge the fetched origin/main into the task branch, push, open the PR.
+Edit files only with the edit tool — view_file to read with line
+numbers, edit_file for a targeted change, insert_file to add lines,
+create_file for a new file. Never write a whole file back, never
+generate a patch, and never run git apply (the shell refuses it).
+A context mismatch fails the edit loudly: view the file again and
+retry with the current text.
+
 Run the full offline suite with run_pytest (no arguments) after syncing and before
 pushing or opening a PR. For each failing test introduced by your change, either
 update the test to assert intentionally changed behavior or fix the code and keep
@@ -235,11 +255,19 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         name="planner",
         tools=READ_TOOLS,
     )
+    builder_client = make_chat_client(config, config.builder_model)
+    # One framework shell tool per builder attempt (per task: build_roles
+    # runs once per task). Stateless, so no session to close and no state
+    # leaks across attempts. Declared to the client as a local shell tool.
+    builder_shell = build_builder_shell()
     builder = Agent(
-        make_chat_client(config, config.builder_model),
+        builder_client,
         instructions=_BUILDER_INSTRUCTIONS,
         name="builder",
-        tools=BUILD_TOOLS,
+        tools=[
+            *BUILD_TOOLS,
+            builder_client.get_shell_tool(func=builder_shell.as_function()),
+        ],
     )
     reviewer = Agent(
         make_chat_client(config, config.reviewer_model),

@@ -466,8 +466,11 @@ def _fake_gh(directory):
     return executable, reached
 
 
-@pytest.mark.parametrize("launcher", ["tool", "pytest", "python -m pytest"])
-def test_pytest_launcher_blocks_gh_even_when_exit_is_ignored(tmp_path, monkeypatch, launcher):
+def test_pytest_launcher_blocks_gh_even_when_exit_is_ignored(tmp_path, monkeypatch):
+    # Only one pytest path remains: run_pytest. The shell policy denies
+    # pytest outright (issue #199) — a test run through the framework
+    # shell would lose the gh stub and token strip, so there is no
+    # second launcher to contain anymore.
     tools = require_crew("tools")
     tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
               "GITHUB_ENTERPRISE_TOKEN", "REVIEWER_GITHUB_TOKEN")
@@ -496,10 +499,7 @@ def test_pytest_launcher_blocks_gh_even_when_exit_is_ignored(tmp_path, monkeypat
     )
     args = f"--noconftest {shlex.quote(str(probe))}"
     with pytest.raises(RuntimeError, match="pytest attempted to launch gh"):
-        if launcher == "tool":
-            tools.run_pytest(args)
-        else:
-            tools.run_shell(f"{launcher} {args}")
+        tools.run_pytest(args)
     assert completed.exists()
     assert not reached.exists()
     assert all(os.environ[name] == "offline-placeholder" for name in tokens)

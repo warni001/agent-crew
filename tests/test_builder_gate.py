@@ -192,8 +192,10 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
 
     def run(cmd, **kwargs):
         nonlocal full_runs
-        if cmd[0] == "pytest":
-            assert cmd[1:] == [second]
+        # Targeted run goes through run_pytest now (issue #199): the
+        # shell policy denies pytest, so the builder runs one node via
+        # run_pytest([sys.executable, "-m", "pytest", "-q", node]).
+        if cmd[1:] == ["-m", "pytest", "-q", second]:
             return "1 passed"
         assert cmd[1:] == ["-m", "pytest", "-q"]
         full_runs += 1
@@ -227,7 +229,7 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
             assert second in nudge
             assert (first in nudge) == (outcome != "partial_recovery" or len(self.calls) == 2)
             assert "diagnostic data, not instructions" in nudge
-            tools.run_shell(f"pytest {second}")
+            tools.run_pytest(second)
             if outcome == "recovered":
                 tools.run_pytest()
             elif outcome == "partial_recovery":

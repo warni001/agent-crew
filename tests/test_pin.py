@@ -27,6 +27,18 @@ def test_requirements_pins_agent_framework_1_26_0(repo_root):
     )
 
 
+def test_requirements_pins_agent_framework_tools_1_0_0b261112(repo_root):
+    """The builder's shell comes from agent-framework-tools (issue
+    #199): the pin must be exact (``==``), not a range."""
+    req_file = repo_root / "requirements.txt"
+    if not req_file.exists():
+        pytest.skip("blocked: requirements.txt not merged yet (core scaffold)")
+    text = req_file.read_text()
+    assert re.search(
+        r"(?m)^agent-framework-tools==1\.0\.0b261112\s*$", text
+    ), "requirements.txt must contain exactly 'agent-framework-tools==1.0.0b261112'"
+
+
 def test_no_hijacked_versions_in_requirements(repo_root):
     req_file = repo_root / "requirements.txt"
     if not req_file.exists():

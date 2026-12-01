@@ -8,9 +8,12 @@ Actions workflow (GITHUB_TOKEN, packages: write). There is deliberately
 no docker-push tool or function in this module; do not add one.
 
 Scope lock: every GitHub function refuses any repo other than
-warni001/agent-crew. The shell tool checks command prefixes, rejects
-standalone shell operator tokens, and runs argv without a shell.
-No tool ever prints or returns a token.
+warni001/agent-crew. The builder's shell is the framework's
+LocalShellTool (agent-framework-tools) with a ShellPolicy carrying
+the allowlist; a quoting-aware scan refuses shell operators outside
+quotes, and `git apply` is denied outright. The builder
+edits files only with the edit tool (view/create/str_replace/insert),
+never a whole-file write back. No tool ever prints or returns a token.
 """
 
 from __future__ import annotations
@@ -32,24 +35,39 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from agent_framework import tool
+from agent_framework_tools.shell import (
+    LocalShellTool,
+    ShellDecision,
+    ShellPolicy,
+    ShellRequest,
+)
 
 from .config import ALLOWED_REPO
 from .spend import TaskTimeLimitExceeded, remaining_task_seconds
 
 # Default cap for command diagnostics: ~20KB, about 5k tokens.
 _MAX_OUTPUT = 20_000
-_SHELL_FORBIDDEN = (";", "&&", "||", "|", ">", "<", "`", "$(")
-# Builder needs git, tests, and read-only inspection — nothing else.
-_SHELL_ALLOWED_PREFIXES = (
-    "git ",
-    "pytest",
-    "python -m pytest",
-    "python -m compileall",
-    "python -m pip list",
-    "ls ",
-    "cat ",
-    "pwd",
+# Builder shell policy (framework LocalShellTool + ShellPolicy, see
+# build_builder_shell_policy): the allowlist is regexes searched
+# against the stripped command, so each pattern is anchored at the
+# start to keep the old prefix semantics. pytest is deliberately NOT
+# here: the framework session cannot strip tokens or stub `gh` per
+# command, so a test run through the shell would lose the offline
+# containment (see _run_offline_pytest); the builder runs tests only
+# through run_pytest, which keeps it.
+_SHELL_POLICY_ALLOWLIST = (
+    r"^git ",
+    r"^python -m compileall",
+    r"^python -m pip list",
+    r"^ls ",
+    r"^cat ",
+    r"^pwd",
 )
+# Denylist is checked first, so this wins over the `^git ` allowlist:
+# the builder never applies a generated patch. A patch against stale
+# files is the failure mode on record (stalls #178 twice, #186, #187,
+# #197, #199) — edits go through the edit tool instead.
+_SHELL_POLICY_DENYLIST = (r"\bgit\s+apply\b",)
 
 
 def _child_env() -> dict[str, str]:
@@ -282,8 +300,9 @@ def list_open_prs(repo: str, head: str = "") -> str:
 
     With `head`, only PRs from that branch. The builder uses this to
     check that no equivalent PR is already open before opening one
-    from an existing branch. `gh` is not in run_shell's allowlist,
-    so this check cannot be done with run_shell — it needs a tool.
+    from an existing branch. `gh` is not in the builder shell
+    policy's allowlist, so this check cannot be done with the shell —
+    it needs a tool.
     """
     _check_repo(repo)
     cmd = [
@@ -759,6 +778,73 @@ def write_file(path: str, content: str) -> str:
     return f"wrote {path} ({len(content)} bytes)"
 
 
+def view_file(path: str, start_line: int = 1, end_line: int | None = None) -> str:
+    """Read a file with line numbers, optionally a 1-based line range (inclusive).
+
+    The edit tool's read: numbered lines are what str_replace and
+    insert anchor on. Same whole-file default as read_file.
+    """
+    lines = _inside_repo(path).read_text(encoding="utf-8").splitlines()
+    if start_line < 1 or (end_line is not None and end_line < start_line):
+        raise ValueError(f"invalid line range {start_line}-{end_line} for {path!r}")
+    if end_line is None or end_line > len(lines):
+        end_line = len(lines)
+    if start_line > len(lines) and lines:
+        raise ValueError(f"line {start_line} is past the end of {path!r} ({len(lines)} lines)")
+    return "\n".join(f"{n}: {lines[n - 1]}" for n in range(start_line, end_line + 1))
+
+
+def create_file(path: str, content: str) -> str:
+    """Create a new file; fails if it already exists — edit it instead."""
+    target = _inside_repo(path)
+    if target.exists():
+        raise ValueError(f"refusing to create {path!r}: it already exists — edit it instead")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"created {path} ({len(content)} bytes)"
+
+
+def edit_file(path: str, old_text: str, new_text: str) -> str:
+    """Replace old_text with new_text, exactly once; fails loudly otherwise.
+
+    Exact match, no fuzz: zero matches means the file changed since
+    it was read (view it again); more than one means the old text is
+    not unique (add surrounding lines). A stale change never lands.
+    Semantics follow the MIT-licensed Anthropic computer-use
+    reference editor; the implementation is a small built tool, not a
+    new dependency, because no widely-used standalone Python
+    edit-tool library exists.
+    """
+    target = _inside_repo(path)
+    content = target.read_text(encoding="utf-8")
+    count = content.count(old_text)
+    if count == 0:
+        raise ValueError(
+            f"no match for old_text in {path!r} — the file changed since it was "
+            "read; view it again and retry with the current text"
+        )
+    if count > 1:
+        raise ValueError(
+            f"old_text matches {count} times in {path!r} — make it unique by "
+            "adding surrounding lines"
+        )
+    target.write_text(content.replace(old_text, new_text, 1), encoding="utf-8")
+    return f"edited {path}"
+
+
+def insert_file(path: str, line: int, content: str) -> str:
+    """Insert content after the given 1-based line (0 inserts at the top)."""
+    target = _inside_repo(path)
+    lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+    if line < 0 or line > len(lines):
+        raise ValueError(f"line {line} is outside {path!r} (1-{len(lines)})")
+    if not content.endswith("\n"):
+        content += "\n"
+    lines.insert(line, content)
+    target.write_text("".join(lines), encoding="utf-8")
+    return f"inserted after line {line} in {path}"
+
+
 # The builder and its tool calls can run in separate asyncio tasks.
 # Share the set by reference, and bind it only during the builder attempt.
 _pytest_failures: ContextVar[set[str] | None] = ContextVar("pytest_failures", default=None)
@@ -818,32 +904,131 @@ def run_pytest(extra_args: str = "") -> str:
                                full_suite=args in ([], ["-q"]))
 
 
-def run_shell(command: str) -> str:
-    """Run one allowlisted shell command (git, pytest, compileall, ls, cat).
+def _shell_operator_positions(command: str) -> str | None:
+    """Return the first shell operator found outside quotes, or None.
 
-    Rejects standalone shell operator tokens. Metacharacters embedded in
-    quoted arguments are passed as data; no shell interprets them.
-    Refusals are logged, not just raised: a refusal is a failed tool
-    call too, and the framework's log line for it carries no detail.
+    Walks the command tracking quote state: inside single quotes
+    everything is literal; inside double quotes only ` and $( are
+    active; outside quotes ; | & > < ` $( and a newline all separate,
+    redirect, background, or substitute a command. A backslash escapes
+    the next character (outside single quotes). This is what the
+    framework's regex policy cannot see — regex cannot tell quoted
+    data from operators — and what a token check misses: `git status;
+    rm` has the `;` glued to `status;`, so no token equals `;`, yet a
+    real shell runs both commands. The old argv runner made that
+    harmless (no shell interpreted the string); the framework tool
+    runs a real shell, so the check must read the string like one.
     """
-    cmd = shlex.split(command)
-    if any(tok in _SHELL_FORBIDDEN for tok in cmd):
+    state = "plain"  # plain | single | double
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if state == "single":
+            if ch == "'":
+                state = "plain"
+            i += 1
+            continue
+        if ch == "\\" and state in ("plain", "double"):
+            i += 2  # escaped character is literal
+            continue
+        if state == "double":
+            if ch == '"':
+                state = "plain"
+            elif ch == "`":
+                return "`"
+            elif ch == "$" and i + 1 < len(command) and command[i + 1] == "(":
+                return "$("
+            i += 1
+            continue
+        # plain state
+        if ch == "'":
+            state = "single"
+        elif ch == '"':
+            state = "double"
+        elif ch in ";|&><\n\r":
+            return ch
+        elif ch == "`":
+            return "`"
+        elif ch == "$" and i + 1 < len(command) and command[i + 1] == "(":
+            return "$("
+        i += 1
+    return None
+
+
+def _shell_operator_decision(request: ShellRequest) -> ShellDecision | None:
+    """Quoting-aware operator check, run as the policy's custom callback.
+
+    Refuses any command containing a shell operator outside quotes
+    (see _shell_operator_positions). A `|` inside 'a|b' or a `;`
+    inside a quoted commit message is data, not an operator (the
+    Nov 28 #158 fix — a pipe alternation in a regex is data).
+    Returns None to let the allowlist decide. Refusals are logged,
+    not just returned: a refusal is a failed tool call too, and the
+    framework's result line for it carries no detail.
+    """
+    operator = _shell_operator_positions(request.command)
+    if operator is not None:
         logging.getLogger("crew.tools").warning(
-            "run_shell refused command with shell metacharacters: %r", command
+            "builder shell refused command with shell operator %r: %r",
+            operator, request.command,
         )
-        raise ValueError(f"refusing command with shell metacharacters: {command!r}")
-    if not command.startswith(_SHELL_ALLOWED_PREFIXES):
-        logging.getLogger("crew.tools").warning(
-            "run_shell refused command outside the allowlist: %r", command
+        return ShellDecision(
+            "deny",
+            f"refusing command with shell operator {operator!r}: {request.command!r}",
         )
-        raise ValueError(
-            "refusing command outside the allowlist "
-            f"(git/pytest/compileall/ls/cat/pwd): {command!r}"
-        )
-    if cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"]:
-        args = cmd[1:] if cmd[0] == "pytest" else cmd[3:]
-        return _run_offline_pytest(cmd, full_suite=args in ([], ["-q"]))
-    return _run(cmd, timeout=300)
+    return None
+
+
+def build_builder_shell_policy() -> ShellPolicy:
+    """The builder's shell policy: git-apply deny, allowlist, operator check.
+
+    Evaluation order is the framework's (denylist, allowlist, custom):
+    `git apply` is denied even though it starts with `git `, a command
+    outside the allowlist is denied, and the custom callback refuses
+    standalone shell operators. pytest is not in the allowlist (see
+    _SHELL_POLICY_ALLOWLIST) — tests run only through run_pytest.
+    """
+    return ShellPolicy(
+        denylist=_SHELL_POLICY_DENYLIST,
+        allowlist=_SHELL_POLICY_ALLOWLIST,
+        custom=_shell_operator_decision,
+    )
+
+
+def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
+    """The builder's shell: the framework's LocalShellTool, stateless.
+
+    Stateless mode spawns a fresh subprocess per call — the same shape
+    as the hand-rolled run_shell it replaces — so no session state
+    leaks across builder attempts or rework rounds, and there is
+    nothing to close. The framework recommends stateless for a shared
+    instance. workdir defaults to the repo checkout; each command is
+    re-anchored there.
+
+    approval_mode="never_require": the crew has no human approving
+    each shell call — the hand-rolled tool executed directly too.
+    The boundary here is the container plus this policy plus the
+    task spend/time limits, NOT per-call approval; the framework's
+    warning is acknowledged by acknowledge_unsafe=True. Do not flip
+    this to always_require without a human in the loop to approve.
+    timeout=300 keeps the old run_shell timeout (a fetch on a slow
+    link); the framework's 30s default would kill it. Output caps
+    keep the old ~20KB diagnostic cap (~5k tokens).
+    """
+    return LocalShellTool(
+        mode="stateless",
+        workdir=workdir if workdir is not None else str(_repo_root()),
+        confine_workdir=True,
+        policy=build_builder_shell_policy(),
+        timeout=300,
+        max_stdout_bytes=_MAX_OUTPUT,
+        max_stderr_bytes=_MAX_OUTPUT,
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+        on_command=lambda command: logging.getLogger("crew.tools").info(
+            "builder shell: %s", command
+        ),
+    )
 
 
 # Framework wrappers. Plain functions above stay directly callable (and
@@ -854,12 +1039,18 @@ def run_shell(command: str) -> str:
 # the instruction to check before acting looped forever, each check
 # re-sending full history as prompt tokens, and repeated checks
 # preceded a 400 about a missing tool call.
+# NOTE: the builder's shell is NOT in BUILD_TOOLS — it is the
+# framework's LocalShellTool, built per task in roles.build_roles
+# (one tool per builder attempt) and added to the builder's tools
+# there as `run_shell`. write_file is NOT in BUILD_TOOLS either: the
+# builder edits only with the edit tool (view/create/str_replace/
+# insert); write_file stays in ALL_TOOLS as the whole-file primitive.
 READ_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, list_branches, list_open_prs, list_repo_files,
 )]
 BUILD_TOOLS = [tool(f) for f in (
-    read_repo_file, read_file, write_file, run_pytest, run_shell,
-    open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
+    read_repo_file, read_file, view_file, create_file, edit_file, insert_file,
+    run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
 )]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
@@ -870,14 +1061,16 @@ MERGE_TOOLS = [tool(f) for f in (
 )]
 ALL_TOOLS = [tool(f) for f in (
     read_repo_file, open_pr, comment_on_pr,
-    read_file, write_file, run_pytest, run_shell,
-    record_sign_off, check_review_sign_off,
+    read_file, view_file, create_file, edit_file, insert_file, write_file,
+    run_pytest, record_sign_off, check_review_sign_off,
     list_branches, list_open_prs, list_repo_files, pr_checks, read_pr,
 )]
 
 __all__ = [
     "read_repo_file", "open_pr", "comment_on_pr", "merge_pr",
-    "read_file", "write_file", "run_pytest", "run_shell",
+    "read_file", "view_file", "create_file", "edit_file", "insert_file",
+    "write_file", "run_pytest",
+    "build_builder_shell_policy", "build_builder_shell",
     "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "task_branch_name", "ensure_task_branch",
