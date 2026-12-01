@@ -81,7 +81,7 @@ class CountingChatClient(OpenAIChatClient):
         # include_detailed_errors=True: the framework default is False,
         # so a failed tool call reaches the model as the opaque "Error:
         # Function failed." — the Nov 20 #9 run stalled with two
-        # run_shell RuntimeErrors nobody could see. The error text
+        # shell tool RuntimeErrors nobody could see. The error text
         # comes from the crew's own tools (command + output, capped);
         # no secret ever flows through a tool result, so the
         # framework's sensitive-information caveat does not apply

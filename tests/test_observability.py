@@ -116,13 +116,21 @@ def test_run_logs_failed_command_and_error(caplog):
     assert "-c" in caplog.text
 
 
-def test_run_shell_refusal_is_logged(caplog):
-    """A refused command is logged with the command itself."""
+def test_shell_policy_refusal_is_logged(caplog):
+    """A refused command is observable: operator refusals are logged,
+    allowlist denials return the reason as the tool result, visible in
+    the transcript. (Was: run_shell raised ValueError and logged it.)"""
+    from agent_framework_tools.shell import ShellRequest
+
     tools_mod = require_crew("tools")
+    policy = tools_mod.build_builder_shell_policy()
     with caplog.at_level(logging.WARNING, logger="crew.tools"):
-        with pytest.raises(ValueError):
-            tools_mod.run_shell("rm -rf /")
-    assert "rm -rf /" in caplog.text
+        decision = policy.evaluate(ShellRequest(command="git status | cat x"))
+    assert decision.decision == "deny"
+    assert "git status | cat x" in caplog.text
+    denied = policy.evaluate(ShellRequest(command="rm -rf /"))
+    assert denied.decision == "deny"
+    assert "allowlist" in denied.reason
 
 
 # --- 2. every agent's response is returned and logged ---

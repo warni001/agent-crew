@@ -535,6 +535,16 @@ in the same PR.
 - `crew.tools.ALLOWED_REPOS = frozenset({"warni001/agent-crew"})`,
   `crew.tools.GHCR_IMAGE = "ghcr.io/warni001/agent-crew:latest"`,
   `crew.tools.assert_repo_allowed(repo)` raising `ValueError`.
+- `crew.tools.build_builder_shell_policy() -> ShellPolicy` — the
+  builder's shell policy (framework `LocalShellTool`, stateless, one
+  per builder attempt): allowlist git/compileall/pip-list/ls/cat/pwd,
+  `git apply` denied outright, standalone shell operators refused
+  (quoting-aware, so a `|` inside a quoted regex is data), pytest
+  runs only through `run_pytest` (offline containment). The builder
+  edits files only with `view_file`/`create_file`/`edit_file`/
+  `insert_file` (exact-match, fail-loud on zero or multiple matches);
+  it reproduces the issue first and re-runs the reproduction plus the
+  relevant tests before submit.
 - `crew.clients.build_chat_client(endpoint, model, api_version=None,
   client_factory=None)` — factory injectable so tests stay offline.
   The real client is `agent_framework_openai.OpenAIChatClient`,

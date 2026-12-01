@@ -130,3 +130,24 @@ def test_workflow_builder_methods():
     af = _real_sdk()
     for method in ("add_chain", "add_edge", "build"):
         assert callable(getattr(af.WorkflowBuilder, method)), method
+
+
+def test_shell_tools_api_is_as_used():
+    """agent-framework-tools 1.0.0b261112 (issue #199): the builder's
+    shell is LocalShellTool + ShellPolicy from agent_framework_tools.shell.
+    Verified against the installed package, not from memory."""
+    _real_sdk()
+    if importlib.util.find_spec("agent_framework_tools.shell") is None:
+        pytest.skip("agent-framework-tools not installed")
+    shell_mod = importlib.import_module("agent_framework_tools.shell")
+    for name in ("LocalShellTool", "ShellPolicy", "ShellRequest", "ShellDecision"):
+        assert hasattr(shell_mod, name), name
+    assert importlib.metadata.version("agent-framework-tools") == "1.0.0b261112"
+    sig = inspect.signature(shell_mod.LocalShellTool.__init__)
+    for kw in ("mode", "workdir", "policy", "timeout", "approval_mode", "acknowledge_unsafe"):
+        assert kw in sig.parameters, f"missing kwarg: {kw}"
+    assert callable(getattr(shell_mod.LocalShellTool, "as_function"))
+    policy_sig = inspect.signature(shell_mod.ShellPolicy.__init__)
+    for kw in ("denylist", "allowlist", "custom"):
+        assert kw in policy_sig.parameters, f"missing kwarg: {kw}"
+    assert callable(getattr(shell_mod.ShellPolicy, "evaluate"))
