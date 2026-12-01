@@ -23,9 +23,9 @@ without sign-off.
 1. **Tests green.** `pytest` offline, mocked chat/`gh`. Failed
    tests do not push, and do not merge.
    When planning a behavior change, name the affected tests and mark each
-   `update` or `expected to keep passing`. List only files you will edit in
-   `Files:`. For each failure you introduce, fix the code and preserve the
-   assertion, or update the test to assert the intentionally changed behavior.
+   `update` or `expected to keep passing`. List only files you will edit or
+   create in `Files:`. For each failure you introduce, fix the code and
+   preserve the assertion, or update the test to assert the intentional change.
    Never skip or weaken an assertion to get green. Run the full offline suite
    before pushing. Record each decision and reason in the new PR description
    or in a comment on the existing task PR.
@@ -497,8 +497,15 @@ that the fix PR merged before the original task resumed and that the
 original PR then merged. The offline tests verify the transitions, not
 this live proof.
 
-The planner must read all declared files in the local task checkout.
-Any failed read stalls before the builder and reports its path and error.
+The planner lists tracked files in the local task checkout first. In
+`Files:`, use a plain repo-relative string for each existing file to edit
+and read it with `read_file`. For a new file, use a single-key object,
+for example `Files: ["crew/roles.py", {"create": "skills/planner.md"}]`.
+Do not read a create target before it exists; use `create_file` to add it.
+The gate rejects create targets that already exist or are tracked, and
+rejects targets outside the checkout, in `.github/workflows/`, or in Git
+metadata. Any failed planner read still stalls before the builder and
+reports its path and error.
 No builder tool calls after retries stalls as `builder_no_action`. A
 missing or mismatched committed PR stalls as `builder_no_pr` before review.
 

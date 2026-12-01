@@ -317,11 +317,9 @@ def list_open_prs(repo: str, head: str = "") -> str:
 def list_repo_files() -> str:
     """List the repo-relative tracked files in the local checkout, one per line.
 
-    The planner calls this before planning and declares Files: only
-    from this listing, so it never invents a path that does not
-    exist. Tracked files only — that is the codebase's own
-    convention for what counts as existing (see _runtime_excludes,
-    which lists tracked files the same way with `git ls-files`).
+    The planner calls this before planning and uses this listing for
+    existing-file targets. New files are declared separately with an
+    explicit create entry.
     """
     return _run(["git", "ls-files"], raw_stdout=True)
 
