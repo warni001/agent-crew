@@ -65,6 +65,23 @@ def test_import_repeats_and_indexes_preserve_append_order(tmp_path):
         ledger.import_jsonl(path)
 
 
+def test_heartbeat_checkpoint_survives_table_reopen():
+    client = FakeTable()
+    ledger = TableLedger(URL, client=client)
+    key = dict(issue_number=42, directive="[heartbeat pr 7 until 2099-01-01T18:00:00Z]")
+    waiting = ledger.record("heartbeat_checkpoint", **key, phase="waiting", baseline={"state": "OPEN"})
+    reopened = TableLedger(URL, client=client)
+    assert reopened.heartbeat_checkpoint(**key) == waiting
+    released = reopened.record("heartbeat_checkpoint", **key, phase="released",
+                               baseline=waiting["baseline"], observed={"state": "MERGED"})
+    assert TableLedger(URL, client=client).heartbeat_checkpoint(**key) == released
+    assert reopened.heartbeat_checkpoint(43, key["directive"]) is None
+    assert reopened.heartbeat_checkpoint(42, key["directive"].replace("pr 7", "pr 8")) is None
+    assert client.partitions[0].startswith("heartbeat-42-")
+    assert client.partitions[0] == client.partitions[1]
+    assert len(set(client.partitions)) == 3
+
+
 def test_startup_and_restored_stop(monkeypatch, caplog):
     monkeypatch.setenv('CONTAINER_APP_NAME', 'crew')
     with pytest.raises(TableError, match='CREW_LEDGER_TABLE_URL'):

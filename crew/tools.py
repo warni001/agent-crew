@@ -437,6 +437,82 @@ def pr_checks(repo: str, pr_number: int) -> str:
     })
 
 
+_WATCH_STATUS = {"queued", "in_progress", "completed", "waiting", "requested", "pending"}
+_WATCH_CONCLUSION = {"success", "failure", "neutral", "cancelled", "skipped",
+                     "timed_out", "action_required", "stale", "startup_failure"}
+
+
+def _watch_job_status(status: str, conclusion: str | None) -> list:
+    if (status not in _WATCH_STATUS or (status == "completed") != (conclusion is not None)
+            or (conclusion is not None and conclusion not in _WATCH_CONCLUSION)):
+        raise ValueError("invalid job status or conclusion")
+    return [status, conclusion]
+
+
+def heartbeat_snapshot(repo: str, kind: str, number: int) -> dict:
+    """Read a single same-repo target. Not an agent tool."""
+    _check_repo(repo)
+    if type(number) is not int or number <= 0 or kind not in ("pr", "deployment"):
+        raise ValueError("expected a PR number or deployment run ID")
+
+    def read(args):
+        # Keep each GitHub read short relative to the 60-second poll.
+        return json.loads(_run(["gh", *args], timeout=10, raw_stdout=True))
+
+    if kind == "pr":
+        pr = read(["pr", "view", str(number), "--repo", f"github.com/{repo}", "--json",
+                   "number,state,headRefOid,mergeable,statusCheckRollup"])
+        state, head, mergeable = pr["state"], pr["headRefOid"], pr["mergeable"]
+        checks = pr["statusCheckRollup"]
+        if checks is None:  # gh can return null when there is no rollup.
+            checks = []
+        if (type(pr["number"]) is not int or pr["number"] != number
+                or state not in {"OPEN", "CLOSED", "MERGED"} or not _valid_sha(head)
+                or mergeable not in {"MERGEABLE", "CONFLICTING", "UNKNOWN"}
+                or not isinstance(checks, list)):
+            raise ValueError("invalid PR state")
+        normalized = []
+        for check in checks:
+            if "context" in check:
+                name, status = check["context"], check["state"]
+                if status not in {"EXPECTED", "PENDING", "SUCCESS", "ERROR", "FAILURE"}:
+                    raise ValueError("invalid commit status")
+                values = ["context", status, None]
+            else:
+                name = check["name"]
+                # gh may represent a pending check's absent conclusion as an empty string.
+                status, conclusion = check["status"].lower(), check["conclusion"]
+                if conclusion is not None and not isinstance(conclusion, str):
+                    raise ValueError("invalid check conclusion")
+                values = ["check", *_watch_job_status(status, conclusion.lower() if conclusion else None)]
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("missing check name")
+            normalized.append([name, *values])
+        return {"state": state, "head": head, "mergeable": mergeable,
+                "checks": sorted(normalized, key=json.dumps)}
+
+    endpoint = f"repos/{repo}/actions/runs/{number}"
+    run = read(["api", "--hostname", "github.com", endpoint])
+    attempt = run["run_attempt"]
+    if (type(run["id"]) is not int or run["id"] != number or run["event"] != "push"
+            or run["head_branch"] != "main" or run["path"] != ".github/workflows/crew-image.yml"
+            or type(attempt) is not int or attempt < 1):
+        raise ValueError("expected a crew-image.yml push run on main")
+    # shortcut: this workflow fits one page; paginate if it grows beyond 100 jobs.
+    payload = read(["api", "--hostname", "github.com", f"{endpoint}/attempts/{attempt}/jobs?per_page=100"])
+    jobs = payload["jobs"]
+    if (not isinstance(jobs, list) or type(payload["total_count"]) is not int
+            or len(jobs) != payload["total_count"]):
+        raise ValueError("incomplete deployment job list")
+    deploy = [job for job in jobs if job["name"] == "deploy"]
+    if len(deploy) > 1:
+        raise ValueError("multiple deployment jobs")
+    if not deploy:
+        return {"deploy": None}
+    job = deploy[0]
+    return {"deploy": _watch_job_status(job["status"], job["conclusion"])}
+
+
 def _pr_view(repo: str, pr_number: int, fields: str) -> dict:
     _check_repo(repo)
     if type(pr_number) is not int or pr_number <= 0:

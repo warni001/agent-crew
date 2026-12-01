@@ -66,8 +66,12 @@ def test_has_heartbeat_counts_only_listed_events_after_since(rw):
     assert rw.has_heartbeat([_entry("task_finished", _ts(6, 35, 17))], since)
     assert rw.has_heartbeat([_entry("spend", _ts(6, 35, 17))], since)
     assert not rw.has_heartbeat([_entry("task_started", _ts(6, 33, 0))], since)
-    # A stalled run writes task_started first, so task_stalled alone is
-    # not a heartbeat signal — only the three listed events count.
+    fresh = _entry("heartbeat_poll", _ts(6, 35, 17)) | {"revision": "new"}
+    stale = _entry("heartbeat_poll", _ts(6, 33, 0)) | {"revision": "new"}
+    assert rw.has_heartbeat([fresh], since, "new")
+    assert not rw.has_heartbeat([stale], since, "new")
+    assert not rw.has_heartbeat([fresh], since, "other")
+    # A stall record itself is not a heartbeat signal.
     assert not rw.has_heartbeat([_entry("task_stalled", _ts(6, 35, 17))], since)
     assert not rw.has_heartbeat([{"event": "task_started"}], since)
     assert not rw.has_heartbeat([], since)

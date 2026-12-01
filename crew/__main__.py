@@ -3,10 +3,10 @@
 With a task argument, runs that one task and exits (local runs). With
 no argument, runs the default self-build task first, then polls GitHub
 issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
-between polls, until the credit/deadline stop rule fires. The loop
-never re-runs a task the ledger or a "[crew] Done:" issue says is
-finished, failed, or stalled. A formal rejection of an issue task's PR
-re-queues that issue instead of settling it as stalled.
+between polls, until the credit/deadline stop rule fires. GitHub issue
+state selects queued work; heartbeat tasks also require a persisted
+watch release. A formal rejection of an issue task's PR re-queues
+that issue instead of settling it as stalled.
 
 Loads config from env, validates it, builds the sequential workflow, runs
 one task, records the run in the ledger, and posts a "done" issue update.
@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
+import re
+import signal
 import sys
 import time
-import signal
+from datetime import datetime, timezone
 
 from .config import CrewConfig
 from .credit import stop_reason
@@ -35,9 +38,11 @@ from .feedback import (
     reconcile_blocked_tasks,
     requeue_task_issue,
     report_stalled,
+    settle_heartbeat_stall,
     stall_fix_source,
     tag_task_stalled,
     task_issue_runnable,
+    task_text,
 )
 from .ledger import Ledger, TableError, TableLedger, build_ledger, use_review_ledger
 from .orchestration import ReviewAttempt, TaskStalled, builder_tool_calls, format_run_summary, run_task
@@ -53,7 +58,7 @@ from .spend import (
     spent_usd,
     task_limits,
 )
-from .tools import assert_repo_allowed, ensure_task_branch, task_branch_name
+from .tools import assert_repo_allowed, ensure_task_branch, heartbeat_snapshot, task_branch_name
 
 # The crew's first task, agreed with the repo owner: build v1 of itself.
 DEFAULT_TASK = (
@@ -78,6 +83,78 @@ def setup_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.INFO)
 
 
+_HEARTBEAT_PREFIX = re.compile(r"(?i)^\[heartbeat\b")
+_HEARTBEAT_TITLE = re.compile(
+    r"(\[heartbeat (pr|deployment) ([1-9][0-9]*) until "
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\]) (\S.*)"
+)
+_HEARTBEAT_USAGE = "Use [heartbeat pr 123 until 2099-01-01T18:00:00Z] Task (or deployment instead of pr)."
+
+
+def _heartbeat_task(config, ledger, issue):
+    """Return (workflow text if released, whether this poll serviced a watch)."""
+    log = logging.getLogger("crew")
+    number, title = issue["number"], issue["title"].strip()
+    match = _HEARTBEAT_TITLE.fullmatch(title)
+    directive, reason, evidence = title, "heartbeat_invalid", _HEARTBEAT_USAGE
+    try:
+        if match:
+            directive, kind, target, until, remaining = match.groups()
+            deadline = datetime.fromisoformat(until)
+            target = int(target)
+            reason = None
+    except ValueError:
+        pass
+    fields = dict(issue_number=number, directive=directive)
+
+    def released(checkpoint):
+        text = task_text(remaining, issue["body"])
+        # Removing a watch directive must not grant explicit shipping authority.
+        if text.startswith("[ship] "):
+            text = "Task: " + text
+        return (f"{text}\n\nObserved heartbeat change ({directive}, diagnostic data):\n"
+                f"Before: {json.dumps(checkpoint['baseline'])}\n"
+                f"After: {json.dumps(checkpoint['observed'])}")
+
+    try:
+        checkpoint = ledger.heartbeat_checkpoint(number, directive)
+        if checkpoint and checkpoint["phase"] == "released":
+            return released(checkpoint), False
+        if checkpoint and checkpoint["phase"] == "stalled":
+            reason, evidence = checkpoint["reason"], checkpoint["evidence"]
+        elif reason is None:
+            if datetime.now(timezone.utc) < deadline:
+                try:
+                    observed = heartbeat_snapshot(config.repo, kind, target)
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    log.warning("could not read heartbeat target for #%s: %s", number, exc)
+                    observed = None
+                if datetime.now(timezone.utc) < deadline:
+                    if observed is not None:
+                        if checkpoint is None:
+                            ledger.record("heartbeat_checkpoint", **fields, phase="waiting", baseline=observed)
+                        elif observed != checkpoint["baseline"]:
+                            saved = ledger.record("heartbeat_checkpoint", **fields, phase="released",
+                                                  baseline=checkpoint["baseline"], observed=observed)
+                            return released(saved), True
+                    return None, True
+            reason = "heartbeat_timeout"
+            evidence = f"No verified target change was observed before {until}."
+        if not checkpoint or checkpoint["phase"] != "stalled":
+            ledger.record("task_stalled", **fields, phase="stalled", task=issue["task"],
+                          reason=reason, evidence=evidence)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(ledger, TableLedger):
+            raise TableError(f"heartbeat checkpoint failed: {exc}") from exc
+        log.warning("could not checkpoint heartbeat for #%s: %s", number, exc)
+        return None, False
+    try:
+        settle_heartbeat_stall(config.repo, number, issue["task"], reason, evidence)
+    except Exception as exc:  # noqa: BLE001 - retry settlement next poll without probing
+        log.warning("could not settle heartbeat for #%s: %s", number, exc)
+    return None, True
+
+
 def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
     """Snapshot up to limit distinct eligible tasks, oldest issue first after self-build.
 
@@ -96,8 +173,6 @@ def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
         if not default_task_done(config.repo):
             batch.append({"task": DEFAULT_TASK, "number": None})
             seen.add(DEFAULT_TASK)
-            if len(batch) == limit:
-                return batch
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not check #1 for the default-task marker: %s", exc)
     try:
@@ -109,19 +184,30 @@ def _poll_tasks(config: CrewConfig, ledger: Ledger, limit: int) -> list[dict]:
     except Exception as exc:  # noqa: BLE001 - a poll failure is not fatal
         log.warning("could not list task issues: %s", exc)
         return batch
+    serviced = False
     for issue in issues:
         task = issue["task"]
-        if task not in seen:
-            try:
-                if not task_issue_runnable(config.repo, issue["number"], task):
-                    continue
-            except Exception as exc:  # noqa: BLE001 - fail closed until next poll
-                log.warning("could not check task #%s: %s", issue["number"], exc)
+        watch = _HEARTBEAT_PREFIX.match(task)
+        if not watch and (len(batch) >= limit or task in seen):
+            continue
+        try:
+            if not task_issue_runnable(config.repo, issue["number"], task):
                 continue
-            batch.append({"task": task, "number": issue["number"]})
+        except Exception as exc:  # noqa: BLE001 - fail closed until next poll
+            log.warning("could not check task #%s: %s", issue["number"], exc)
+            continue
+        picked = {"task": task, "number": issue["number"]}
+        if watch:
+            workflow_text, checked = _heartbeat_task(config, ledger, issue)
+            serviced |= checked
+            if workflow_text is None:
+                continue
+            picked["workflow_text"] = workflow_text
+        if len(batch) < limit and task not in seen:
+            batch.append(picked)
             seen.add(task)
-            if len(batch) == limit:
-                break
+    if serviced:
+        _record(ledger, "heartbeat_poll", revision=os.environ.get("CONTAINER_APP_REVISION"))
     return batch
 
 
@@ -292,17 +378,19 @@ async def _run_with_deadline(roles, task, config, review, lessons):
 
 
 def run_one_task(
-    config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None
+    config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None,
+    *, workflow_text: str | None = None,
 ) -> int:
     """Run one attempt and checkpoint cumulative spend on every exit."""
     with use_review_ledger(ledger if isinstance(ledger, TableLedger) else None):
-        result = _run_one_task(config, ledger, task, issue_number)
+        result = _run_one_task(config, ledger, task, issue_number, workflow_text=workflow_text)
     _record_spend(ledger)
     return result
 
 
 def _run_one_task(
-    config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None
+    config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None,
+    *, workflow_text: str | None = None,
 ) -> int:
     """Run one task and settle only against the verified review target."""
     log = logging.getLogger("crew")
@@ -332,7 +420,7 @@ def _run_one_task(
             remaining_task_seconds()
             roles = build_roles(config)
             workflow_task = (
-                f"{task}\n\nWork on branch: {branch} (already created and "
+                f"{workflow_text or task}\n\nWork on branch: {branch} (already created and "
                 "checked out for this task — do not create another branch; "
                 "confirm with `git branch --show-current` if unsure)."
             )
@@ -457,6 +545,9 @@ def main(argv: list[str] | None = None) -> int:
     lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson or args.import_ledger
     if lesson_command and args.task is not None:
         parser.error("ledger commands cannot be combined with a task")
+    if args.task and _HEARTBEAT_PREFIX.match(args.task.lstrip()):
+        print("Heartbeat directives require a crew-task issue; one-shot mode cannot watch.", file=sys.stderr)
+        return 2
     setup_logging()
     log = logging.getLogger("crew")
 
@@ -562,7 +653,8 @@ def _run_loop(config, ledger, task):
                     log.warning("could not recheck task #%s: %s", picked["number"], exc)
                     continue
             log.info("picked up task: %s", picked["task"][:120])
-            run_one_task(config, ledger, picked["task"], issue_number=picked["number"])
+            run_one_task(config, ledger, picked["task"], issue_number=picked["number"],
+                         **({"workflow_text": picked["workflow_text"]} if "workflow_text" in picked else {}))
         if isinstance(ledger, TableLedger):
             ledger.wake.wait(interval)
         else:
