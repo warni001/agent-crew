@@ -1204,6 +1204,150 @@ def test_issue_with_new_blocker_is_not_runnable(main_mod, blocked_queue):
     assert main_mod.task_issue_runnable(config.repo, 113, "Source\n\nOriginal body")
 
 
+@pytest.mark.parametrize("overrides", [
+    pytest.param({}, id="complete"),
+    pytest.param({"enforcing_code": None}, id="missing-enforcer"),
+    pytest.param({"enforcing_code": {"file": "crew/orchestration.py", "function": "run_task"}},
+                 id="wrong-enforcer"),
+    pytest.param({"files": ["crew/roles.py"]}, id="omitted-enforcing-file"),
+    pytest.param({"files": ["crew/orchestration.py", "missing.py"]}, id="untracked-file"),
+    pytest.param({"files": ["crew/orchestration.py", ".github/workflows/ci.yml"]}, id="workflow-file"),
+    pytest.param({"candidates": [{"name": "Explicit create entries", "tradeoff": "Changes the gate"}] * 2},
+                 id="not-distinct"),
+    pytest.param({"candidates": [{"name": "Explicit create entries", "tradeoff": "Changes the gate"}]},
+                 id="too-few-candidates"),
+    pytest.param({"chosen": "Not a candidate"}, id="unknown-choice"),
+    pytest.param({"rationale": " "}, id="missing-rationale"),
+    pytest.param({"evidence": "Not an observed error"}, id="unsupported-evidence"),
+])
+def test_planner_stall_diagnosis_filing(main_mod, feedback_mod, blocked_queue, monkeypatch, overrides):
+    config, ledger, source, _, _, _, settings, _ = blocked_queue
+    settings["linked"] = False
+    source.update(title="[ship] Split role instructions into skills",
+                  body="Create skills/planner/SKILL.md for the planner procedure.")
+    original = source["body"]
+    roles = require_crew("roles")
+    # Decision tail from 41aa723^: #204's gate had no create representation.
+    old_gate = '''\
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        return "Planner's Files list must contain the paths to change."
+    for path in paths:
+        if listed is not None and path not in listed:
+            return f"Planner did not find {path!r} in the repo file listing."
+        if path not in verified:
+            return f"Planner did not verify {path!r} in the task checkout."
+    return None
+'''
+    monkeypatch.setattr(roles, "_PLANNER_GATE_SOURCE", old_gate)
+    declaration = 'Files: ["skills/planner/SKILL.md"]'
+    evidence = "Planner did not find 'skills/planner/SKILL.md' in the repo file listing."
+    proposal = dict(
+        title="Accept explicit create entries in the planner gate",
+        evidence=evidence,
+        enforcing_code=dict(file="crew/orchestration.py", function="_plan_read_problem"),
+        mechanism=("The old gate required every edit path to appear in the tracked-file listing, "
+                   "so it rejected the new skill path. Validate explicit create entries separately."),
+        candidates=[
+            dict(name="Seed the files", tradeoff="Unblocks one branch but adds setup."),
+            dict(name="Change planner instructions", tradeoff="Cannot change what the old gate accepts."),
+            dict(name="Explicit create entries",
+                 tradeoff="Changes the gate while preserving verification for existing edits."),
+        ],
+        chosen="Explicit create entries",
+        rationale="Supports new files while retaining verification for existing edits.",
+        files=["crew/orchestration.py"],
+    )
+    agent = mock.Mock(run=mock.AsyncMock(return_value=json.dumps(proposal | overrides)))
+    factory = mock.Mock(return_value=agent)
+    monkeypatch.setattr(roles, "Agent", factory)
+    monkeypatch.setattr(roles, "make_chat_client", mock.Mock())
+    monkeypatch.setattr(roles, "list_repo_files", lambda: (
+        "crew/orchestration.py\ncrew/roles.py\n.github/workflows/ci.yml\n"
+    ))
+    created = mock.Mock(return_value=f"https://github.com/{config.repo}/issues/130")
+    monkeypatch.setattr(feedback_mod, "open_issue", created)
+    task = feedback_mod.task_text(source["title"], original)
+    main_mod._propose_stall_fix(config, ledger, task, 113, "planner_unverified", evidence,
+                               planner_declaration=declaration)
+
+    agent.run.assert_awaited_once()
+    diagnostic = json.loads(agent.run.await_args.args[0])
+    assert diagnostic["evidence"] == evidence
+    assert diagnostic["task"] == task
+    assert diagnostic["enforcing_source"] == old_gate
+    assert diagnostic["planner_declaration"] == declaration
+    assert "tools" not in factory.call_args.kwargs
+    if overrides:
+        created.assert_not_called()
+        assert source["body"] == original
+        assert not ledger.stall_fix_requested(113, 0)
+        return
+
+    created.assert_called_once()
+    repo, title, body = created.call_args.args
+    assert (repo, title) == (config.repo, f"[ship] {proposal['title']}")
+    assert "crew/orchestration.py::_plan_read_problem" in body
+    assert f"> {evidence}" in body
+    assert proposal["mechanism"] in body
+    assert 'Files: ["crew/orchestration.py"]' in body
+    for candidate in proposal["candidates"]:
+        assert f"{candidate['name']} — {candidate['tradeoff']}" in body
+    assert f"Chosen fix: {proposal['chosen']}" in body
+    assert proposal["rationale"] in body
+    assert source["body"] == original + "\nblocked-by: #130\n"
+
+
+@pytest.mark.parametrize("source_available", [True, False])
+def test_planner_stall_diagnosis_holds_correct_rejection(
+    main_mod, feedback_mod, blocked_queue, monkeypatch, source_available,
+):
+    from inspect import getsource
+
+    from test_plan_listing import _plan_response
+
+    config, ledger, source, _, _, _, settings, _ = blocked_queue
+    settings["linked"] = False
+    source.update(title="Edit an existing file", body="Update the README.md introduction.")
+    original = source["body"]
+    roles = require_crew("roles")
+    orch = require_crew("orchestration")
+    gate_source = getsource(orch._plan_read_problem)
+    if not source_available:
+        monkeypatch.setattr(roles, "_PLANNER_GATE_SOURCE", None)
+
+    listing = "crew/orchestration.py\n"
+    planner = mock.Mock(run=mock.AsyncMock(return_value=_plan_response(
+        listing=listing, reads=("README.md",), files=["README.md"],
+    )))
+    monkeypatch.setattr(main_mod, "build_roles", lambda config: {"planner": planner})
+    agent = mock.Mock(run=mock.AsyncMock(return_value="null"))
+    factory = mock.Mock(return_value=agent)
+    monkeypatch.setattr(roles, "Agent", factory)
+    monkeypatch.setattr(roles, "make_chat_client", mock.Mock())
+    monkeypatch.setattr(roles, "list_repo_files", lambda: listing + "README.md\n")
+    monkeypatch.setattr(feedback_mod, "open_issue", created := mock.Mock())
+    _stall_mocks(main_mod, monkeypatch)
+
+    task = feedback_mod.task_text(source["title"], original)
+    assert main_mod.run_one_task(config, ledger, task, 113) == 1
+    [stall] = [row for row in ledger.entries()
+               if row["event"] == "task_stalled" and row.get("issue_number") == 113]
+    assert stall["reason"] == "planner_unverified"
+    assert stall["evidence"] == "Planner did not find 'README.md' in the repo file listing."
+    if source_available:
+        agent.run.assert_awaited_once()
+        diagnostic = json.loads(agent.run.await_args.args[0])
+        assert diagnostic["task"] == task
+        assert diagnostic["enforcing_source"] == gate_source
+        assert diagnostic["planner_declaration"] == 'Files: ["README.md"]'
+        assert diagnostic["evidence"].startswith(stall["evidence"] + "\n\n")
+    else:
+        factory.assert_not_called()
+    created.assert_not_called()
+    assert source["body"] == original
+    assert not ledger.stall_fix_requested(113, 0)
+
+
 @pytest.mark.parametrize("end", ["merged", "unmerged", "no diagnosis", "second stall", "cap", "unlinked"])
 def test_stall_fix_handoff(main_mod, feedback_mod, blocked_queue, monkeypatch, end):
     config, ledger, source, fix, report, _, settings, comments = blocked_queue
@@ -1232,8 +1376,15 @@ def test_stall_fix_handoff(main_mod, feedback_mod, blocked_queue, monkeypatch, e
             return issue_api(repo, path, *args, **kwargs)
 
         monkeypatch.setattr(feedback_mod, "_issue_api", reject_link)
-    proposal = dict(title="Fix the planner gate", evidence="Exact observed error",
-                    mechanism="Match the file result by call ID", files=["crew/orchestration.py"])
+    proposal = dict(
+        title="Fix the planner gate", evidence="Exact observed error",
+        enforcing_code=dict(file="crew/orchestration.py", function="_plan_read_problem"),
+        mechanism="The gate pairs reads with the wrong results.",
+        candidates=[dict(name="Match by call ID", tradeoff="Requires IDs on tool calls."),
+                    dict(name="Match by position", tradeoff="Breaks for reordered results.")],
+        chosen="Match by call ID", rationale="Works with reordered results.",
+        files=["crew/orchestration.py"],
+    )
     monkeypatch.setattr(main_mod, "diagnose_stall", diagnose := mock.AsyncMock(
         return_value=None if end == "no diagnosis" else proposal))
     monkeypatch.setattr(main_mod, "run_task", mock.AsyncMock(side_effect=
