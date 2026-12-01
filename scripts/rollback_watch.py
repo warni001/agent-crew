@@ -308,7 +308,7 @@ def watch(
                 replica_states(runner, resource_group, app, new_revision)
             )
             entries = table.entries()
-            heartbeat = has_heartbeat(entries, since)
+            heartbeat = has_heartbeat(entries, since, revision=new_revision)
             queued = has_queued_task(runner, repo, entries)
         except Exception as exc:
             # A failed read is not a signal either way: fail loudly

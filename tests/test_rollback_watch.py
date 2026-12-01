@@ -268,6 +268,30 @@ def test_watch_healthy_when_running_and_heartbeat(rw):
     assert runner.rollback_commands() == []
 
 
+@pytest.mark.parametrize(("fields", "healthy"), [
+    pytest.param({"revision": "ca-agent-crew--deploy-abcdef0"}, True, id="matching"),
+    pytest.param({"revision": "ca-agent-crew--deploy-1234567"}, False, id="other"),
+    pytest.param({}, False, id="missing"),
+])
+def test_watch_requires_matching_revision_for_heartbeat_poll(rw, fields, healthy):
+    clock = FakeClock(_ts(6, 35, 17))
+    runner = FakeRunner(
+        ledger_text=_ledger(_entry("heartbeat_poll", clock.now()) | fields),
+        done_issues_json=json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}]),
+        task_issues_json=json.dumps([{"number": 48, "title": "Follow up", "body": ""}]),
+    )
+    result = _watch(rw, runner, clock)
+    if healthy:
+        assert result == rw.EXIT_HEALTHY
+        assert runner.rollback_commands() == []
+    else:
+        assert result == rw.EXIT_ROLLED_BACK
+        assert [(c[3], c[-1]) for c in runner.rollback_commands()] == [
+            ("activate", "ca-agent-crew--deploy-1234567"),
+            ("deactivate", "ca-agent-crew--deploy-abcdef0"),
+        ]
+
+
 def test_watch_crash_loop_rolls_back(rw):
     clock = FakeClock(_ts(6, 35, 0))
     runner = FakeRunner(replica_states="Failed", ledger_text="")
