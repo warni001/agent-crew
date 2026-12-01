@@ -14,6 +14,7 @@ classic endpoint returns real text.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from agent_framework_openai import OpenAIChatClient
 
 from .clients import build_chat_client
 from .config import CrewConfig
+from .orchestration import _plan_read_problem
 from .spend import check_task_cost, remaining_task_seconds
 from .tools import (
     BUILD_TOOLS,
@@ -112,10 +114,21 @@ def _nonempty_line(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and value.isprintable()
 
 
-async def diagnose_stall(config: CrewConfig, reason: str, evidence: str) -> dict | None:
+# Capture at import, before a task checkout can replace orchestration.py.
+try:
+    _PLANNER_GATE_SOURCE = inspect.getsource(_plan_read_problem)
+except (OSError, TypeError, UnicodeError):
+    _PLANNER_GATE_SOURCE = None
+
+
+async def diagnose_stall(config: CrewConfig, reason: str, evidence: str, *, task: str,
+                         planner_declaration: str | None = None) -> dict | None:
     """One counted, tool-free turn; only validated proposals reach feedback."""
-    expected = ({"file": "crew/orchestration.py", "function": "_plan_read_problem"}
-                if reason == "planner_unverified" else None)
+    expected = None
+    if reason == "planner_unverified":
+        if not _PLANNER_GATE_SOURCE:
+            return None
+        expected = {"file": "crew/orchestration.py", "function": "_plan_read_problem"}
     async with asyncio.timeout(remaining_task_seconds()):
         tracked = set(list_repo_files().splitlines())
         agent = Agent(
@@ -133,13 +146,17 @@ async def diagnose_stall(config: CrewConfig, reason: str, evidence: str) -> dict
                 "distinct objects with name and a one-line tradeoff), chosen (the exact name of "
                 "one candidate), rationale (why it wins), and files (existing tracked paths to "
                 "change, including the enforcing file). Use expected_enforcing_code when supplied; "
-                "return null if the evidence does not show a defect in that gate. Compare fixes "
-                "to the enforcing rule, not just the instructions that led to its rejection. " + _SCOPE
+                "use enforcing_source to compare the planner declaration and source task's intent "
+                "against what the running gate actually accepts. Return null for a correct rejection "
+                "or insufficient evidence. Compare fixes to the enforcing rule, not just the "
+                "instructions that led to its rejection. " + _SCOPE
             ),
         )
-        reply = await agent.run(json.dumps(dict(reason=reason, evidence=evidence, files=sorted(tracked),
-                                                expected_enforcing_code=expected)),
-                                session=agent.create_session())
+        diagnostic = dict(reason=reason, evidence=evidence, task=task, files=sorted(tracked),
+                          expected_enforcing_code=expected)
+        if expected is not None:
+            diagnostic.update(enforcing_source=_PLANNER_GATE_SOURCE, planner_declaration=planner_declaration)
+        reply = await agent.run(json.dumps(diagnostic), session=agent.create_session())
         remaining_task_seconds()
         check_task_cost()
     try:

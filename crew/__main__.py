@@ -314,7 +314,7 @@ def _settle_task_issue(
     return closed
 
 
-def _propose_stall_fix(config, ledger, task, issue_number, reason, evidence):
+def _propose_stall_fix(config, ledger, task, issue_number, reason, evidence, *, planner_declaration=None):
     # Delivery and resource limits are not evidence of a fixable loop defect.
     if reason not in {"planner_unverified", "builder_no_action", "builder_no_pr", "no_review"}:
         return
@@ -333,7 +333,9 @@ def _propose_stall_fix(config, ledger, task, issue_number, reason, evidence):
         # shortcut: a single diagnostic turn outside the ended attempt; use a
         # shared remaining budget if diagnosis becomes part of the workflow.
         with task_limits(config.task_cost_limit_usd, config.task_time_limit_minutes):
-            proposal = asyncio.run(diagnose_stall(config, reason, evidence))
+            proposal = asyncio.run(diagnose_stall(
+                config, reason, evidence, task=task, planner_declaration=planner_declaration,
+            ))
         if proposal and not stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
             if stall_fix_source(config.repo, issue_number, task) != source:
                 return
@@ -484,7 +486,11 @@ def _run_one_task(
             print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
         if _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}",
                               task=task, stalled=True):
-            _propose_stall_fix(config, ledger, task, issue_number, reason, summary)
+            declaration = None
+            if reason == "planner_unverified" and outputs:
+                declaration = str(outputs[0]).partition("\n")[0]
+            _propose_stall_fix(config, ledger, task, issue_number, reason, summary,
+                               planner_declaration=declaration)
         return 1
     _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"], acknowledge=True,
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs])
