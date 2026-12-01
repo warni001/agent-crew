@@ -63,6 +63,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from agent_framework import AgentResponse, Content, Message
@@ -99,9 +100,10 @@ _BUILDER_MAX_ATTEMPTS = 3
 # response already violated; the gate, not the wording, is what
 # enforces it.
 _BUILDER_RETRY_NUDGE = (
-    "Your previous response made no tool calls. Call read_file on "
-    "the first file the planner named in the plan above, then "
-    "implement it, run the tests, commit and push; reuse the task PR if open. "
+    "Your previous response made no tool calls. For an existing file in the plan above, "
+    "call read_file first. For a create entry, use create_file without reading the target "
+    "(start with the reproduction if needed). Then implement the plan, run the tests, "
+    "commit and push; reuse the task PR if open. "
     "Do not answer in prose without calling a tool first."
 )
 
@@ -194,9 +196,41 @@ def _plan_read_problem(response: Any) -> str | None:
         paths = json.loads(first_line.removeprefix("Files: "))
     except ValueError:
         return "Planner's Files list is not valid JSON."
-    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+    if not isinstance(paths, list) or not paths:
         return "Planner's Files list must contain the paths to change."
-    for path in paths:
+    tracked = None
+    for entry in paths:
+        create = isinstance(entry, dict) and entry.keys() == {"create"}
+        path = entry["create"] if create else entry
+        if not isinstance(path, str) or not path.strip():
+            return f"Invalid Files entry {entry!r}: expected a path or a single-key create object."
+        declared = Path(path)
+        if declared.is_absolute() or not declared.parts or ".." in declared.parts or "\0" in path:
+            return f"Invalid Files path {path!r}: expected a repo-relative file path without traversal."
+        try:
+            target = tools._inside_repo(path)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return f"Invalid Files path {path!r}: {exc}"
+        root = tools._repo_root()
+        resolved = target.relative_to(root)
+        for location in (declared, resolved):
+            if location.is_relative_to(".github/workflows") or ".git" in location.parts:
+                return f"Invalid Files path {path!r}: workflows and Git metadata are human-only."
+        if create:
+            if listed is None:
+                return f"Planner must list tracked files before declaring create target {path!r}."
+            if tracked is None:
+                # The display listing can quote filenames; check the index verbatim.
+                try:
+                    tracked = set(tools._run(["git", "ls-files", "-z"], raw_stdout=True).split("\0"))
+                except TaskLimitExceeded:
+                    raise
+                except (RuntimeError, OSError) as exc:
+                    return f"Cannot verify create target {path!r}: {exc}"
+            if (declared.as_posix() in tracked or resolved.as_posix() in tracked
+                    or target.exists() or (root / declared).is_symlink()):
+                return f"Cannot create {path!r}: the target already exists or is tracked."
+            continue
         if listed is not None and path not in listed:
             return f"Planner did not find {path!r} in the repo file listing."
         if path not in verified:

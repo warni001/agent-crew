@@ -5,8 +5,8 @@ not exist (src/crew/tools.py, tests/test_tools.py, crew/workflow.py,
 crew/loop.py, tests/test_loop.py, tests/test_orchestration.py). The
 #126 fail-fast gate caught each invention after the fact and killed
 the run — a tripwire, not a cure. The cure is a listing tool: the
-planner calls list_repo_files first and declares Files: only from
-that listing, and the gate rejects a path that is not in the listing.
+planner calls list_repo_files first and declares existing edits from
+that listing. Only an explicit create entry may name a new file.
 
 All model calls are faked; no network.
 """
@@ -81,16 +81,12 @@ def test_list_repo_files_in_read_and_all_tools(tools_mod):
 
 
 def test_planner_instruction_lists_files_first():
-    """The planner lists the tree before planning and declares Files:
-    only from that listing — a path not in the listing is never
-    declared and never read."""
     roles_mod = require_crew("roles")
     text = re.sub(r"\s+", " ", roles_mod._PLANNER_INSTRUCTIONS)
     assert "call list_repo_files to list the tracked files" in text
-    assert "Declare Files: only from that listing" in text
-    assert "never declared and never read" in text
-    # The old read-first rule survives: every file to change is read.
-    assert "read every file to change with read_file" in text
+    assert "use its exact path from the listing and read it with read_file" in text
+    assert 'Files: ["crew/roles.py", {"create": "skills/planner.md"}]' in text
+    assert "declare it with a create entry and do not try to read it" in text
 
 
 def test_gate_accepts_listed_and_read_plan():
@@ -103,20 +99,65 @@ def test_gate_accepts_listed_and_read_plan():
     assert orch_mod._plan_read_problem(response) is None
 
 
-def test_gate_rejects_path_missing_from_listing():
-    """A declared path that is not in the listing fails fast with the
-    path named — even when the read succeeded, because a read can
-    succeed on an untracked file that exists on disk."""
+def test_gate_accepts_new_skills_with_existing_edit(tmp_path, monkeypatch):
     orch_mod = require_crew("orchestration")
+    monkeypatch.chdir(tmp_path)
+    index = Mock(return_value="crew/roles.py\0")
+    monkeypatch.setattr(orch_mod.tools, "_run", index)
     response = _plan_response(
         listing="crew/roles.py\n",
-        reads=("crew/roles.py", "crew/new.py"),
-        files=["crew/roles.py", "crew/new.py"],
+        reads=("crew/roles.py",),
+        files=["crew/roles.py", {"create": "skills/planner.md"}, {"create": "skills/builder.md"}],
     )
-    problem = orch_mod._plan_read_problem(response)
-    assert problem is not None
+    assert orch_mod._plan_read_problem(response) is None
+    index.assert_called_once_with(["git", "ls-files", "-z"], raw_stdout=True)
+
+
+@pytest.mark.parametrize("listed, reads, diagnostic", [
+    ("crew/roles.py\n", ("crew/roles.py",), "repo file listing"),
+    ("crew/roles.py\n", ("crew/roles.py", "crew/new.py"), "repo file listing"),
+    ("crew/roles.py\ncrew/new.py\n", ("crew/roles.py",), "did not verify"),
+])
+def test_gate_requires_listing_membership_and_read_for_edits(listed, reads, diagnostic):
+    orch_mod = require_crew("orchestration")
+    problem = orch_mod._plan_read_problem(_plan_response(
+        listing=listed, reads=reads, files=["crew/roles.py", "crew/new.py"],
+    ))
     assert "crew/new.py" in problem
-    assert "repo file listing" in problem
+    assert diagnostic in problem
+
+
+@pytest.mark.parametrize("path, diagnostic", [
+    ("../outside.md", "repo-relative"),
+    ("/outside.md", "repo-relative"),
+    ("external/new.md", "outside the repo checkout"),
+    (".github/workflows/new.yml", "human-only"),
+    ("workflow-alias/new.yml", "human-only"),
+    (".git/new", "human-only"),
+    ("existing.md", "already exists"),
+    ("tracked.md", "tracked"),
+])
+def test_gate_rejects_invalid_create_targets(tmp_path, monkeypatch, path, diagnostic):
+    orch_mod = require_crew("orchestration")
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    (root / "external").symlink_to(tmp_path, target_is_directory=True)
+    (root / "workflow-alias").symlink_to(root / ".github/workflows", target_is_directory=True)
+    (root / "existing.md").touch()
+    monkeypatch.setattr(orch_mod.tools, "_run", Mock(return_value="tracked.md\0"))
+    problem = orch_mod._plan_read_problem(_plan_response(
+        listing="", files=[{"create": path}],
+    ))
+    assert path in problem
+    assert diagnostic in problem
+
+
+@pytest.mark.parametrize("entry", [{"create": ""}, {"create": "new.md", "edit": "old.md"}, 42])
+def test_gate_rejects_malformed_file_entries(entry):
+    orch_mod = require_crew("orchestration")
+    problem = orch_mod._plan_read_problem(_plan_response(listing="", files=[entry]))
+    assert "Invalid Files entry" in problem
 
 
 def test_gate_without_listing_keeps_read_verification():
