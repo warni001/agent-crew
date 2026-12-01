@@ -458,11 +458,17 @@ def stall_fix_source(repo: str, number: int, task: str) -> tuple[int, bool] | No
 def file_stall_fix(repo: str, number: int, task: str, proposal: dict) -> None:
     if stall_fix_source(repo, number, task) is None:
         return
+    enforcing = proposal["enforcing_code"]
+    candidates = "\n".join(f"> - {c['name']} — {c['tradeoff']}" for c in proposal["candidates"])
+    rationale = "\n".join(f"> {line}" for line in proposal["rationale"].splitlines())
     body = (
         f"<!-- crew-stall-fix: issue:{number} -->\n\n"
         f"Source stall: https://github.com/{repo}/issues/{number}\n\n"
         "Evidence (diagnostic data):\n\n" + "\n".join(f"> {line}" for line in proposal["evidence"].splitlines())
-        + "\n\nProposed mechanism:\n\n" + "\n".join(f"> {line}" for line in proposal["mechanism"].splitlines()) + "\n\n"
+        + f"\n\nEnforcing code:\n\n> `{enforcing['file']}::{enforcing['function']}`"
+        + "\n\nProposed mechanism:\n\n" + "\n".join(f"> {line}" for line in proposal["mechanism"].splitlines())
+        + f"\n\nCandidate fixes:\n\n{candidates}"
+        + f"\n\n> Chosen fix: {proposal['chosen']}\n>\n{rationale}\n\n"
         + "Files: " + json.dumps(proposal["files"])
     )
     url = open_issue(repo, f"[ship] {proposal['title'].strip()}", body)

@@ -108,8 +108,14 @@ def make_chat_client(config: CrewConfig, model: str) -> OpenAIChatClient:
     return build_chat_client(config.resolve_azure_openai_endpoint(), model)
 
 
+def _nonempty_line(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+
 async def diagnose_stall(config: CrewConfig, reason: str, evidence: str) -> dict | None:
     """One counted, tool-free turn; only validated proposals reach feedback."""
+    expected = ({"file": "crew/orchestration.py", "function": "_plan_read_problem"}
+                if reason == "planner_unverified" else None)
     async with asyncio.timeout(remaining_task_seconds()):
         tracked = set(list_repo_files().splitlines())
         agent = Agent(
@@ -121,11 +127,18 @@ async def diagnose_stall(config: CrewConfig, reason: str, evidence: str) -> dict
                 "Do not propose changes for task implementation mistakes, throttling, hung PRs, "
                 "missing credentials, or changes requiring workflows or permissions. Otherwise "
                 "return only JSON with title (one short line), evidence (an exact excerpt from the "
-                "stall evidence), mechanism (what broke and exactly how to fix it), and files "
-                "(nonempty array of existing tracked paths). " + _SCOPE
+                "stall evidence), enforcing_code (object with file and function identifying the "
+                "code that enforced the failure), mechanism (trace the evidence to the enforcing "
+                "rule and explain exactly what the chosen change fixes), candidates (at least two "
+                "distinct objects with name and a one-line tradeoff), chosen (the exact name of "
+                "one candidate), rationale (why it wins), and files (existing tracked paths to "
+                "change, including the enforcing file). Use expected_enforcing_code when supplied; "
+                "return null if the evidence does not show a defect in that gate. Compare fixes "
+                "to the enforcing rule, not just the instructions that led to its rejection. " + _SCOPE
             ),
         )
-        reply = await agent.run(json.dumps(dict(reason=reason, evidence=evidence, files=sorted(tracked))),
+        reply = await agent.run(json.dumps(dict(reason=reason, evidence=evidence, files=sorted(tracked),
+                                                expected_enforcing_code=expected)),
                                 session=agent.create_session())
         remaining_task_seconds()
         check_task_cost()
@@ -136,13 +149,33 @@ async def diagnose_stall(config: CrewConfig, reason: str, evidence: str) -> dict
     if not isinstance(proposal, dict):
         return None
     title, quote, mechanism, files = (proposal.get(k) for k in ("title", "evidence", "mechanism", "files"))
-    if (isinstance(title, str) and title.strip() and title.isprintable() and len(title) <= 249
+    if not (_nonempty_line(title) and len(title) <= 249
             and isinstance(quote, str) and quote.strip() and quote in evidence
             and isinstance(mechanism, str) and mechanism.strip()
-            and isinstance(files, list) and files and all(isinstance(p, str) and p in tracked
+            and isinstance(files, list) and files and all(_nonempty_line(p) and p in tracked
                 and not p.startswith(".github/workflows/") for p in files)):
-        return proposal
-    return None
+        return None
+    enforcing = proposal.get("enforcing_code")
+    if not (isinstance(enforcing, dict) and enforcing.get("file") in files
+            and _nonempty_line(enforcing.get("function"))
+            and (expected is None or enforcing == expected)):
+        return None
+    candidates, chosen, rationale = (proposal.get(k) for k in ("candidates", "chosen", "rationale"))
+    if not (isinstance(candidates, list) and _nonempty_line(chosen)
+            and isinstance(rationale, str) and rationale.strip()):
+        return None
+    names = set()
+    for candidate in candidates:
+        if not (isinstance(candidate, dict) and _nonempty_line(candidate.get("name"))
+                and _nonempty_line(candidate.get("tradeoff"))):
+            return None
+        name = candidate["name"].strip().casefold()
+        if name in names:
+            return None
+        names.add(name)
+    if len(names) < 2 or not any(candidate["name"] == chosen for candidate in candidates):
+        return None
+    return proposal
 
 
 def build_roles(config: CrewConfig) -> dict[str, Agent]:
