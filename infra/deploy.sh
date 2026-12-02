@@ -22,28 +22,39 @@
 #   3. Warn-only quota pre-check for the three models (quota is the
 #      likeliest deploy blocker; a zero quota fails the model deployments,
 #      not the rest of the template).
-#   4. Deploys infra/main.bicep with infra/main.bicepparam (two Foundry
+#   4. Ensures the webhook secret github-webhook-secret exists in the
+#      Key Vault (generating it with openssl when absent) — BEFORE the
+#      deployment below, because the bicep wires it into the container
+#      and the deployment fails on an unresolvable reference. On a
+#      true first bootstrap the vault does not exist yet, so this step
+#      warns and defers to step 8, and a re-run is needed for the app
+#      revision to pick the secret up.
+#   5. Deploys infra/main.bicep with infra/main.bicepparam (two Foundry
 #      accounts, Container Apps, Key Vault, Log Analytics). The
 #      container image is the sha-tagged image for the current checkout
 #      (CREW_CONTAINER_IMAGE overrides it), and model capacities come
 #      from the environment (GPT_SOL_CAPACITY, GPT_MINI_CAPACITY,
-#      CLAUDE_CAPACITY).
-#   5. Stores the crew's classic PAT (repo scope) in the Key Vault as
+#      CLAUDE_CAPACITY). A deployment that reports Failed does not stop
+#      the script by itself: the Sol/mini model deployments race
+#      (parallel PUTs on one Cognitive Services account) and the loser
+#      fails with RequestConflict, a no-op — the script continues
+#      unless some operation failed for another reason.
+#   6. Stores the crew's classic PAT (repo scope) in the Key Vault as
 #      foundry-agent-crew-gh-pat-repo — from GITHUB_CREW_TOKEN in the
 #      environment (or a repo-root .env, never committed). Warns and
 #      skips when the token is not supplied; the crew cannot reach
 #      GitHub until it is stored.
-#   6. Stores the reviewer's classic token in the Key Vault as
+#   7. Stores the reviewer's classic token in the Key Vault as
 #      ReviewerGitHubToken — from REVIEWER_GITHUB_TOKEN in the
 #      environment (or a repo-root .env, never committed). Skips when
 #      the vault already has it; warns and skips when the token is not
 #      supplied. Without it the reviewer cannot post formal GitHub
 #      reviews, so the merger cannot merge without a human approval.
-#   7. Registers the crew's GitHub webhook: stores a webhook secret
-#      in the Key Vault as github-webhook-secret (generating it with
-#      openssl when absent), then creates or updates the repo webhook
-#      pointing at the container app's ingress FQDN (issues events
-#      only). Without gh, prints the manual steps instead.
+#   8. Registers the crew's GitHub webhook: reuses the secret ensured
+#      in step 4 (creating it now if step 4 deferred it), then creates
+#      or updates the repo webhook pointing at the container app's
+#      ingress FQDN (issues events only). Without gh, prints the manual
+#      steps instead.
 #
 # Re-running is safe: the deployment is incremental, and it keeps the
 # crew running — the image is the sha-tagged image for the current
@@ -165,6 +176,41 @@ if [ -z "${CLAUDE_ORGANIZATION_NAME:-}" ]; then
   echo "warning: CLAUDE_ORGANIZATION_NAME not set; the Claude deployment will be skipped (set it in .env and re-run to add Claude)" >&2
 fi
 
+WEBHOOK_SECRET_NAME="github-webhook-secret"
+
+# Ensure github-webhook-secret exists in the given vault and read its
+# value into WEBHOOK_SECRET (never printed). The bicep wires this
+# secret into the container, so it must exist BEFORE the deployment
+# that references it: call this before the deployment (when the vault
+# already exists) and again after it (covers a true first bootstrap,
+# where the vault did not exist yet). Re-running is safe: an existing
+# secret is reused. The deployer needs Key Vault Secrets Officer both
+# to store a new secret and to read the existing one back (to hand to
+# GitHub); the grant is idempotent.
+ensure_webhook_secret() {
+  local vault_name="$1"
+  local deployer_oid vault_scope
+  deployer_oid="$(az ad signed-in-user show --query id -o tsv)"
+  vault_scope="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$vault_name"
+  if [ -z "$(az role assignment list --assignee "$deployer_oid" --role "Key Vault Secrets Officer" --scope "$vault_scope" --query "[0].id" -o tsv)" ]; then
+    az role assignment create --assignee "$deployer_oid" --role "Key Vault Secrets Officer" --scope "$vault_scope" -o none
+    echo "Granted Key Vault Secrets Officer on $vault_name to the deployer; waiting 45s for propagation..."
+    sleep 45
+  fi
+  if az keyvault secret show --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" >/dev/null 2>&1; then
+    echo "$WEBHOOK_SECRET_NAME already in Key Vault $vault_name; reusing it."
+    WEBHOOK_SECRET="$(az keyvault secret show --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" --query value -o tsv)"
+  elif command -v openssl >/dev/null 2>&1; then
+    WEBHOOK_SECRET="$(openssl rand -hex 32)"
+    az keyvault secret set --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" --value "$WEBHOOK_SECRET" -o none
+    echo "Stored $WEBHOOK_SECRET_NAME in Key Vault $vault_name."
+  else
+    echo "warning: openssl not found and $WEBHOOK_SECRET_NAME is not in the vault; the webhook cannot be registered by this script." >&2
+    echo "  Generate a secret, store it, then register the webhook by hand (steps printed below)." >&2
+    WEBHOOK_SECRET=""
+  fi
+}
+
 echo "Deploying infra/main.bicep ..."
 # Container image: deploy the crew image for the current checkout, so a
 # re-run keeps the crew running instead of restoring the placeholder.
@@ -204,13 +250,56 @@ if [ -n "$DEPLOY_SP_APP_ID" ]; then
   DEPLOY_SP_OID="$(az ad sp show --id "$DEPLOY_SP_APP_ID" --query id -o tsv || true)"
   export DEPLOY_SP_OID
 fi
+# The bicep wires github-webhook-secret into the container, so the
+# secret must exist before the deployment runs — otherwise the
+# deployment fails on the unresolvable reference. Ensure it now (the
+# vault already exists on any run after the first bootstrap); on a
+# true first bootstrap there is no vault yet, so this warns and the
+# post-deployment section ensures it instead.
+WEBHOOK_SECRET=""
+PRE_DEPLOY_VAULT="$(az keyvault list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv 2>/dev/null || true)"
+if [ -n "$PRE_DEPLOY_VAULT" ]; then
+  ensure_webhook_secret "$PRE_DEPLOY_VAULT"
+else
+  echo "warning: no Key Vault in $RESOURCE_GROUP yet — the webhook secret cannot be created until the deployment creates the vault; the post-deployment section will create it (re-run deploy.sh so the app revision picks it up)." >&2
+fi
+
+# A deployment can report Failed while everything that matters
+# landed: the Sol/mini model deployments race each other (parallel
+# PUTs on one Cognitive Services account) and the loser fails with
+# RequestConflict — a no-op, since the live deployment is already
+# what the template declares. Under set -e that Failed record used to
+# kill the script here, before the token and webhook sections ever
+# ran (Dec 2, 2026: the webhook was never registered and no webhook
+# output appeared at all). So run the deployment capturing its
+# status, and fail loudly only when some operation failed for a
+# reason other than RequestConflict.
+set +e
 RESULT="$(az deployment group create \
   --resource-group "$RESOURCE_GROUP" \
   --template-file main.bicep \
   --parameters main.bicepparam \
   --query properties.outputs -o json)"
+DEPLOY_STATUS=$?
+set -e
+if [ "$DEPLOY_STATUS" -ne 0 ]; then
+  FAILED_CODES="$(az deployment operation group list -g "$RESOURCE_GROUP" -n main --query "[?properties.provisioningState=='Failed'].properties.statusMessage.error.code" -o tsv)" || { echo "error: deployment failed and the failure list could not be read; stopping." >&2; exit 1; }
+  NON_CONFLICT_FAILURES="$(echo "$FAILED_CODES" | grep -v -e '^RequestConflict$' -e '^$' || true)"
+  if [ -n "$NON_CONFLICT_FAILURES" ]; then
+    echo "error: deployment failed with errors other than the known parallel-PUT conflict: $NON_CONFLICT_FAILURES" >&2
+    exit 1
+  fi
+  echo "warning: deployment reported Failed, but the only failures are the known parallel-PUT RequestConflict no-op; continuing." >&2
+fi
 
-KEY_VAULT_NAME="$(echo "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["keyVaultName"]["value"])')"
+KEY_VAULT_NAME="$(echo "$RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["keyVaultName"]["value"])' 2>/dev/null || true)"
+if [ -z "$KEY_VAULT_NAME" ]; then
+  # The deployment reported Failed (or printed no outputs), so the
+  # vault name cannot come from its outputs — fall back to the vault
+  # that already exists in the resource group.
+  KEY_VAULT_NAME="$(az keyvault list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv 2>/dev/null || true)"
+fi
+[ -n "$KEY_VAULT_NAME" ] || { echo "error: cannot determine the Key Vault name." >&2; exit 1; }
 
 # GitHub token: the crew's classic PAT (repo scope), stored as
 # foundry-agent-crew-gh-pat-repo. Skips when the vault already has it;
@@ -265,37 +354,15 @@ else
 fi
 
 # Webhook: the receiver lives in the container app, so GitHub needs a
-# webhook pointing at its ingress FQDN. The secret is generated here
-# (openssl) when the vault does not already have it, stored as
-# github-webhook-secret — the bicep wires it into the container, and
-# the same value is handed to GitHub for the webhook config. The
-# secret value is never printed. Re-running is safe: an existing
-# secret is reused, and an existing receiver webhook is updated
-# rather than duplicated. Without gh, the script prints the manual
-# steps instead of failing the deploy.
-WEBHOOK_SECRET_NAME="github-webhook-secret"
-# The deployer needs Key Vault Secrets Officer both to store a new
-# secret and to read the existing one back (to hand to GitHub).
-# Idempotent: a no-op when the role is already assigned.
-DEPLOYER_OID="$(az ad signed-in-user show --query id -o tsv)"
-VAULT_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$KEY_VAULT_NAME"
-if [ -z "$(az role assignment list --assignee "$DEPLOYER_OID" --role "Key Vault Secrets Officer" --scope "$VAULT_SCOPE" --query "[0].id" -o tsv)" ]; then
-  az role assignment create --assignee "$DEPLOYER_OID" --role "Key Vault Secrets Officer" --scope "$VAULT_SCOPE" -o none
-  echo "Granted Key Vault Secrets Officer on $KEY_VAULT_NAME to the deployer; waiting 45s for propagation..."
-  sleep 45
-fi
-if az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$WEBHOOK_SECRET_NAME" >/dev/null 2>&1; then
-  echo "$WEBHOOK_SECRET_NAME already in Key Vault $KEY_VAULT_NAME; reusing it."
-  WEBHOOK_SECRET="$(az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$WEBHOOK_SECRET_NAME" --query value -o tsv)"
-elif command -v openssl >/dev/null 2>&1; then
-  WEBHOOK_SECRET="$(openssl rand -hex 32)"
-  az keyvault secret set --vault-name "$KEY_VAULT_NAME" --name "$WEBHOOK_SECRET_NAME" --value "$WEBHOOK_SECRET" -o none
-  echo "Stored $WEBHOOK_SECRET_NAME in Key Vault $KEY_VAULT_NAME."
-else
-  echo "warning: openssl not found and $WEBHOOK_SECRET_NAME is not in the vault; the webhook cannot be registered by this script." >&2
-  echo "  Generate a secret, store it, then register the webhook by hand (steps printed below)." >&2
-  WEBHOOK_SECRET=""
-fi
+# webhook pointing at its ingress FQDN. The secret was ensured before
+# the deployment (step 4); ensure it again here in case that step
+# deferred it (true first bootstrap — no vault existed yet). The same
+# value is handed to GitHub for the webhook config. The secret value
+# is never printed. Re-running is safe: an existing secret is reused,
+# and an existing receiver webhook is updated rather than duplicated.
+# Without gh, the script prints the manual steps instead of failing
+# the deploy.
+ensure_webhook_secret "$KEY_VAULT_NAME"
 
 # Register the webhook (issues events only) against the app's ingress
 # FQDN. Best-effort: a missing FQDN (ingress off) or a missing gh
@@ -343,7 +410,11 @@ fi
 
 echo
 echo "Done. Key outputs:"
-echo "$RESULT" | python3 -c 'import json,sys; [print("  %s: %s" % (k, v["value"])) for k, v in json.load(sys.stdin).items()]'
+if [ -n "${RESULT:-}" ]; then
+  echo "$RESULT" | python3 -c 'import json,sys; [print("  %s: %s" % (k, v["value"])) for k, v in json.load(sys.stdin).items()]'
+else
+  echo "  (no deployment outputs: the deployment reported Failed — see the warning above. The Key Vault is $KEY_VAULT_NAME.)"
+fi
 echo
 echo "Next steps:"
 echo "  1. If the Claude deployment was skipped, set CLAUDE_ORGANIZATION_NAME"
