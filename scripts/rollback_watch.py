@@ -64,7 +64,7 @@ EXIT_CANNOT_VERIFY = 2
 
 DEFAULT_RESOURCE_GROUP = "rg-agent-crew"
 DEFAULT_APP = "ca-agent-crew"
-DEFAULT_JOB = "ca-agent-crew-job"
+DEFAULT_JOB = "ca-agent-crew-smoke"
 DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or two
 DEFAULT_POLL_SECONDS = 30
 

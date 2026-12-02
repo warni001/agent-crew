@@ -4,12 +4,17 @@ With a task argument, runs that one task and exits (local runs). With
 no argument, runs the default self-build task first, then polls GitHub
 issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
 between polls, until the credit/deadline stop rule fires. The loop
-below is the local default. The deployed app runs
-`python -m crew --receiver` instead: a signed GitHub `issues`
-delivery starts a one-shot Job, and the app does not poll. GitHub issue
-state selects queued work; heartbeat tasks also require a persisted
-watch release. A formal rejection of an issue task's PR re-queues
-that issue instead of settling it as stalled.
+below is the local default. Deployed, the trigger is the reconciler
+Job (`python -m crew --reconcile`, every 2 minutes): it admits any
+open `crew-task` issue the dispatch Table is missing and starts the
+batch Job. A signed GitHub `issues` delivery to the receiver is the
+fast path — instant when a replica is warm — but traffic does not
+wake the app from zero, so a delivery to a cold receiver 503s and
+GitHub never redelivers it; the reconciler is what guarantees the
+work runs. GitHub issue state selects queued work; heartbeat tasks
+also require a persisted watch release. A formal rejection of an
+issue task's PR re-queues that issue instead of settling it as
+stalled.
 
 Loads config from env, validates it, builds the sequential workflow, runs
 one task, records the run in the ledger, and posts a "done" issue update.
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -28,7 +34,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from agent_framework import Content, Message
 
@@ -77,9 +83,10 @@ DEFAULT_TASK = (
 )
 
 # Poll interval in seconds (John, Nov 19, 2026: 1 minute). Overridable
-# via CREW_POLL_SECONDS for local runs. The loop is the local mode —
-# the deployed app runs --receiver and does not poll; a poll is one
-# GitHub API call per interval.
+# via CREW_POLL_SECONDS for local runs. The loop is the local mode.
+# Deployed, the reconciler Job polls every 2 minutes (reconcileCron
+# in the bicep) — a poll is one GitHub API call per interval — and the
+# receiver is the fast path, not the trigger.
 POLL_SECONDS = 60
 
 
@@ -566,9 +573,11 @@ def main(argv: list[str] | None = None) -> int:
                           help="claim the queued dispatch batch and run each task once")
     commands.add_argument("--liveness", action="store_true",
                           help="restart a batch whose execution died")
+    commands.add_argument("--reconcile", action="store_true",
+                          help="admit open crew-task issues the dispatch Table is missing")
     args = parser.parse_args(argv)
     lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson or args.import_ledger
-    operator_command = lesson_command or args.smoke or args.receiver or args.run_batch or args.liveness
+    operator_command = lesson_command or args.smoke or args.receiver or args.run_batch or args.liveness or args.reconcile
     if operator_command and args.task is not None:
         parser.error("operator commands cannot be combined with a task")
     if args.task and _HEARTBEAT_PREFIX.match(args.task.lstrip()):
@@ -623,6 +632,14 @@ def main(argv: list[str] | None = None) -> int:
                 return _run_liveness(config)
             except TableError as exc:
                 print(f"liveness error: {exc}", file=sys.stderr)
+                return 1
+        if args.reconcile:
+            # No model call, so no validate() — like --liveness.
+            assert_repo_allowed(config.repo)
+            try:
+                return _reconcile(config, build_ledger(config))
+            except TableError as exc:
+                print(f"reconcile error: {exc}", file=sys.stderr)
                 return 1
         config.validate()
     except (ValueError, TableError) as exc:
@@ -819,6 +836,74 @@ def _run_liveness(config) -> int:
         log.error("liveness: could not start the Job: %s", exc)
         return 1
     log.info("liveness: restarted the stuck batch")
+    return 0
+
+
+def _reconcile_delivery(repo: str, number: int, task: str) -> str:
+    """Stable delivery identity for one issue's task text.
+
+    The reconciler has no GitHub delivery ID, so it mints one from
+    the issue and its task text: the same text re-admits the same
+    delivery (idempotent — admit returns True on an existing row),
+    and a requeue (changed text) mints a new one. UUIDv5, so the
+    value is a canonical UUID string admit() accepts.
+    """
+    digest = hashlib.sha256(task.encode()).hexdigest()
+    return str(uuid5(NAMESPACE_URL, f"crew-reconcile:{repo}:{number}:{digest}"))
+
+
+def _reconcile(config, ledger) -> int:
+    """Admit every open crew-task issue the dispatch Table is missing.
+
+    The receiver is the fast path — instant when a replica is warm —
+    but traffic does not wake the app from zero (Dec 2, 2026: ~450
+    requests over 90 seconds left 0 replicas), so a delivery to a
+    cold receiver 503s and GitHub never redelivers it. The
+    reconciler is the guarantee underneath: it lists the open
+    `crew-task` issues and admits any with no dispatch row, then
+    starts the batch Job. GitHub state selects the work, not audit
+    history (see _poll_tasks): a closed issue is done, an on-hold
+    issue is excluded by list_task_issues, and issue #1 carries no
+    crew-task label. A row already Done is left alone — the task
+    ran; a still-open issue there means its close failed, and
+    re-running a finished task is not the repair. A failed Job
+    start leaves the row for the liveness run (admit-first), and
+    the run exits 1 so the failure is visible.
+    """
+    log = logging.getLogger("crew")
+    dispatcher = build_dispatcher(config)
+    try:
+        issues = list_task_issues(config.repo)
+    except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
+        log.error("could not list task issues: %s", exc)
+        return 1
+    admitted = 0
+    failed_start = False
+    for issue in issues:
+        number = issue["number"]
+        delivery = _reconcile_delivery(config.repo, number, issue["task"])
+        row, _ = dispatcher.store.get(delivery)
+        if row is not None:
+            continue
+        try:
+            dispatcher.admit(delivery, number)
+        except (ValueError, TableError) as exc:
+            log.error("could not admit task #%s: %s", number, exc)
+            return 1
+        _record(ledger, "reconcile_admit", issue_number=number, delivery=delivery)
+        log.info("reconciled task #%s (delivery %s)", number, delivery)
+        admitted += 1
+        try:
+            dispatcher.start_current()
+        except JobError as exc:
+            # Admit-first: the row is safe, and the liveness run
+            # starts the batch. The run still exits 1 so the
+            # failed start is visible in the Job's history.
+            log.error("could not start the Job for task #%s: %s", number, exc)
+            failed_start = True
+    if failed_start:
+        return 1
+    log.info("reconcile: admitted %s task(s)", admitted)
     return 0
 
 

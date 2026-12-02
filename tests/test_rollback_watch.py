@@ -206,7 +206,7 @@ def test_watch_healthy_when_smoke_job_succeeds_and_writes_event(rw):
     assert _watch(rw, runner, clock) == rw.EXIT_HEALTHY
     assert runner.rollback_commands() == []
     assert len(runner.job_start_commands()) == 1
-    assert runner.job_start_commands()[0][-3:] == ["ca-agent-crew-job", "-o", "json"]
+    assert runner.job_start_commands()[0][-3:] == ["ca-agent-crew-smoke", "-o", "json"]
     # The smoke event predating the revision does not count.
     clock = FakeClock(_ts(6, 35, 0))
     runner = FakeRunner(ledger_text=_ledger(_entry("smoke", _ts(6, 33, 0))))

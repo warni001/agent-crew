@@ -79,9 +79,13 @@ all. The flow is:
 4. The Container App is updated to the sha-tagged image automatically:
    the deploy job in `crew-image.yml` waits for CI to pass on the
    commit, verifies the sha-tagged manifest resolves, then updates
-   the app with a unique revision suffix and verifies the new
-   revision reports ready — a push to main deploys automatically.
-   Never deploy `:latest`: updating with an unchanged `:latest`
+   the app with a unique revision suffix — a push to main deploys
+   automatically. The new revision cannot report ready at
+   scale-to-zero (0 replicas, health None is the steady state), so
+   the smoke Job in the watch step is the proof the new image works;
+   the watch step runs once the workflow's verify step is fixed by
+   the human workflow diff (it currently polls for a ready revision
+   that never comes). Never deploy `:latest`: updating with an unchanged `:latest`
    string mints no new revision, and a `:latest` pull can resolve to
    a stale cached manifest. A sha tag can only ever point at one
    digest. The image for a commit is
@@ -107,7 +111,7 @@ capacities come from the environment (`GPT_SOL_CAPACITY`,
 `GPT_MINI_CAPACITY`, `CLAUDE_CAPACITY`). It also ensures the webhook
 secret before the deployment and registers the repo webhook after
 it. The workflow still owns the automatic image-only redeploy on
-merge — the app image only; the two Jobs keep the image `deploy.sh`
+merge — the app image only; the four Jobs keep the image `deploy.sh`
 last applied (updating them on merge needs the human workflow diff).
 
 ## Ledger (persists across restarts)
@@ -381,15 +385,20 @@ issue. The next project after v1 is the ResumeBot multi-tenant
 platform (a separate private repo) — it arrives through an issue
 when v1 is ready.
 
-Tasks arrive as GitHub issues labelled `crew-task` in this repo; a
-signed `issues` delivery (opened, edited, labelled) starts a one-shot
-Job that claims every pending delivery and works the tasks
-sequentially, oldest eligible issue first. There is no poller and no
-per-batch cap: each attempt is still bounded by the per-task limits
-($3 and 59 minutes by default), a failed attempt is not retried
-automatically, and its delivery stays pending for the next delivery
-or the scheduled liveness run. An explicit local task argument runs
-one task directly, outside the batch, under the same per-task limits.
+Tasks arrive as GitHub issues labelled `crew-task` in this repo. The
+reconciler Job (`python -m crew --reconcile`, every 2 minutes)
+admits any open `crew-task` issue the dispatch Table is missing and
+starts a one-shot Job that claims every pending delivery and works
+the tasks sequentially, oldest eligible issue first. A signed
+`issues` delivery to the receiver is the fast path — instant when a
+replica is warm — but traffic does not wake the app from zero, so a
+delivery to a cold receiver 503s and the reconciler recovers it on
+its next run. There is no per-batch cap: each attempt is still
+bounded by the per-task limits ($3 and 59 minutes by default), a
+failed attempt is not retried automatically, and its delivery stays
+pending for the next reconciler run or the scheduled liveness run.
+An explicit local task argument runs one task directly, outside the
+batch, under the same per-task limits.
 
 A normal run opens a draft PR and watches CI and mergeability on the
 verified pushed commit before review. Empty or pending checks and unknown
@@ -431,27 +440,39 @@ that PR and source issue authorizes shipping the rework after a fresh
 approval of the verified head. Re-queue notes alone never authorize
 shipping. One-shot runs have no source issue to re-queue.
 
-### Webhook migration status (#213)
+### Trigger: reconciler, receiver, liveness, smoke
 
-The event-driven trigger is wired: the app runs `python -m crew
---receiver` at 0 replicas with ingress on, and a signed GitHub
-`issues` delivery admitted by the receiver starts a one-shot
-Container Apps Job (`python -m crew --run-batch`) that works the
-batch and exits. There is no poller. `--liveness` (scheduled) restarts
-a batch whose execution died, and `python -m crew --smoke` makes one
-token unit of work — a single small model call, retries off — and
-writes a `smoke` ledger event when the call comes back 200, or 429
-(a live endpoint enforcing quota, not a broken revision). The deploy
-watch starts the smoke Job directly and reads its completion, so a
-deploy is proven by a model call, not by a replica staying up.
+The trigger is the reconciler, not the webhook. The app runs
+`python -m crew --receiver` at 0 replicas with ingress on, and a
+signed GitHub `issues` delivery admitted by the receiver starts a
+one-shot Container Apps Job (`python -m crew --run-batch`) that
+works the batch and exits — instant, when a replica is warm. But
+traffic does not wake the app from zero (Dec 2, 2026: ~450
+requests over 90 seconds left 0 replicas, every one 503), so a
+delivery to a cold receiver 503s and is lost. The reconciler Job
+(`python -m crew --reconcile`) is the guarantee underneath: every
+2 minutes (`reconcileCron` in the bicep — the tightest cadence
+that stays inside the free grant; 1 minute is ~$0-1 a month, and
+90 seconds is not expressible because Container Apps cron is
+minute-granularity) it lists the open `crew-task` issues and
+admits any the dispatch Table has no row for, then starts the
+batch Job. An admission writes a `reconcile_admit` ledger event
+with the issue number and the delivery ID. `--liveness`
+(scheduled, every 30 minutes) restarts a batch whose execution
+died, and `python -m crew --smoke` makes one token unit of work
+— a single small model call, retries off — and writes a `smoke`
+ledger event when the call comes back 200, or 429 (a live endpoint
+enforcing quota, not a broken revision). The smoke Job
+(`ca-agent-crew-smoke`, Manual) is what the deploy watch starts,
+and the deploy is proven by a model call, not by a replica
+staying up.
 
-Cutover is one human step after the bicep lands: run `deploy.sh`
-(as Katie). It ensures the vault secret `github-webhook-secret`
-before the deployment and registers the GitHub webhook on the repo
-after it, pointing at the app's FQDN with that same secret,
-`issues` events only. Until `deploy.sh` has run, no delivery
-arrives and nothing runs — the receiver sitting at 0 replicas is
-idle, not broken.
+`deploy.sh` (run by a human, as Katie) creates the Jobs and
+registers the repo webhook: the webhook secret
+`github-webhook-secret` is ensured before the deployment, and the
+hook points at the app's FQDN with that same secret, `issues`
+events only. Until `deploy.sh` has run, the Jobs do not exist and
+nothing runs.
 
 GitHub does not automatically redeliver a failed webhook delivery:
 if the receiver is down or takes longer than 10 seconds to respond,
@@ -465,9 +486,7 @@ failed start leaves the owner in Phase retry for the liveness run
 to pick up. The liveness run also starts a Job for a batch sitting
 in Phase starting with no confirmed execution — the start never
 completed — and a duplicate Job start is harmless, because only
-one execution can claim a token. Before cutover, verify acceptance
-within GitHub's 10-second window from a cold receiver, not just
-from the handler entry point.
+one execution can claim a token.
 
 ### Heartbeat tasks
 
