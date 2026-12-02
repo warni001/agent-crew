@@ -134,7 +134,8 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
     roles["planner"].replies = [_pair_response("planner did its part")]
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
-    outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+    task = "[prepare] do the thing"
+    outputs = asyncio.run(orch_mod.run_task(roles, task, config))
     assert [str(o) for o in outputs] == [
         'Files: ["crew/roles.py"]\nplanner did its part',
         "builder did its part",
@@ -146,13 +147,13 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     planner_input = roles["planner"].calls[0]
     assert len(planner_input) == 1
     assert planner_input[0].role == "user"
-    assert _contents(planner_input)[0].text == "do the thing"
+    assert _contents(planner_input)[0].text == task
     assert [c.text for c in _contents(roles["builder"].calls[0]) if c.type == "text"] == [
         'Files: ["crew/roles.py"]\nplanner did its part'
     ]
     assert [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"] == [
         "builder did its part",
-        f"Verified task branch: {orch_mod.tools.task_branch_name(None, 'do the thing')}. "
+        f"Verified task branch: {orch_mod.tools.task_branch_name(None, task)}. "
         f"Review only PR #42 at head {'a' * 40}. If the head moved, stop and report it.",
     ]
     assert [c.text for c in _contents(roles["merger"].calls[0]) if c.type == "text"] == [
@@ -183,7 +184,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     }
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
-    outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     assert [str(o) for o in outputs] == ['Files: ["crew/roles.py"]\nplan is ready', "got it", "ok", "done"]
     assert len(roles["builder"].calls) == 1
     received = _contents(roles["builder"].calls[0])
@@ -209,7 +210,7 @@ def test_next_agent_gets_only_the_previous_response(monkeypatch):
     }
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
-    asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+    asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     received = roles["builder"].calls[0]
     assert len(received) == 3  # call, result, text — nothing else
     assert not any("do the thing" in (c.text or "") for c in _contents(received))
@@ -335,8 +336,8 @@ def test_later_task_uses_saved_lesson(tmp_path, monkeypatch):
         lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40),
     )
     monkeypatch.setattr(orch_mod, "_wait_for_checks", AsyncMock(return_value=[]))
-    assert main.run_one_task(config, ledger, "First task") == 1
-    assert main.run_one_task(config, main.Ledger(config.ledger_path), "Later task") == 1
+    assert main.run_one_task(config, ledger, "[prepare] First task") == 1
+    assert main.run_one_task(config, main.Ledger(config.ledger_path), "[prepare] Later task") == 1
     assert paths == ["default fixture", "offline fixture"]
     planner_context = roles["planner"].calls[1][-1].contents[0].text
     builder_context = roles["builder"].calls[1][-1].contents[0].text

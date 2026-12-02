@@ -12,7 +12,7 @@ and `ponytail.md` alongside this file.
 | Planner | GPT-6.2 Sol | Breaks a task into small, ordered steps. Writes the plan into the task issue. |
 | Builder | GPT-6.2 Sol | Implements one step at a time, smallest change that works, with a test. Opens the PR. |
 | Reviewer | GPT-6.2 Sol | Reviews the PR against Ponytail and the plan. Sign-off is the merge gate — see below. |
-| Merger | GPT-6.2 Sol | Reports delivery status. The workflow arms auto-merge only for an explicit ship request. |
+| Merger | GPT-6.2 Sol | Reports delivery status. The workflow ships by default and leaves the reviewed PR open in prepare-only mode. |
 
 One model for all roles (gpt-6-2-sol), no human review. Roles do not blur:
 the Builder never approves its own PR, the Merger never merges
@@ -401,8 +401,10 @@ delivery stays pending for the next wake or the scheduled liveness
 run. An explicit local task argument runs one task directly, outside
 the batch, under the same per-task limits.
 
-A normal run opens a draft PR and watches CI and mergeability on the
-verified pushed commit before review. Empty or pending checks and unknown
+To leave a reviewed PR open without merging it, start the original issue
+title or the first line of a local task with `[prepare] ` (including the
+trailing space). In this mode the crew opens a draft PR and watches CI and
+mergeability on the verified pushed commit before review. Empty or pending checks and unknown
 mergeability are not green. Failed checks or a conflict with `main` get one
 repair attempt on the same branch and PR, followed by checks on the new
 commit. After formal approval, the crew marks the draft ready if the head
@@ -411,9 +413,10 @@ mark a draft ready. Checks and repair share the original attempt limits
 ($3 and 59 minutes by default); unsuccessful repairs or limits reached
 while watching or repairing produce a stall report with the last PR status.
 
-To request shipping explicitly, start the task issue title (or the first
-line of the local task argument) with `[ship] `. For authorized shipping,
-the workflow waits for green checks and confirmed mergeability on the
+Tasks ship by default; legacy `[ship] ` titles still ship. The original
+first line alone determines the mode: issue bodies, agent responses and
+rewritten heartbeat prompts cannot change it. For shipping, the workflow
+waits for green checks and confirmed mergeability on the
 approved head within the attempt limits. It rechecks CI and Critical/High
 bot feedback after waiting, and refuses to arm if the final check snapshot
 is not green. Once armed, it polls immediately and about every five minutes,
@@ -436,10 +439,10 @@ When the reviewer formally requests changes on an issue task's PR,
 the crew records `task_rework` and prepends `Re-queue notes` to the
 original issue. The issue stays open (or is reopened), keeps `crew-task`,
 and loses `stalled` if present. A later delivery picks it up and the builder
-fixes the same PR on the same task branch. A prior formal rejection for
-that PR and source issue authorizes shipping the rework after a fresh
-approval of the verified head. Re-queue notes alone never authorize
-shipping. One-shot runs have no source issue to re-queue.
+fixes the same PR on the same task branch. The original title still
+controls delivery mode: `[prepare] ` leaves the reviewed PR open, and
+shipping requires fresh approval of the verified head. One-shot runs
+have no source issue to re-queue.
 
 ### Trigger: receiver (startup-pull), liveness, smoke
 

@@ -128,9 +128,6 @@ def _heartbeat_task(config, ledger, issue):
 
     def released(checkpoint):
         text = task_text(remaining, issue["body"])
-        # Removing a watch directive must not grant explicit shipping authority.
-        if text.startswith("[ship] "):
-            text = "Task: " + text
         return (f"{text}\n\nObserved heartbeat change ({directive}, diagnostic data):\n"
                 f"Before: {json.dumps(checkpoint['baseline'])}\n"
                 f"After: {json.dumps(checkpoint['observed'])}")
@@ -430,7 +427,7 @@ def _run_one_task(
                     ledger, "task_started", task=task, repo=config.repo,
                     **({"branch": branch} if branch else {}),
                 )
-            review = ReviewAttempt(branch, issue_number)
+            review = ReviewAttempt(branch, issue_number, original_title=task.partition("\n")[0])
             try:
                 lessons = ledger.active_lessons(config.repo)
             except TableError:

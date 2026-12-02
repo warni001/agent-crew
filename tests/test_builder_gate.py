@@ -104,7 +104,7 @@ def test_builder_retry_acts_on_second_attempt(monkeypatch):
     """An empty first turn is retried, and the acting retry is the
     response the reviewer sees."""
     orch_mod, roles, config = _roles([_empty_response(), _tool_response()], monkeypatch)
-    outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     assert len(roles["builder"].calls) == 2
     assert [str(o) for o in outputs] == [
         'Files: ["crew/roles.py"]\nplan is ready', "implemented it", "ok", "done",
@@ -142,7 +142,7 @@ def test_builder_retry_reuses_the_same_session(monkeypatch):
     and the empty turn stay in context — while every other agent
     still gets its own fresh session."""
     orch_mod, roles, config = _roles([_empty_response(), _tool_response()], monkeypatch)
-    asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+    asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     assert roles["builder"].sessions[0] is roles["builder"].sessions[1]
     sessions = [roles[name].sessions[0] for name in roles]
     assert len(set(map(id, sessions))) == 4
@@ -239,7 +239,7 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
             return _tool_response()
 
     builder = roles["builder"] = Builder([])
-    attempt = orch.run_task(roles, "do the thing", config)
+    attempt = orch.run_task(roles, "[prepare] do the thing", config)
     if outcome == "recovered":
         assert str(asyncio.run(attempt)[-1]) == "done"
         verify.assert_called_once()

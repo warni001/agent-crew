@@ -252,7 +252,7 @@ def test_run_task_refuses_when_tracked_spend_over_line(spend_mod, monkeypatch):
     monkeypatch.setattr(orch_mod, "count_tool_calls", lambda response: 1)
     monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     # Under the line: runs.
-    outputs = asyncio.run(orch_mod.run_task(roles, "do it", config))
+    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do it", config))
     assert [str(o) for o in outputs] == ["done"] * 4
     # Over the line: refuses before any model call.
     spend_mod.reset_spend(starting_usd=190.0)

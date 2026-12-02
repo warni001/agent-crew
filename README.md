@@ -267,9 +267,11 @@ The crew token stays Actions read-only — that is fine, because the
 GHCR push never uses the crew token. The flow is:
 
 1. The crew writes code and opens PRs in `warni001/agent-crew`.
-2. Ordinary tasks leave the reviewed PR open. Authorized shipping waits for
-   green checks on the approved head before arming auto-merge. GitHub still
-   enforces required checks at merge time.
+2. Tasks ship by default. Start the issue title or the first line of a local
+   task with `[prepare] ` to leave the reviewed PR open. Legacy `[ship] `
+   titles still ship. Shipping waits for green checks on the approved head
+   before arming auto-merge and for GitHub to confirm the merge before
+   reporting Done. GitHub still enforces required checks at merge time.
 3. GitHub Actions builds the image and pushes it with
    `GITHUB_TOKEN` (`packages: write`):
    `ghcr.io/warni001/agent-crew:sha-<commit-sha>` — the sha tag only,

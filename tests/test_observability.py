@@ -156,7 +156,7 @@ def test_run_task_returns_and_logs_every_agent(monkeypatch, caplog):
     monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     with caplog.at_level(logging.INFO, logger="crew.orchestration"):
-        outputs = asyncio.run(orch_mod.run_task(roles, "do the thing", config))
+        outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     assert [str(o) for o in outputs] == [
         "planner did its part",
         "builder did its part",
