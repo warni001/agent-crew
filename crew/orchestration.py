@@ -1,5 +1,5 @@
 """Sequential orchestration: planner -> builder -> reviewer -> merger,
-with one repair round for explicit ship requests.
+with default shipping, prepare-only opt-out, and one repair round.
 
 Wiring verified against the installed agent-framework 1.26.0 package:
 `run_task` runs the four role agents directly, in order, with
@@ -29,11 +29,11 @@ it lands in that chain intact — no orphan output, no 400 — and
 chaining (store=True, the framework default) is safe again, so each
 call sends only new content instead of the whole history.
 
-Ordinary tasks prepare a reviewed PR without merging. An explicit ship
-request checks for blockers before arming and during the auto-merge watch.
-A title like `[ship] Merge PR #42` reviews and ships that existing PR without
-building or repairing it. Other ship requests can send the PR back to the
-builder once for repair and a fresh review.
+Tasks ship by default, checking for blockers before arming and during the
+auto-merge watch. An original title starting with `[prepare] ` leaves the
+reviewed PR open. A title like `[ship] Merge PR #42` reviews and ships that
+existing PR without building or repairing it. Findings can send the PR back
+to the builder once for repair and a fresh review.
 
 The builder also has a no-action retry (Nov 27, #75):
 its instructions say never to refuse without calling a tool first,
@@ -128,17 +128,7 @@ class ReviewAttempt:
     shipping: bool = False
     merged: bool = False
     no_edit_ship: bool = False
-
-    def is_rework(self, config: CrewConfig) -> bool:
-        if self.issue_number is None:
-            return False
-        return any(
-            type(row.get("issue_number")) is int
-            and row["issue_number"] == self.issue_number
-            and row.get("verdict") == "changes_requested"
-            and tools._valid_sha(row.get("head_sha"))
-            for row in review_ledger(config.ledger_path).sign_offs(self.target.number)
-        )
+    original_title: str | None = None
 
     def note_delivery(self, detail: str) -> None:
         self.delivery_status = f"PR #{self.target.number} at {self.target.head}: {detail}"
@@ -761,12 +751,15 @@ async def run_task(
     previous: Any = None
     # Use only the original title/first line; model output and issue body
     # cannot convert a prepare-only run into a ship request.
-    title = task.partition("\n")[0]
-    existing = re.fullmatch(r"\[ship\] (?i:merge|ship) PR #([1-9][0-9]*)", title)
+    # Rewritten heartbeat text, issue bodies and agent replies cannot set the mode.
     managed = review is not None
     if review is None:
         review = ReviewAttempt(tools.task_branch_name(None, task))
-    review.shipping = title.startswith("[ship] ")
+    title = review.original_title
+    if title is None:
+        title = task.partition("\n")[0]
+    existing = re.fullmatch(r"\[ship\] (?i:merge|ship) PR #([1-9][0-9]*)", title)
+    review.shipping = not title.startswith("[prepare] ")
     review.outputs = outputs
     if existing is not None:
         try:
@@ -842,8 +835,6 @@ async def run_task(
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
                 raise TaskStalled("builder_no_pr", str(exc), outputs) from exc
-            if not review.shipping:
-                review.shipping = review.is_rework(config)
             if managed and not review.shipping:
                 findings = await _wait_for_checks(config, review)
                 if findings:
