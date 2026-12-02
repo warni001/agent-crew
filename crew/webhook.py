@@ -2,6 +2,11 @@
 
 This handler is not an HTTP server. The HTTP adapter must pass exact body
 bytes and enforce a request budget covering admission as well as Job start.
+A 202 means the delivery is admitted — recorded in the dispatch Table and
+due to run — not that a Job has started. GitHub does not redeliver a
+failed delivery, so a start failure must never turn an admission into a
+rejection: the start attempt runs after admission, and a failed start
+leaves the batch for the liveness run.
 """
 from __future__ import annotations
 
@@ -19,8 +24,14 @@ _LOG = logging.getLogger(__name__)
 
 
 def handle_delivery(body: bytes, *, signature: str, event: str, delivery: str,
-                    secret: str, admit) -> HTTPStatus:
-    """Authenticate, classify, and acknowledge only no-ops or confirmed starts."""
+                    secret: str, admit, start) -> HTTPStatus:
+    """Authenticate, classify, admit, and acknowledge the admission.
+
+    202 means admitted. The Job start runs after admission and its
+    outcome does not change the answer: a failed start leaves the
+    owner in Phase retry for the liveness run, and the delivery is
+    already recorded, so nothing is lost.
+    """
     if not secret:
         _LOG.error("GitHub webhook secret is not configured")
         return HTTPStatus.SERVICE_UNAVAILABLE
@@ -59,10 +70,14 @@ def handle_delivery(body: bytes, *, signature: str, event: str, delivery: str,
     if state != "open" or not any(label["name"] == "crew-task" for label in labels):
         return HTTPStatus.NO_CONTENT
     try:
-        if admit(delivery, number):
-            return HTTPStatus.ACCEPTED
+        if not admit(delivery, number):
+            _LOG.info("GitHub webhook delivery was not admitted")
+            return HTTPStatus.SERVICE_UNAVAILABLE
     except Exception:  # Report ambiguity without exposing credentials or issue data.
-        _LOG.warning("GitHub webhook admission or Job start failed")
-    else:
-        _LOG.info("GitHub webhook delivery has no confirmed Job start")
-    return HTTPStatus.SERVICE_UNAVAILABLE
+        _LOG.warning("GitHub webhook admission failed")
+        return HTTPStatus.SERVICE_UNAVAILABLE
+    try:
+        start()
+    except Exception:  # Admitted already: the row is Phase retry for liveness.
+        _LOG.warning("GitHub webhook Job start failed; liveness will retry")
+    return HTTPStatus.ACCEPTED

@@ -22,8 +22,8 @@ from crew.webhook import handle_delivery
     ("not queued", HTTPStatus.NO_CONTENT),
     ("invalid issue", HTTPStatus.BAD_REQUEST),
     ("bad delivery", HTTPStatus.BAD_REQUEST),
-    ("pending", HTTPStatus.SERVICE_UNAVAILABLE),
-    ("start failure", HTTPStatus.SERVICE_UNAVAILABLE),
+    ("admit failure", HTTPStatus.SERVICE_UNAVAILABLE),
+    ("start failure", HTTPStatus.ACCEPTED),
     ("ping", HTTPStatus.NO_CONTENT),
 ])
 def test_delivery(case, expected, caplog):
@@ -45,16 +45,26 @@ def test_delivery(case, expected, caplog):
     signature = "sha256=" + hmac.digest(secret.encode(), body, "sha256").hex()
     if case == "tampered":
         body += b"\n"  # Equivalent JSON is not the same signed bytes.
-    admit = Mock(return_value=case != "pending")
-    if case == "start failure":
+    admit = Mock(return_value=True)
+    if case == "admit failure":
         admit.side_effect = TimeoutError("untrusted issue body and offline-test-key")
+    start = Mock()
+    if case == "start failure":
+        start.side_effect = TimeoutError("untrusted issue body and offline-test-key")
     delivery = "bad/id" if case == "bad delivery" else str(uuid4())
     assert handle_delivery(body, signature="" if case == "header missing" else signature,
                            event="ping" if case == "ping" else "issues", delivery=delivery,
-                           secret="" if case == "secret missing" else secret, admit=admit) == expected
-    if case in {"valid", "pending", "start failure"}:
+                           secret="" if case == "secret missing" else secret,
+                           admit=admit, start=start) == expected
+    if case in {"valid", "admit failure", "start failure"}:
         admit.assert_called_once_with(delivery, 42)
     else:
         admit.assert_not_called()
+    if case in {"valid", "start failure"}:
+        # A failed start still acks: the delivery is admitted, and the
+        # batch waits in Phase retry for the liveness run.
+        start.assert_called_once_with()
+    else:
+        start.assert_not_called()
     assert secret not in caplog.text and "untrusted issue body" not in caplog.text
     assert signature not in caplog.text

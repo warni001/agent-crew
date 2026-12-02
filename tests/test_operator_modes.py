@@ -84,6 +84,7 @@ def _dispatcher(dispatch_mod, monkeypatch, main_mod):
     dispatcher = dispatch_mod.Dispatcher(store, start)
     delivery = str(uuid4())
     assert dispatcher.admit(delivery, 42)
+    assert dispatcher.start_current()
     monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
     return dispatcher, delivery
 
@@ -171,6 +172,41 @@ def test_liveness_leaves_live_batch_alone(main_mod, dispatch_mod, monkeypatch):
     monkeypatch.setattr(main_mod.jobs, "start_job", mock.Mock(return_value="execution-2"))
     assert main_mod.main(["--liveness"]) == 0
     main_mod.jobs.start_job.assert_not_called()
+
+
+def test_liveness_starts_unconfirmed_batch(main_mod, dispatch_mod, monkeypatch):
+    """A batch in Phase starting with no confirmed execution gets a Job.
+
+    The receiver died mid-start (or the start is in flight right
+    now); either way a Job start is safe — only one execution can
+    claim the token — and the ARM status is never consulted, because
+    no execution exists to check.
+    """
+    _ledger(main_mod, monkeypatch)
+    store = MemoryStore()
+    dispatcher = dispatch_mod.Dispatcher(store, mock.Mock(return_value="execution-1"))
+    assert dispatcher.admit(str(uuid4()), 42)
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod.jobs, "execution_status", mock.Mock(return_value="Running"))
+    monkeypatch.setattr(main_mod.jobs, "start_job", mock.Mock(return_value="execution-2"))
+    assert main_mod.main(["--liveness"]) == 0
+    main_mod.jobs.execution_status.assert_not_called()
+    main_mod.jobs.start_job.assert_called_once()
+
+
+def test_liveness_starts_retry_batch(main_mod, dispatch_mod, monkeypatch):
+    """A batch in Phase retry after a failed start gets a Job."""
+    _ledger(main_mod, monkeypatch)
+    store = MemoryStore()
+    dispatcher = dispatch_mod.Dispatcher(store, mock.Mock(side_effect=TimeoutError))
+    assert dispatcher.admit(str(uuid4()), 42)
+    with pytest.raises(TimeoutError):
+        dispatcher.start_current()
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod.jobs, "execution_status", mock.Mock(return_value="Running"))
+    monkeypatch.setattr(main_mod.jobs, "start_job", mock.Mock(return_value="execution-2"))
+    assert main_mod.main(["--liveness"]) == 0
+    main_mod.jobs.start_job.assert_called_once()
 
 
 def test_liveness_fails_when_status_is_unreadable(main_mod, dispatch_mod, monkeypatch):

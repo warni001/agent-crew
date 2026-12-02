@@ -63,6 +63,7 @@ def test_valid_delivery_admits_and_acks(live_receiver, caplog):
     delivery = str(uuid4())
     assert _post(port, _payload(), delivery=delivery) == HTTPStatus.ACCEPTED
     dispatcher.admit.assert_called_once_with(delivery, 42)
+    dispatcher.start_current.assert_called_once_with()
     assert SECRET not in caplog.text and "untrusted issue body" not in caplog.text
 
 
@@ -72,12 +73,22 @@ def test_tampered_delivery_is_forbidden(live_receiver):
     # The signature covers the original bytes; the tampered body does not match.
     assert _post(port, body + b"\n", signature=_signed(body)) == HTTPStatus.FORBIDDEN
     dispatcher.admit.assert_not_called()
+    dispatcher.start_current.assert_not_called()
 
 
-def test_pending_admission_is_service_unavailable(live_receiver):
+def test_admission_failure_is_service_unavailable(live_receiver):
     port, dispatcher = live_receiver
-    dispatcher.admit.return_value = False
+    dispatcher.admit.side_effect = Exception("Table unreachable")
     assert _post(port, _payload()) == HTTPStatus.SERVICE_UNAVAILABLE
+    dispatcher.start_current.assert_not_called()
+
+
+def test_start_failure_still_acks(live_receiver):
+    port, dispatcher = live_receiver
+    dispatcher.start_current.side_effect = TimeoutError("Job start unconfirmed")
+    assert _post(port, _payload()) == HTTPStatus.ACCEPTED
+    dispatcher.admit.assert_called_once()
+    dispatcher.start_current.assert_called_once_with()
 
 
 def test_ping_is_no_content(live_receiver):
@@ -85,6 +96,7 @@ def test_ping_is_no_content(live_receiver):
     # A real ping carries the repository object; only the event differs.
     assert _post(port, _payload(), event="ping") == HTTPStatus.NO_CONTENT
     dispatcher.admit.assert_not_called()
+    dispatcher.start_current.assert_not_called()
 
 
 def test_get_is_not_found(live_receiver):

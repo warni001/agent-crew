@@ -791,11 +791,13 @@ def _run_batch(config, ledger) -> int:
 
 
 def _run_liveness(config) -> int:
-    """Reset a batch whose execution died, and start a Job to claim it.
+    """Start a Job for a batch that needs one, if any.
 
-    The batch is stuck only when its execution status is terminal —
-    a live or unreadable execution is never reset, and elapsed time
-    is never evidence of death. Nothing stuck means nothing to do.
+    The batch needs one when its execution died (reset to retry
+    first), when it is already in Phase retry after a failed start,
+    or when it sits in Phase starting with no confirmed execution.
+    A live execution is never disturbed, and elapsed time is never
+    evidence of death. Nothing stuck means nothing to do.
     """
     log = logging.getLogger("crew")
     dispatcher = build_dispatcher(config)

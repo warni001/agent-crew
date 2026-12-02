@@ -452,16 +452,16 @@ if the receiver is down or takes longer than 10 seconds to respond,
 GitHub records the delivery as a failure and stops. A failed
 delivery can be redelivered by hand from the delivery history (past
 3 days) or by a scheduled script that lists failed deliveries and
-redelivers them — there is no automatic retry. That leaves a hole in
-this PR as written: the receiver returns non-2xx when the Job start
-is unconfirmed, and that delivery never comes back on its own, so a
-transient Job-start failure leaves the task with no dispatch row
-until the next issue event or a manual redelivery. The fix is
-admit-first — the receiver writes the dispatch row and answers 202,
-then starts the Job, and a failed start marks the row for the
-liveness run — proposed, not yet built. Before cutover, verify
-acceptance within GitHub's 10-second window from a cold receiver,
-not just from the handler entry point.
+redelivers them — there is no automatic retry. So the receiver
+answers 202 on admission, not on a confirmed Job start: the
+delivery row is written first, the Job start runs after, and a
+failed start leaves the owner in Phase retry for the liveness run
+to pick up. The liveness run also starts a Job for a batch sitting
+in Phase starting with no confirmed execution — the start never
+completed — and a duplicate Job start is harmless, because only
+one execution can claim a token. Before cutover, verify acceptance
+within GitHub's 10-second window from a cold receiver, not just
+from the handler entry point.
 
 ### Heartbeat tasks
 

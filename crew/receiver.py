@@ -2,12 +2,14 @@
 
 Stdlib only (http.server). The handler reads the exact body bytes,
 passes them to crew.webhook.handle_delivery with the dispatcher's
-admit bound to the Job start, and returns the status it gets — 202
-only when a Job start is confirmed, so GitHub redelivers anything
-else. The Job starts asynchronously (the ARM call returns on
-acceptance, not completion), so the ack lands inside GitHub's
-10-second window. Nothing about the delivery — body, signature, or
-secret — is ever logged.
+admit and start_current bound, and returns the status it gets — 202
+on admission, whether or not the Job start that follows succeeds.
+GitHub does not redeliver a failed delivery, so the ack means the
+delivery is recorded, not that a Job started; a failed start leaves
+the batch in Phase retry for the liveness run. The Job starts
+asynchronously (the ARM call returns on acceptance, not completion),
+so the ack lands inside GitHub's 10-second window. Nothing about
+the delivery — body, signature, or secret — is ever logged.
 """
 from __future__ import annotations
 
@@ -67,6 +69,7 @@ def _handler(dispatcher: Dispatcher, secret: str):
                 delivery=self.headers.get("X-GitHub-Delivery") or "",
                 secret=secret,
                 admit=dispatcher.admit,
+                start=dispatcher.start_current,
             )
             self._send(status)
 

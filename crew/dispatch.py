@@ -1,9 +1,13 @@
 """Conditional Table admission and ownership for finite dispatch batches.
 
-The caller binds start(token) to an asynchronous Job start. It must return
-only after acceptance (True) or an unconfirmed start (False), not completion.
-A retry can launch another execution with the same token, but only one
-execution can claim it. Never treat elapsed time as evidence of worker death.
+Admission records the delivery first; the Job start runs after, and
+a failed start leaves the batch in Phase retry for the liveness run.
+GitHub does not redeliver a failed delivery, so admission must never
+depend on the start: a 202 means "recorded and due to run", not "a
+Job started". The caller binds start(token) to an asynchronous Job
+start. A retry can launch another execution with the same token, but
+only one execution can claim it. Never treat elapsed time as evidence
+of worker death.
 """
 from __future__ import annotations
 
@@ -71,7 +75,15 @@ class Dispatcher:
         return state or _row("owner", Phase="idle", Sequence=0), etag
 
     def admit(self, delivery, issue):
-        """Return True only for completed work or confirmed start of this batch."""
+        """Record the delivery and return True. Never start the Job.
+
+        A delivery is admitted the moment its row is committed (or
+        was already recorded): the running batch hands off to it, or
+        the next start claims it. The Job start runs after, in
+        start_current, so a failed start cannot turn an admission
+        into a rejection — GitHub does not redeliver, and the row is
+        already safe. Raises on invalid input or a Table failure.
+        """
         if str(UUID(delivery)) != delivery or type(issue) is not int or issue < 1:
             raise ValueError("expected a delivery UUID and positive issue number")
         while True:
@@ -94,20 +106,32 @@ class Dispatcher:
                 state.update(Phase="starting", Token=state["Token"] if phase == "retry" else uuid4().hex,
                              Trigger=state["Trigger"] if phase == "retry" else delivery)
             if create is None and not starting:
-                return False
+                # Already recorded; the running batch hands off to it.
+                return True
             if self.store.commit(state, etag, create=create):
-                if starting:
-                    accepted = self._start(state["Token"])
-                    return accepted and state["Trigger"] == delivery
-                return False
+                return True
+
+    def start_current(self):
+        """Start the Job for the current starting batch, if any.
+
+        Call only after admit. Returns True only when a Job start
+        was confirmed. A failed start leaves the owner in Phase
+        retry for the liveness run and raises out of here — the
+        caller admits first, so the failure must not turn the
+        admission into a rejection.
+        """
+        state, _ = self._state()
+        if state.get("Phase") != "starting":
+            return False
+        return self._start(state["Token"])
 
     def _start(self, token):
         accepted = False
         execution = None
         try:
             # start returns the ARM execution name on a confirmed
-            # start, and raises on an unconfirmed one (the receiver
-            # answers 503 so GitHub redelivers).
+            # start, and raises on an unconfirmed one (the owner is
+            # left in Phase retry for the liveness run).
             execution = self.start(token)
             accepted = True
             return accepted
@@ -138,20 +162,35 @@ class Dispatcher:
         return token if isinstance(token, str) and token else None
 
     def recover(self, execution_status):
-        """Reset a batch whose execution is terminal, so the next Job claims it.
+        """Say whether a batch needs a Job start, resetting it first if it died.
 
-        Returns True only when a stuck batch was reset. A batch is
-        stuck only when its execution status is terminal (Succeeded
-        or Failed) — a live or unreadable execution is never reset,
-        and elapsed time is never evidence of death.
+        Returns True when the liveness run should start a Job. A batch
+        needs one when its execution status is terminal (it is reset
+        to Phase retry first), when it is already in Phase retry, or
+        when it is in Phase starting with no confirmed execution — the
+        start never completed. That last case needs no reset and no
+        clock: a confirmed start always writes an execution name, so
+        a starting batch without one has no execution, and a Job start
+        is safe either way — only one execution can claim the token.
+        A live or unreadable execution is never reset, and elapsed
+        time is never evidence of death.
         """
         while True:
             state, etag = self._state()
-            if state.get("Phase") not in {"running", "starting"}:
+            phase = state.get("Phase")
+            if phase == "retry":
+                return True
+            if phase not in {"running", "starting"}:
                 return False
             name = state.get("ExecutionName")
             if not isinstance(name, str) or not name:
-                return False
+                # Phase starting with no confirmed execution: the
+                # start never completed, so no execution exists and a
+                # Job start is safe — only one execution can claim
+                # the token. Phase running without one means a Job
+                # claimed it with its own identity, so that Job owns
+                # the batch and liveness leaves it alone.
+                return phase == "starting"
             if execution_status(name) not in {"Succeeded", "Failed"}:
                 return False
             state["Phase"] = "retry"
