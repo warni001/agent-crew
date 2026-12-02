@@ -291,6 +291,41 @@ def test_reconcile_admits_requeued_text_as_new_delivery(main_mod, dispatch_mod, 
     ledger.enqueue.assert_called_once()
 
 
+def test_receiver_startup_pulls_open_issues(main_mod, dispatch_mod, monkeypatch):
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue()]))
+    receiver_mod = require_crew("receiver")
+    serve = mock.Mock()
+    monkeypatch.setattr(receiver_mod, "serve", serve)
+    assert main_mod.main(["--receiver"]) == 0
+    # The startup-pull admitted the missing issue before serving.
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    row, _ = dispatcher.store.get(delivery)
+    assert row is not None and row["Done"] is False
+    dispatcher.start.assert_called_once()
+    ledger.enqueue.assert_called_once()
+    assert ledger.enqueue.call_args[0][0] == "reconcile_admit"
+    # Serve was called with the same dispatcher the pull used.
+    serve.assert_called_once()
+    assert serve.call_args[0][1] is dispatcher
+
+
+def test_receiver_serves_when_startup_pull_fails(main_mod, dispatch_mod, monkeypatch):
+    _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(side_effect=RuntimeError("gh down")))
+    receiver_mod = require_crew("receiver")
+    serve = mock.Mock()
+    monkeypatch.setattr(receiver_mod, "serve", serve)
+    assert main_mod.main(["--receiver"]) == 0
+    # The pull failed, but the receiver still serves.
+    serve.assert_called_once()
+    dispatcher.start.assert_not_called()
+
+
 def test_reconcile_returns_1_when_issue_list_fails(main_mod, dispatch_mod, monkeypatch):
     _ledger(main_mod, monkeypatch)
     dispatcher = _empty_dispatcher(dispatch_mod)
