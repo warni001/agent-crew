@@ -5,10 +5,10 @@ echo "===== container revisions ====="
 az containerapp revision list -g rg-agent-crew -n ca-agent-crew --query "[].{name:name, active:properties.active, created:properties.createdTime}" -o table
 echo
 # `az containerapp logs show` without --revision reads the *latest*
-# revision, which is not always the active one — after a deploy.sh
-# re-run the latest revision is the helloworld reset (inactive, 0
-# replicas) and the command fails with "Could not find a replica".
-# The crew runs on the active revision, so pin the logs to it.
+# revision, which is not always the active one — the latest revision
+# can be inactive with 0 replicas, and the command then fails with
+# "Could not find a replica". The crew runs on the active revision,
+# so pin the logs to it.
 REV="$(az containerapp revision list -g rg-agent-crew -n ca-agent-crew --query "[?properties.active].name | [0]" -o tsv)"
 echo "===== latest logs, raw (last 30 lines, unfiltered) [revision $REV] ====="
 az containerapp logs show -g rg-agent-crew -n ca-agent-crew --revision "$REV" --tail 30
