@@ -177,6 +177,30 @@ class FakeTable:
         return list(self._entries)
 
 
+class FlakyLedger:
+    """A table factory that is also the table: the first `failures`
+    entries() reads raise, later reads return the canned entries.
+    Counts factory calls (one per fresh-ledger attempt) and reads."""
+
+    def __init__(self, failures: int, entries: list[dict], error: Exception | None = None):
+        self._failures_left = failures
+        self._entries = entries
+        self._error = error or RuntimeError("fake transient Table read failure")
+        self.factory_calls = 0
+        self.read_calls = 0
+
+    def __call__(self, url: str):
+        self.factory_calls += 1
+        return self
+
+    def entries(self) -> list[dict]:
+        self.read_calls += 1
+        if self._failures_left > 0:
+            self._failures_left -= 1
+            raise self._error
+        return list(self._entries)
+
+
 def _watch(rw, runner, clock, table_factory=None, **kwargs):
     if table_factory is None:
         table_factory = lambda url: FakeTable(runner.ledger_text)
@@ -259,6 +283,44 @@ def test_watch_smoke_job_succeeds_without_event_cannot_verify(rw):
     runner = FakeRunner(execution_statuses=("Succeeded",), ledger_text="")
     assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
     assert runner.rollback_commands() == []
+
+
+@pytest.mark.parametrize("error", [
+    json.JSONDecodeError("Expecting value", "", 0),
+    RuntimeError("Table read failed: Read timed out. (read timeout=4)"),
+])
+def test_watch_retries_transient_ledger_read_then_healthy(rw, error):
+    # The two transient failures seen on real deploys: #239/#233, an
+    # empty response failing json.loads, and #237, a 4s Table read
+    # timeout — both after the smoke Job had already succeeded. The
+    # watch retries the read instead of failing the deploy on the
+    # first flake: probe + 3 attempts, 2 sleeps of poll_seconds.
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(ledger_text=_ledger(_entry("smoke", _ts(6, 35, 17))))
+    flaky = FlakyLedger(
+        failures=2,
+        entries=[_entry("smoke", _ts(6, 35, 17))],
+        error=error,
+    )
+    assert _watch(rw, runner, clock, table_factory=flaky) == rw.EXIT_HEALTHY
+    assert runner.rollback_commands() == []
+    assert flaky.factory_calls == 4  # startup probe + 3 read attempts
+    assert flaky.read_calls == 3
+    # One 30s poll sleep (Running -> Succeeded) + two 30s retry sleeps.
+    assert clock.now() == _ts(6, 36, 30)
+
+
+def test_watch_gives_up_after_repeated_ledger_read_failures(rw):
+    # Every read fails: still exit 2, no rollback — but only after
+    # all 3 attempts, not on the first flake.
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(ledger_text=_ledger(_entry("smoke", _ts(6, 35, 17))))
+    flaky = FlakyLedger(failures=99, entries=[])
+    assert _watch(rw, runner, clock, table_factory=flaky) == rw.EXIT_CANNOT_VERIFY
+    assert runner.rollback_commands() == []
+    assert flaky.factory_calls == 4
+    assert flaky.read_calls == 3
+    assert clock.now() == _ts(6, 36, 30)
 
 
 def test_watch_cannot_start_smoke_job_cannot_verify(rw):
