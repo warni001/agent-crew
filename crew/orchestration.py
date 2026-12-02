@@ -31,7 +31,9 @@ call sends only new content instead of the whole history.
 
 Ordinary tasks prepare a reviewed PR without merging. An explicit ship
 request checks for blockers before arming and during the auto-merge watch.
-Findings can send the PR back to the builder once for repair and a fresh review.
+A title like `[ship] Merge PR #42` reviews and ships that existing PR without
+building or repairing it. Other ship requests can send the PR back to the
+builder once for repair and a fresh review.
 
 The builder also has a no-action retry (Nov 27, #75):
 its instructions say never to refuse without calling a tool first,
@@ -125,6 +127,7 @@ class ReviewAttempt:
     outputs: list[Any] = field(default_factory=list)
     shipping: bool = False
     merged: bool = False
+    no_edit_ship: bool = False
 
     def is_rework(self, config: CrewConfig) -> bool:
         if self.issue_number is None:
@@ -160,7 +163,7 @@ class ReviewAttempt:
         return latest
 
 
-def _plan_read_problem(response: Any) -> str | None:
+def _plan_read_problem(response: Any, *, no_edit_ship: bool = False) -> str | None:
     contents = [c for m in response.messages for c in m.contents]
     results = {c.call_id: c for c in contents if c.type == "function_result"}
     verified = set()
@@ -196,7 +199,9 @@ def _plan_read_problem(response: Any) -> str | None:
         paths = json.loads(first_line.removeprefix("Files: "))
     except ValueError:
         return "Planner's Files list is not valid JSON."
-    if not isinstance(paths, list) or not paths:
+    if not isinstance(paths, list):
+        return "Planner's Files declaration must be a JSON array."
+    if not paths and not no_edit_ship:
         return "Planner's Files list must contain the paths to change."
     tracked = None
     for entry in paths:
@@ -235,7 +240,21 @@ def _plan_read_problem(response: Any) -> str | None:
             return f"Planner did not find {path!r} in the repo file listing."
         if path not in verified:
             return f"Planner did not verify {path!r} in the task checkout."
+    if no_edit_ship and paths:
+        return "Shipping an existing PR without edits requires Files: []."
     return None
+
+
+def _verify_existing_pr(repo: str, pr_number: int) -> tools.TaskPR:
+    pr = tools._pr_view(repo, pr_number, "headRefName,headRefOid,autoMergeRequest")
+    if pr["autoMergeRequest"] is not None:
+        raise RuntimeError(f"Auto-merge is already enabled on PR #{pr_number}; refusing to take over.")
+    branch = pr["headRefName"]
+    if not isinstance(branch, str) or not branch.strip() or not branch.isprintable():
+        raise RuntimeError(f"PR #{pr_number} has no valid source branch.")
+    target = tools.TaskPR(branch, pr_number, pr["headRefOid"])
+    target.verify(repo)
+    return target
 
 
 def _verify_builder_pr(repo: str, branch: str) -> tools.TaskPR:
@@ -686,6 +705,10 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
                 review.delivery_status = ""
                 return f"GitHub confirmed PR #{pr_number} merged at approved head {head}."
         review.note_delivery("\n".join(findings))
+        if review.no_edit_ship:
+            raise review.delivery_stall("pr_blocked", RuntimeError(
+                f"PR #{pr_number} has blockers; no edits were authorized."
+            ))
         if attempt:
             raise RuntimeError(f"PR #{pr_number} still has blockers after one repair; left open")
         response = await _repair_pr(config, roles["builder"], builder_session, review, outputs, findings)
@@ -738,14 +761,26 @@ async def run_task(
     previous: Any = None
     # Use only the original title/first line; model output and issue body
     # cannot convert a prepare-only run into a ship request.
-    ship = task.partition("\n")[0].startswith("[ship] ")
+    title = task.partition("\n")[0]
+    existing = re.fullmatch(r"\[ship\] (?i:merge|ship) PR #([1-9][0-9]*)", title)
     managed = review is not None
     if review is None:
         review = ReviewAttempt(tools.task_branch_name(None, task))
-    review.shipping = ship
+    review.shipping = title.startswith("[ship] ")
     review.outputs = outputs
+    if existing is not None:
+        try:
+            review.target = _verify_existing_pr(config.repo, int(existing[1]))
+        except TaskLimitExceeded:
+            raise
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            raise TaskStalled("pr_blocked", f"Could not verify the requested PR #{existing[1]}: {exc}", outputs) from exc
+        review.no_edit_ship = True
+    builder_session = None
     lesson_context = "Repo lessons (advisory):\n" + json.dumps(lessons) if lessons else ""
     for name in _PARTICIPANT_ORDER:
+        if name == "builder" and review.no_edit_ship:
+            continue
         agent = roles[name]
         session = agent.create_session()
         if previous is None:
@@ -757,20 +792,29 @@ async def run_task(
                     contents=[Content.from_text(task)],
                 )
             ]
-            if lesson_context and name in ("planner", "builder"):
+            if lesson_context:
                 messages.append(_user_message(lesson_context))
+            if review.no_edit_ship:
+                messages.append(_user_message(
+                    f"Verified no-edit request for PR #{review.target.number} at head "
+                    f"{review.target.head}. Use Files: [] and plan only review and delivery."
+                ))
             response = await agent.run(messages=messages, session=session)
         else:
             if name == "merger" and review.shipping:
-                status = await _ship_task(
-                    config, roles, builder_session, outputs, review,
-                )
+                status = await _ship_task(config, roles, builder_session, outputs, review)
                 # Report the observed result without another model call after merge.
                 response = AgentResponse(messages=[Message(
                     role="assistant", author_name="merger", contents=[Content.from_text(status)],
                 )])
             elif name == "reviewer":
                 response = await _run_reviewer(agent, previous, session, review, config, outputs)
+                if review.no_edit_ship:
+                    # The reviewer is not in its usual slot when the builder is skipped.
+                    if not response.messages:
+                        response.messages.append(Message(role="assistant", author_name="reviewer", contents=[]))
+                    else:
+                        response.messages[0].author_name = "reviewer"
             else:
                 messages = _input_messages(previous)
                 if lesson_context and name in ("planner", "builder"):
@@ -785,8 +829,10 @@ async def run_task(
         outputs.append(response)
         previous = response
         log.info("%s response:\n%s", name, str(response) or "(no text)")
-        if name == "planner" and (problem := _plan_read_problem(response)):
-            raise TaskStalled("planner_unverified", problem, outputs)
+        if name == "planner":
+            options = {"no_edit_ship": True} if review.no_edit_ship else {}
+            if problem := _plan_read_problem(response, **options):
+                raise TaskStalled("planner_unverified", problem, outputs)
         if name == "builder":
             if count_tool_calls(response) == 0:
                 raise TaskStalled("builder_no_action", "Builder made no tool calls.", outputs)

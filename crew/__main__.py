@@ -466,11 +466,22 @@ def _run_one_task(
         except (RuntimeError, OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
             stall = TaskStalled("review_unavailable", str(exc), outputs)
             latest = None
-    if _requeue_after_review(config, ledger, task, issue_number, latest):
+    if review is not None and review.no_edit_ship and latest and latest["verdict"] == "changes_requested":
+        if failure:
+            log.warning("workflow stopped after changes were requested: %s", failure)
+        outputs = review.outputs
+        stall = TaskStalled(
+            "review",
+            f"The reviewer requested changes on https://github.com/{config.repo}/pull/{latest['pr_number']} "
+            f"at head `{latest['head_sha']}`. Human action needed: address the review findings "
+            "before requesting shipping again. No edits were authorized.",
+            outputs,
+        )
+    elif _requeue_after_review(config, ledger, task, issue_number, latest):
         if failure:
             log.warning("workflow stopped after changes were requested: %s", failure)
         return 1
-    if failure is not None:
+    elif failure is not None:
         exc = failure
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
         _record(ledger, "task_failed", task=task, error=str(exc), acknowledge=True, **fields)
