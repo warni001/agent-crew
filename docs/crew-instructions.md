@@ -422,6 +422,22 @@ that PR and source issue authorizes shipping the rework after a fresh
 approval of the verified head. Re-queue notes alone never authorize
 shipping. One-shot runs have no source issue to re-queue.
 
+### Webhook migration status (#213)
+
+The signed delivery handler, conditional dispatch state, and read-only
+`python -m crew --smoke` command do not change the deployed work loop yet.
+Do not register a webhook or retire the poller until the HTTP receiver,
+Job runner, recovery, continuation routing, and deploy verification are wired.
+`--smoke` checks Table read access without selecting GitHub work, checking
+#1, or calling a model; it does not prove ingress or dispatch.
+
+GitHub does not automatically redeliver unsuccessful repository webhook
+requests. A delivery can be durably pending but still get a non-2xx
+because there is no confirmed Job start covering it yet. Redeliver from
+GitHub's delivery history when needed. Before cutover, verify acceptance
+within GitHub's 10-second window from a cold receiver, not just from the
+handler entry point.
+
 ### Heartbeat tasks
 
 To wait for a state change before starting a task, label an issue `crew-task`

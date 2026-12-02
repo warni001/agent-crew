@@ -547,10 +547,11 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_argument("--retire-lesson", nargs=2, metavar=("ID", "REASON"),
                           help="retire a lesson by ID")
     commands.add_argument("--import-ledger", metavar="JSONL", help="import and verify a frozen JSONL export")
+    commands.add_argument("--smoke", action="store_true", help="verify Table access without running a task")
     args = parser.parse_args(argv)
     lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson or args.import_ledger
-    if lesson_command and args.task is not None:
-        parser.error("ledger commands cannot be combined with a task")
+    if (lesson_command or args.smoke) and args.task is not None:
+        parser.error("ledger and smoke commands cannot be combined with a task")
     if args.task and _HEARTBEAT_PREFIX.match(args.task.lstrip()):
         print("Heartbeat directives require a crew-task issue; one-shot mode cannot watch.", file=sys.stderr)
         return 2
@@ -572,6 +573,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if lesson_command:
             return _manage_lessons(config, args)
+        if args.smoke:
+            assert_repo_allowed(config.repo)
+            ledger = build_ledger(config)
+            if not isinstance(ledger, TableLedger):
+                raise TableError("smoke requires CREW_LEDGER_TABLE_URL")
+            ledger.spend_entries()
+            log.info("smoke: could read the Table spend checkpoint")
+            return 0
         config.validate()
     except (ValueError, TableError) as exc:
         print(f"config error: {exc}", file=sys.stderr)

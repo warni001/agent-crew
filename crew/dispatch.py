@@ -1,0 +1,161 @@
+"""Conditional Table admission and ownership for finite dispatch batches.
+
+The caller binds start(token) to an asynchronous Job start. It must return
+only after acceptance (True) or an unconfirmed start (False), not completion.
+A retry can launch another execution with the same token, but only one
+execution can claim it. Never treat elapsed time as evidence of worker death.
+"""
+from __future__ import annotations
+
+from uuid import UUID, uuid4
+
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
+from azure.data.tables import UpdateMode
+
+_PARTITION = "dispatch"
+
+
+class TableStore:
+    """Both the dispatcher and delivery rows live in a single Table partition."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def get(self, key):
+        try:
+            row = self.client.get_entity(_PARTITION, key)
+        except ResourceNotFoundError:
+            return None, None
+        return dict(row), row.metadata["etag"]
+
+    def commit(self, state, etag, *, create=None, complete=None):
+        if etag is None:
+            operations = [("create", state)]
+        else:
+            conditional = dict(etag=etag, match_condition=MatchConditions.IfNotModified,
+                               mode=UpdateMode.REPLACE)
+            operations = [("update", state, conditional)]
+        if create is not None:
+            operations.append(("create", create))
+        if complete is not None:
+            # Every delivery mutation also changes the dispatcher ETag.
+            operations.append(("update", complete, {"mode": UpdateMode.REPLACE}))
+        try:
+            self.client.submit_transaction(operations)
+        except HttpResponseError as exc:
+            if exc.status_code in (409, 412):
+                return False
+            raise
+        return True
+
+    def pending(self):
+        # shortcut: scan the dispatch partition for pending rows; add a
+        # pending-only index and a delivery retention policy if history grows.
+        return self.client.query_entities(
+            "PartitionKey eq @partition and Done eq false", parameters={"partition": _PARTITION},
+        )
+
+
+def _row(key, **fields):
+    return dict(PartitionKey=_PARTITION, RowKey=key, **fields)
+
+
+class Dispatcher:
+    def __init__(self, store, start):
+        self.store = store
+        self.start = start
+
+    def _state(self):
+        state, etag = self.store.get("owner")
+        return state or _row("owner", Phase="idle", Sequence=0), etag
+
+    def admit(self, delivery, issue):
+        """Return True only for completed work or confirmed start of this batch."""
+        if str(UUID(delivery)) != delivery or type(issue) is not int or issue < 1:
+            raise ValueError("expected a delivery UUID and positive issue number")
+        while True:
+            state, etag = self._state()
+            saved, _ = self.store.get(delivery)
+            if saved and saved["Issue"] != issue:
+                raise ValueError("delivery identity already used for a different issue")
+            if saved and saved["Done"]:
+                return True
+            create = None
+            if not saved:
+                state["Sequence"] += 1
+                create = _row(delivery, Issue=issue, Done=False, Sequence=state["Sequence"])
+            phase = state["Phase"]
+            if saved and (phase == "accepted" and state.get("Trigger") == delivery
+                          or phase == "running" and delivery in state["Batch"].split(",")):
+                return True
+            starting = phase in {"idle", "retry"}
+            if starting:
+                state.update(Phase="starting", Token=state["Token"] if phase == "retry" else uuid4().hex,
+                             Trigger=state["Trigger"] if phase == "retry" else delivery)
+            if create is None and not starting:
+                return False
+            if self.store.commit(state, etag, create=create):
+                if starting:
+                    accepted = self._start(state["Token"])
+                    return accepted and state["Trigger"] == delivery
+                return False
+
+    def _start(self, token):
+        accepted = False
+        try:
+            accepted = self.start(token)
+            return accepted
+        finally:
+            while True:
+                state, etag = self._state()
+                if state.get("Token") != token or state["Phase"] != "starting":
+                    break  # The execution claimed while ARM was answering.
+                state["Phase"] = "accepted" if accepted else "retry"
+                if self.store.commit(state, etag):
+                    break
+
+    def claim(self, token, execution, limit):
+        if not token or not execution or type(limit) is not int or limit < 1:
+            raise ValueError("expected a token, execution identity and positive batch size")
+        while True:
+            state, etag = self._state()
+            if state.get("Token") != token or state["Phase"] not in {"starting", "accepted", "retry"}:
+                return None
+            rows = sorted(self.store.pending(), key=lambda row: row["Sequence"])
+            # The accepted triggering delivery must be covered even if older
+            # pending work exists. Remaining work stays eligible for handoff.
+            rows.sort(key=lambda row: row["RowKey"] != state.get("Trigger"))
+            batch = rows[:limit]
+            state.update(Phase="running", Execution=execution,
+                         Batch=",".join(row["RowKey"] for row in batch))
+            if self.store.commit(state, etag):
+                return [(row["RowKey"], row["Issue"]) for row in batch]
+
+    @staticmethod
+    def _owned(state, token, execution):
+        return (state["Phase"] == "running" and state.get("Token") == token
+                and state.get("Execution") == execution)
+
+    def complete(self, token, execution, delivery):
+        while True:
+            state, etag = self._state()
+            if not self._owned(state, token, execution) or delivery not in state["Batch"].split(","):
+                raise RuntimeError("delivery is not owned by this execution")
+            row, _ = self.store.get(delivery)
+            row["Done"] = True
+            if self.store.commit(state, etag, complete=row):
+                return
+
+    def finish(self, token, execution):
+        """Call only after flushing all task effects. Admit and release share CAS."""
+        while True:
+            state, etag = self._state()
+            if not self._owned(state, token, execution):
+                raise RuntimeError("execution no longer owns this batch")
+            pending = min(self.store.pending(), key=lambda row: row["Sequence"], default=None)
+            state = _row("owner", Phase="idle", Sequence=state["Sequence"])
+            if pending:
+                state.update(Phase="starting", Token=uuid4().hex, Trigger=pending["RowKey"])
+            if self.store.commit(state, etag):
+                return self._start(state["Token"]) if pending else True

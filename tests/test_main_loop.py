@@ -338,6 +338,19 @@ def test_account_endpoint_derives(config_mod):
 # --- poll interval and one-shot mode ---
 
 
+def test_smoke_checks_table_without_selecting_work(main_mod, monkeypatch):
+    ledger = mock.Mock(spec=main_mod.TableLedger)
+    monkeypatch.setattr(main_mod, "build_ledger", mock.Mock(return_value=ledger))
+    monkeypatch.delenv("FOUNDRY_PROJECT_ENDPOINT", raising=False)
+    monkeypatch.delenv("FOUNDRY_GPT_ENDPOINT", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    for name in ("_poll_tasks", "default_task_done", "build_roles", "run_one_task"):
+        monkeypatch.setattr(main_mod, name, mock.Mock(side_effect=AssertionError(name)))
+    assert main_mod.main(["--smoke"]) == 0
+    ledger.spend_entries.assert_called_once_with()
+    ledger.record.assert_not_called()
+
+
 def test_poll_seconds_default_is_60(main_mod, monkeypatch):
     monkeypatch.delenv("CREW_POLL_SECONDS", raising=False)
     assert main_mod.poll_seconds() == 60

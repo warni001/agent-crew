@@ -1,0 +1,123 @@
+"""Offline regression for admitting work while a batch hands off."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from threading import Barrier, Lock
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError
+
+from crew.dispatch import Dispatcher, TableStore
+
+
+class MemoryStore:
+    """Exercise the same compare-and-swap contract without Azure."""
+
+    def __init__(self):
+        self.etag = None
+        self.rows = {}
+        self.lock = Lock()
+
+    def get(self, key):
+        with self.lock:
+            return deepcopy(self.rows.get(key)), self.etag
+
+    def commit(self, state, etag, *, create=None, complete=None):
+        with self.lock:
+            if self.etag != etag or (create and create["RowKey"] in self.rows):
+                return False
+            for row in (state, create, complete):
+                if row is not None:
+                    self.rows[row["RowKey"]] = deepcopy(row)
+            self.etag = (self.etag or 0) + 1
+            return True
+
+    def pending(self):
+        with self.lock:
+            return [deepcopy(row) for row in self.rows.values() if row.get("Done") is False]
+
+
+def test_admission_during_finish_is_covered():
+    store = MemoryStore()
+    start = Mock(return_value=True)
+    dispatch = Dispatcher(store, start)
+    first, second = str(uuid4()), str(uuid4())
+    assert dispatch.admit(first, 41)
+    token = start.call_args.args[0]
+    assert dispatch.claim(token, "execution-1", 1) == [(first, 41)]
+    dispatch.complete(token, "execution-1", first)
+    read_pending = store.pending
+
+    def admit_after_read():
+        rows = read_pending()
+        store.pending = read_pending
+        assert not dispatch.admit(second, 42)
+        assert start.call_count == 1
+        return rows
+
+    # Finish observes an empty queue; admission wins before it commits idle.
+    store.pending = admit_after_read
+    assert dispatch.finish(token, "execution-1")
+    successor = start.call_args.args[0]
+    assert successor != token
+    assert dispatch.claim(successor, "execution-2", 1) == [(second, 42)]
+
+
+def test_redelivery_retries_unconfirmed_start_with_same_token():
+    start = Mock(side_effect=[TimeoutError, True])
+    dispatch = Dispatcher(MemoryStore(), start)
+    delivery = str(uuid4())
+
+    with pytest.raises(TimeoutError):
+        dispatch.admit(delivery, 41)
+    assert dispatch.admit(delivery, 41)
+    assert dispatch.admit(delivery, 41)
+    [(first, _), (second, _)] = start.call_args_list
+    assert first == second
+    token, = first
+    assert dispatch.claim(token, "execution-1", 1) == [(delivery, 41)]
+    assert dispatch.claim(token, "execution-2", 1) is None
+    dispatch.complete(token, "execution-1", delivery)
+    assert dispatch.finish(token, "execution-1")
+    assert dispatch.admit(delivery, 41)
+    assert start.call_count == 2
+
+
+def test_concurrent_first_admissions_reserve_only_one_start():
+    store = MemoryStore()
+    barrier = Barrier(2, timeout=5)
+    commit = store.commit
+
+    def race(state, etag, **kwargs):
+        if etag is None:
+            barrier.wait()
+        return commit(state, etag, **kwargs)
+
+    store.commit = race
+    start = Mock(return_value=True)
+    dispatch = Dispatcher(store, start)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one = pool.submit(dispatch.admit, str(uuid4()), 41)
+        two = pool.submit(dispatch.admit, str(uuid4()), 42)
+        assert sorted([one.result(), two.result()]) == [False, True]
+    start.assert_called_once()
+    assert {row["Issue"] for row in store.pending()} == {41, 42}
+
+
+@pytest.mark.parametrize("conflict", [409, 412])
+def test_table_admission_conflict_requires_reread(conflict):
+    client = Mock()
+    error = HttpResponseError("transaction conflict")
+    error.status_code = conflict
+    client.submit_transaction.side_effect = error
+    store = TableStore(client)
+    owner = {"PartitionKey": "dispatch", "RowKey": "owner", "Phase": "starting"}
+    delivery = {"PartitionKey": "dispatch", "RowKey": str(uuid4()), "Issue": 42, "Done": False}
+    assert not store.commit(owner, "etag-1", create=delivery)
+    [update, create] = client.submit_transaction.call_args.args[0]
+    assert update[:2] == ("update", owner)
+    assert update[2]["etag"] == "etag-1"
+    assert update[2]["match_condition"] is MatchConditions.IfNotModified
+    assert create == ("create", delivery)
