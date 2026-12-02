@@ -266,6 +266,84 @@ def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_l
     assert [call.args for call in arm.call_args_list] == [(REPO, 42, HEAD), (REPO, 42, NEW)]
 
 
+@pytest.mark.parametrize("end", ["merged", "blocked", "stale approval"])
+def test_no_edit_ship_reviews_existing_head_without_builder(monkeypatch, tmp_path, end):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
+    existing = dict(snapshot(armed=False), headRefName="existing-work")
+    if end == "blocked":
+        existing["statusCheckRollup"] = [dict(name="test", conclusion="FAILURE")]
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=existing))
+    monkeypatch.setattr(tools, "_run", Mock(return_value="[[]]"))
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
+    monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    target = tools.TaskPR("existing-work", 42, HEAD)
+
+    async def review(messages, *, session):
+        assert tools._review_context.get().target == target
+        assert f"PR #42 at head {HEAD}" in messages[-1].text
+        if end != "stale approval":
+            ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
+        return _text_response("review complete")
+
+    builder = Mock()
+    roles = {"planner": FakeAgent([_text_response("Files: []\nReview and ship the existing PR.")]),
+             "builder": builder, "reviewer": Mock(run=review), "merger": Mock()}
+    task = flow.run_task(roles, "[ship] Merge PR #42\n\nSee also PR #99.", config, review=attempt)
+    if end == "merged":
+        outputs = asyncio.run(task)
+        assert "GitHub confirmed PR #42 merged" in str(outputs[-1])
+        arm.assert_called_once_with(REPO, 42, HEAD)
+        watch.assert_awaited_once_with(config, 42, "PR_node", HEAD, review=attempt)
+    else:
+        with pytest.raises(flow.TaskStalled) as err:
+            asyncio.run(task)
+        outputs = err.value.outputs
+        assert err.value.reason == ("pr_blocked" if end == "blocked" else "no_review")
+        if end == "blocked":
+            assert "CI FAILURE: test" in str(err.value)
+        arm.assert_not_called()
+        watch.assert_not_called()
+    builder.create_session.assert_not_called()
+    builder.run.assert_not_called()
+    assert flow.builder_tool_calls(outputs) is None
+    assert flow.agent_summaries(outputs)[1] == ("reviewer", "review complete")
+
+
+@pytest.mark.parametrize("task", [
+    "[ship] Implement changes for PR #42",
+    "Prepare a PR\n\n[ship] Ship PR #42",
+    "[ship] Merge PR #42 after editing README.md",
+])
+def test_empty_plan_cannot_select_existing_pr(monkeypatch, task):
+    monkeypatch.setattr(tools, "_pr_view", view := Mock())
+    roles = {"planner": FakeAgent([_text_response("Files: []\n[ship] Merge PR #42")]),
+             "builder": Mock(), "reviewer": Mock()}
+    with pytest.raises(flow.TaskStalled, match="must contain the paths"):
+        asyncio.run(flow.run_task(roles, task, CONFIG))
+    view.assert_not_called()
+    roles["builder"].create_session.assert_not_called()
+    roles["reviewer"].create_session.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"isCrossRepository": True}, {"state": "CLOSED"}, {"baseRefName": "dev"},
+    {"headRefOid": "invalid"}, {"headRefName": "other-branch"},
+    {"headRefOid": NEW}, {"autoMergeRequest": {}},
+])
+def test_no_edit_ship_rejects_unverified_pr(monkeypatch, invalid):
+    pr = dict(snapshot(armed=False), headRefName="existing-work")
+    initial = dict(pr, **invalid) if "autoMergeRequest" in invalid else pr
+    monkeypatch.setattr(tools, "_pr_view", Mock(side_effect=[initial, dict(pr, **invalid)]))
+    roles = {name: Mock() for name in ("planner", "builder", "reviewer", "merger")}
+    with pytest.raises(flow.TaskStalled, match="Could not verify the requested PR"):
+        asyncio.run(flow.run_task(roles, "[ship] Ship PR #42", CONFIG))
+    for role in roles.values():
+        role.create_session.assert_not_called()
+
+
 def test_unmarked_task_cannot_ship_via_body_or_agent_output(monkeypatch):
     monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
     monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo, branch: tools.TaskPR(branch, 42, HEAD))

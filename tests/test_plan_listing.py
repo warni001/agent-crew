@@ -112,6 +112,24 @@ def test_planner_instruction_lists_files_first():
     assert "declare it with a create entry and do not try to read it" in text
 
 
+@pytest.mark.parametrize("no_edit_ship", [False, True])
+def test_gate_empty_list_requires_no_edit_ship(no_edit_ship):
+    orch_mod = require_crew("orchestration")
+    check = orch_mod._plan_read_problem
+    assert (check(_plan_response(files=[]), no_edit_ship=no_edit_ship) is None) == no_edit_ship
+    assert "JSON array" in check(_plan_response(files={}), no_edit_ship=no_edit_ship)
+    assert "did not verify" in check(_plan_response(files=["crew/roles.py"]), no_edit_ship=no_edit_ship)
+
+
+def test_no_edit_gate_rejects_failed_read_and_verified_edit():
+    check = require_crew("orchestration")._plan_read_problem
+    failed = _plan_response(files=[], reads=("missing.py",),
+                            read_exceptions={"missing.py": FileNotFoundError("missing file")})
+    assert "missing file" in check(failed, no_edit_ship=True)
+    edit = _plan_response(files=["crew/roles.py"], reads=("crew/roles.py",))
+    assert "requires Files: []" in check(edit, no_edit_ship=True)
+
+
 def test_gate_accepts_listed_and_read_plan():
     orch_mod = require_crew("orchestration")
     response = _plan_response(
