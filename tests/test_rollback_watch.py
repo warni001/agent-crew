@@ -404,8 +404,8 @@ def test_deploy_workflow_records_last_good_and_watches():
     assert workflow.index("Record the last good revision") < workflow.index(
         "Update the Container App"
     )
-    # The watch runs after the new revision is verified ready.
-    assert workflow.index("Verify the new revision is ready") < workflow.index(
+    # The watch runs after the new revision is verified landed.
+    assert workflow.index("Verify the new revision landed") < workflow.index(
         "rollback_watch.py"
     )
     # A re-run must mint a new revision, not collide with the first
