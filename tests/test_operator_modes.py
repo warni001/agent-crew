@@ -246,6 +246,57 @@ def test_reconcile_admits_missing_issue(main_mod, dispatch_mod, monkeypatch):
     assert ledger.enqueue.call_args[0][1]["issue_number"] == 42
 
 
+def test_reconcile_restarts_stuck_batch_before_admitting_new(
+    main_mod, dispatch_mod, monkeypatch
+):
+    """A stuck admitted batch is retried before any new issue is admitted.
+
+    The startup-pull clears the queue first, so a stuck batch does
+    not sit behind new work. Liveness is the backstop for a batch
+    that sits fallow with no wake arriving within 30 minutes.
+    """
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher, _ = _dispatcher(dispatch_mod, monkeypatch, main_mod)
+    token = dispatcher.token()
+    dispatcher.claim(token, "execution-1", 1)
+    monkeypatch.setattr(main_mod.jobs, "execution_status", mock.Mock(return_value="Failed"))
+    monkeypatch.setattr(main_mod.jobs, "start_job", mock.Mock(return_value="execution-2"))
+    monkeypatch.setattr(
+        main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue(number=43)])
+    )
+    assert main_mod.main(["--reconcile"]) == 0
+    # The stuck batch was restarted before the new issue was admitted.
+    main_mod.jobs.start_job.assert_called_once()
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 43, "Do the thing\n\n")
+    row, _ = dispatcher.store.get(delivery)
+    assert row is not None and row["Done"] is False
+    ledger.enqueue.assert_called_once()
+    assert ledger.enqueue.call_args[0][0] == "reconcile_admit"
+
+
+def test_reconcile_admits_new_when_stuck_restart_fails(main_mod, dispatch_mod, monkeypatch):
+    """A failed stuck restart leaves the batch for liveness but does
+    not block admitting new work, and does not fail the run — the
+    batch is not this run's work, admitting new issues is."""
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher, _ = _dispatcher(dispatch_mod, monkeypatch, main_mod)
+    token = dispatcher.token()
+    dispatcher.claim(token, "execution-1", 1)
+    monkeypatch.setattr(main_mod.jobs, "execution_status", mock.Mock(return_value="Failed"))
+    monkeypatch.setattr(
+        main_mod.jobs, "start_job", mock.Mock(side_effect=main_mod.JobError("ARM unreachable"))
+    )
+    monkeypatch.setattr(
+        main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue(number=43)])
+    )
+    assert main_mod.main(["--reconcile"]) == 0
+    main_mod.jobs.start_job.assert_called_once()
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 43, "Do the thing\n\n")
+    row, _ = dispatcher.store.get(delivery)
+    assert row is not None and row["Done"] is False
+    ledger.enqueue.assert_called_once()
+
+
 def test_reconcile_skips_already_queued_issue(main_mod, dispatch_mod, monkeypatch):
     ledger = _ledger(main_mod, monkeypatch)
     dispatcher = _empty_dispatcher(dispatch_mod)
