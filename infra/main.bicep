@@ -436,10 +436,13 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
       activeRevisionsMode: 'Single'
       // Ingress on: GitHub delivers webhooks to the receiver, and
       // the built-in HTTP scaler wakes the app from zero replicas
-      // on a delivery. The receiver listens on targetPort 80.
+      // on a delivery. The receiver listens on targetPort 8080 —
+      // port 80 is privileged and the container runs as non-root
+      // appuser, so the receiver could never bind it (PermissionError
+      // on every startup, crash loop, no healthy replica).
       ingress: {
         external: true
-        targetPort: 80
+        targetPort: 8080
         transport: 'auto'
       }
       // The crew's GitHub token, read from the vault at runtime by the
@@ -537,6 +540,13 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
               // receiver refuses every delivery without it.
               name: 'CREW_WEBHOOK_SECRET'
               secretRef: 'webhooksecret'
+            }
+            {
+              // The receiver port. 8080, not 80: the container
+              // runs as non-root appuser and cannot bind a
+              // privileged port. The ingress targetPort matches.
+              name: 'CREW_RECEIVER_PORT'
+              value: '8080'
             }
             {
               // Where the receiver starts the Job: the Job's name,

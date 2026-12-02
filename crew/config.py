@@ -98,8 +98,10 @@ class CrewConfig:
     azure_subscription_id: str = ""
     azure_resource_group: str = ""
     # Port the receiver listens on (env CREW_RECEIVER_PORT). Bicep
-    # sets ingress targetPort 80, so 80 is the default.
-    receiver_port: int = 80
+    # sets ingress targetPort 8080, so 8080 is the default. 80 is
+    # a privileged port: the container runs as non-root appuser and
+    # cannot bind it (PermissionError on startup, crash loop).
+    receiver_port: int = 8080
     # Round cap for one Magentic run. Unused under sequential
     # orchestration (there are no rounds, only one pass per agent);
     # retained so CREW_MAX_ROUNDS stays a valid knob if a loop-back
