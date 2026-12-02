@@ -888,10 +888,33 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
     ran; a still-open issue there means its close failed, and
     re-running a finished task is not the repair. A failed Job
     start leaves the row for the liveness run (admit-first), and
-    the run exits 1 so the failure is visible.
+    the run exits 1 so the failure is visible. Before admitting
+    anything new, the run also clears stuck work: a batch already
+    admitted whose Job never started (or died) is retried first,
+    so it does not sit behind new work. Liveness is the backstop
+    for a batch that sits fallow with no wake arriving within 30
+    minutes — this check covers the wake, liveness covers the
+    silence. A failed stuck check or restart leaves the batch for
+    liveness; it does not fail the run, because the batch is not
+    this run's work — admitting new issues is.
     """
     log = logging.getLogger("crew")
     dispatcher = dispatcher or build_dispatcher(config)
+    # Clear stuck work before admitting new work.
+    try:
+        stuck = dispatcher.recover(lambda name: jobs.execution_status(config, name))
+    except JobError as exc:
+        log.error("startup reconcile: could not check for stuck batch: %s", exc)
+        stuck = None
+    if stuck:
+        try:
+            jobs.start_job(config)
+        except JobError as exc:
+            # Best effort: the batch stays stuck for liveness, and
+            # the run still admits new work.
+            log.error("startup reconcile: could not restart stuck batch: %s", exc)
+        else:
+            log.info("startup reconcile: restarted stuck batch")
     try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
