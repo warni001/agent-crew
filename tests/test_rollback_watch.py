@@ -419,7 +419,9 @@ def test_deploy_workflow_records_last_good_and_watches():
 def test_bicep_grants_deploy_sp_ledger_read():
     # Storage Blob Data Reader (2a2b9908-6ea1-4ae2-8e65-a410df84e7d1)
     # on the ledger storage account, conditional on the deploy SP's
-    # object ID — without it the watch cannot read the heartbeat.
+    # object ID — the legacy blob-ledger read grant. The ledger moved
+    # to Table Storage; the watch now reads the `smoke` event from
+    # the Table (see test_bicep_declares_ledger_table_and_grants).
     bicep = (ROOT / "infra" / "main.bicep").read_text()
     assert "deployServicePrincipalId" in bicep
     assert "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1" in bicep

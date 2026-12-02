@@ -85,11 +85,12 @@ all. The flow is:
    string mints no new revision, and a `:latest` pull can resolve to
    a stale cached manifest. A sha tag can only ever point at one
    digest. The image for a commit is
-   `crew.tools.image_for_commit(<sha>)`. A deploy restarts the
-   container, so an in-flight task restarts — finished work is never
-   re-run (a closed task issue is done; DEFAULT_TASK is guarded by
-   its done note on #1). The manual fallback, if
-   the deploy job ever needs bypassing, is:
+   `crew.tools.image_for_commit(<sha>)`. An app deploy restarts the
+   receiver container, not a running Job — a Job is a separate
+   resource and keeps running; finished work is never re-run (a
+   closed task issue is done; DEFAULT_TASK is guarded by its done
+   note on #1). The manual fallback, if the deploy job ever needs
+   bypassing, is:
 
    ```bash
    az containerapp update -g rg-agent-crew -n ca-agent-crew --image ghcr.io/warni001/agent-crew:sha-<commit-sha> --revision-suffix <suffix>
@@ -103,8 +104,11 @@ and is forbidden regardless — the push belongs to Actions.
 sha-tagged image for the current checkout by default, so a re-run
 keeps the crew running instead of restoring the placeholder; model
 capacities come from the environment (`GPT_SOL_CAPACITY`,
-`GPT_MINI_CAPACITY`, `CLAUDE_CAPACITY`). The workflow still owns the
-automatic image-only redeploy on merge.
+`GPT_MINI_CAPACITY`, `CLAUDE_CAPACITY`). It also ensures the webhook
+secret before the deployment and registers the repo webhook after
+it. The workflow still owns the automatic image-only redeploy on
+merge — the app image only; the two Jobs keep the image `deploy.sh`
+last applied (updating them on merge needs the human workflow diff).
 
 ## Ledger (persists across restarts)
 
@@ -191,10 +195,10 @@ scope, or gates.
 ## Scope lock
 
 You work in `warni001/agent-crew` only — agent-crew only. Your
-fine-grained token is scoped to this repo (Contents, Pull requests,
-Issues read/write; Actions read), and the tools enforce the same
-boundary in code (`crew.tools.ALLOWED_REPOS`). Any operation naming
-another repo is rejected before it runs. There are no exceptions.
+token is a classic PAT with repo scope (no workflow scope), and the
+tools enforce the same boundary in code (`crew.tools.ALLOWED_REPOS`).
+Any operation naming another repo is rejected before it runs. There
+are no exceptions.
 
 CI is human-only. Your token has no Workflows permission, so GitHub
 rejects any push that creates, modifies, or deletes a file under
@@ -208,11 +212,11 @@ apply it. The rest of the task still ships without it.
 ## Config (environment only)
 
 - `KEY_VAULT_URL` — Key Vault holding `foundry-agent-crew-gh-pat-repo`
-- `FOUNDRY_PROJECT_ENDPOINT` — `https://foundry-gpt-vaxvu3c2.services.ai.azure.com/api/projects/crew`
+- `FOUNDRY_PROJECT_ENDPOINT` — `https://foundry-gpt-wi3vr36i.services.ai.azure.com/api/projects/crew`
   (the Foundry *project* endpoint, set by bicep; the chat endpoint is
   derived from it — see Module contract below)
 - `AZURE_OPENAI_ENDPOINT` — optional override for the chat endpoint
-  (`https://foundry-gpt-vaxvu3c2.openai.azure.com`); unset means
+  (`https://foundry-gpt-wi3vr36i.openai.azure.com`); unset means
   "derive it from `FOUNDRY_PROJECT_ENDPOINT`"
 - `GITHUB_TOKEN` — the crew PAT, set from the vault by the Container App
   secret ref (the `gh` CLI reads the same secret as `GH_TOKEN`)
@@ -270,11 +274,12 @@ any limit does not automatically delete a resource group.
 
 - All roles default to the GPT-6.2 Sol deployment `gpt-6-2-sol`.
   GPT-5.4 Mini is deployed separately; there is no automatic failover.
-- Endpoint: `https://foundry-gpt-vaxvu3c2.openai.azure.com` (classic
+- Endpoint: `https://foundry-gpt-wi3vr36i.openai.azure.com` (classic
   Azure OpenAI; derived from the Foundry project endpoint
-  `https://foundry-gpt-vaxvu3c2.services.ai.azure.com/api/projects/crew`)
-- No Claude in this subscription (PAYG ineligible for Claude in
-  Foundry). Do not attempt a Claude deployment.
+  `https://foundry-gpt-wi3vr36i.services.ai.azure.com/api/projects/crew`)
+- No Claude deployment exists and none is planned: Claude is a
+  third-party model that bills the card, not the credit pool.
+  Do not attempt a Claude deployment.
 - `agent-framework==1.26.0` exactly — versions 1.26.1/1.26.2 were
   hijacked and removed, never install them.
 
@@ -313,14 +318,14 @@ load and wall time but do not explain what triggered it.
 - **Limits.** The export shows capacity values of 250 for Sol and 200 for
   Mini, labelled PTU without showing live `sku.name`. `infra/main.bicep`
   declares `GlobalStandard` for Sol and `DataZoneStandard` for Mini;
-  `infra/main.bicepparam` already defaults to 250 and 200 respectively.
+  `infra/main.bicepparam` already defaults to 500 and 200 respectively.
   No live ARM read was made from an authorized runtime for this diagnosis.
   Use `DefaultAzureCredential` with managed identity and read-only ARM
   REST via `urllib.request` to retrieve both deployments' `sku.name`,
   `sku.capacity`, and any returned rate-limit metadata. Check effective
   TPM and model-specific RPM against the Foundry quota page or
   [Microsoft's quota guidance](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/quota).
-  If the live SKUs and Standard units match the template, expect 250K and
+  If the live SKUs and Standard units match the template, expect 500K and
   200K TPM; do not convert PTUs to TPM if either deployment is provisioned.
   The reported 1M TPM Sol pool is subscription allocation, not the
   deployment ceiling. The empty regional usage response and missing
@@ -440,12 +445,13 @@ writes a `smoke` ledger event when the call comes back 200, or 429
 watch starts the smoke Job directly and reads its completion, so a
 deploy is proven by a model call, not by a replica staying up.
 
-Cutover is two human steps after the bicep lands (deploy.sh as
-Katie): create the vault secret `github-webhook-secret`, then
-register the GitHub webhook on the repo pointing at the app's FQDN
-with that same secret, `issues` events only. Until the webhook is
-registered, no delivery arrives and nothing runs — the receiver
-sitting at 0 replicas is idle, not broken.
+Cutover is one human step after the bicep lands: run `deploy.sh`
+(as Katie). It ensures the vault secret `github-webhook-secret`
+before the deployment and registers the GitHub webhook on the repo
+after it, pointing at the app's FQDN with that same secret,
+`issues` events only. Until `deploy.sh` has run, no delivery
+arrives and nothing runs — the receiver sitting at 0 replicas is
+idle, not broken.
 
 GitHub does not automatically redeliver a failed webhook delivery:
 if the receiver is down or takes longer than 10 seconds to respond,
@@ -630,7 +636,7 @@ in the same PR.
   The real client is `agent_framework_openai.OpenAIChatClient`,
   keyword-only args `model=...` (deployment name, e.g.
   `gpt-6-2-sol`), `azure_endpoint=...` (the classic Azure OpenAI
-  endpoint, `https://foundry-gpt-vaxvu3c2.openai.azure.com`),
+  endpoint, `https://foundry-gpt-wi3vr36i.openai.azure.com`),
   `credential=...`, `api_version="preview"`.
   Chat calls go to the classic endpoint, NOT the Foundry project
   endpoint: proven live Nov 19, the project endpoint returns HTTP

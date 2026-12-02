@@ -11,16 +11,18 @@
 //     - GPT account in the resource-group region: gpt-5.4-mini, Data
 //       Zone Standard, version 2026-03-17 (200K TPM Data Zone, verified
 //       live Nov 27), plus gpt-6.2-sol, Global Standard, version
-//       2026-11-17 (1M TPM pool, verified live Nov 27 — the trial
-//       deployment provisioned and answered the same day; the 0 TPM
-//       reading from Nov 26-27 is stale). All four crew roles run on
-//       Sol; mini stays deployed as the fallback and for mini-chat.
+//       2026-11-17 (1M TPM pool, verified live Nov 27 — subscription
+//       allocation, not the deployment ceiling; the trial deployment
+//       provisioned and answered the same day; the 0 TPM reading from
+//       Nov 26-27 is stale). All four crew roles run on Sol; mini
+//       stays deployed as the fallback and for mini-chat.
 //     - Claude account in eastus2: claude-sonnet-5-5, Global Standard.
 //       Verified against the Claude on Foundry starter kit: eastus2 hosts
 //       all three Claude families.
-//   Container Apps environment + one container app (minReplicas 1) that
-//     runs the crew. It starts on a public placeholder image; shipping
-//     the crew's own image is the crew's first task (see README).
+//   Container Apps environment + one container app (minReplicas 0 —
+//     it scales to zero and wakes on a webhook delivery) that runs
+//     the crew. It starts on a public placeholder image; the crew's
+//     own image now ships from GHCR (see README).
 //   Log Analytics workspace for Container Apps.
 //   Storage account (Hot, LRS) holding the run ledger in the
 //     CrewLedgerEvents table, so a deploy restart no longer wipes
@@ -243,9 +245,11 @@ resource miniDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-1
 
 // gpt-6.2-sol, Global Standard, version 2026-11-17. Verified live
 // Nov 27: the Foundry portal shows a 1M TPM shared pool on this
-// subscription, and a trial deployment (gpt-6-2-sol-test, capacity 10)
-// provisioned and answered the same day. All four crew roles run on
-// this deployment (see crew/config.py defaults).
+// subscription (subscription allocation, not the deployment ceiling —
+// the deployment capacity is 500), and a trial deployment
+// (gpt-6-2-sol-test, capacity 10) provisioned and answered the same
+// day. All four crew roles run on this deployment (see crew/config.py
+// defaults).
 resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
   parent: gptAccount
   name: 'gpt-6-2-sol'
@@ -364,8 +368,8 @@ resource ledgerContainer 'Microsoft.Storage/storageAccounts/blobServices/contain
 // Container Apps: the crew's runtime. The app is the webhook
 // receiver (crew --receiver): ingress on, zero replicas when idle,
 // woken by a delivery. It starts on a public placeholder image —
-// shipping the crew's own image is the crew's first task. GHCR
-// public images pull anonymously, so no registry
+// the crew's own image now ships from GHCR, and public images pull
+// anonymously, so no registry credentials are needed.
 resource ledgerTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
   name: '${ledgerStorage.name}/default/${ledgerTableName}'
 }
@@ -448,10 +452,12 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
           identity: 'system'
         }
         {
-          // The GitHub webhook HMAC secret. It must exist in the
-          // vault before deploy.sh runs — create it first (the
-          // same silent-read one-liner as the token swaps), or
-          // this deployment fails on the missing secret.
+          // The GitHub webhook HMAC secret. deploy.sh ensures it
+          // in the vault before this deployment runs (creating it
+          // with openssl when absent); on a true first bootstrap
+          // with no vault yet, re-run deploy.sh so its
+          // pre-deployment step creates the secret first — this
+          // deployment fails on the missing secret.
           name: 'webhooksecret'
           keyVaultUrl: '${vault.properties.vaultUri}secrets/github-webhook-secret'
           identity: 'system'

@@ -27,8 +27,9 @@
 #      deployment below, because the bicep wires it into the container
 #      and the deployment fails on an unresolvable reference. On a
 #      true first bootstrap the vault does not exist yet, so this step
-#      warns and defers to step 8, and a re-run is needed for the app
-#      revision to pick the secret up.
+#      warns and continues; the deployment then fails on the missing
+#      secret, and a re-run is needed — the re-run's step 4 creates
+#      the secret first, before the deployment.
 #   5. Deploys infra/main.bicep with infra/main.bicepparam (two Foundry
 #      accounts, Container Apps, Key Vault, Log Analytics). The
 #      container image is the sha-tagged image for the current checkout
@@ -51,7 +52,7 @@
 #      supplied. Without it the reviewer cannot post formal GitHub
 #      reviews, so the merger cannot merge without a human approval.
 #   8. Registers the crew's GitHub webhook: reuses the secret ensured
-#      in step 4 (creating it now if step 4 deferred it), then creates
+#      in step 4 (creating it now if it is still missing), then creates
 #      or updates the repo webhook pointing at the container app's
 #      ingress FQDN (issues events only). Without gh, prints the manual
 #      steps instead.
@@ -182,11 +183,12 @@ WEBHOOK_SECRET_NAME="github-webhook-secret"
 # value into WEBHOOK_SECRET (never printed). The bicep wires this
 # secret into the container, so it must exist BEFORE the deployment
 # that references it: call this before the deployment (when the vault
-# already exists) and again after it (covers a true first bootstrap,
-# where the vault did not exist yet). Re-running is safe: an existing
-# secret is reused. The deployer needs Key Vault Secrets Officer both
-# to store a new secret and to read the existing one back (to hand to
-# GitHub); the grant is idempotent.
+# already exists) and again after it (idempotent reuse — a true first
+# bootstrap never reaches the second call, because the deployment
+# fails first; the re-run's first call creates the secret). Re-running
+# is safe: an existing secret is reused. The deployer needs Key Vault
+# Secrets Officer both to store a new secret and to read the existing
+# one back (to hand to GitHub); the grant is idempotent.
 ensure_webhook_secret() {
   local vault_name="$1"
   local deployer_oid vault_scope
@@ -254,14 +256,16 @@ fi
 # secret must exist before the deployment runs — otherwise the
 # deployment fails on the unresolvable reference. Ensure it now (the
 # vault already exists on any run after the first bootstrap); on a
-# true first bootstrap there is no vault yet, so this warns and the
-# post-deployment section ensures it instead.
+# true first bootstrap there is no vault yet, so this warns and
+# continues — the deployment below then fails on the missing secret,
+# and a re-run handles it: the vault exists by then, so the re-run's
+# pre-deployment step creates the secret first.
 WEBHOOK_SECRET=""
 PRE_DEPLOY_VAULT="$(az keyvault list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv 2>/dev/null || true)"
 if [ -n "$PRE_DEPLOY_VAULT" ]; then
   ensure_webhook_secret "$PRE_DEPLOY_VAULT"
 else
-  echo "warning: no Key Vault in $RESOURCE_GROUP yet — the webhook secret cannot be created until the deployment creates the vault; the post-deployment section will create it (re-run deploy.sh so the app revision picks it up)." >&2
+  echo "warning: no Key Vault in $RESOURCE_GROUP yet — the webhook secret cannot be created until the deployment creates the vault; the deployment below will fail on the unresolvable secret reference — re-run deploy.sh so the pre-deployment step creates the secret first." >&2
 fi
 
 # A deployment can report Failed while everything that matters
@@ -355,11 +359,12 @@ fi
 
 # Webhook: the receiver lives in the container app, so GitHub needs a
 # webhook pointing at its ingress FQDN. The secret was ensured before
-# the deployment (step 4); ensure it again here in case that step
-# deferred it (true first bootstrap — no vault existed yet). The same
-# value is handed to GitHub for the webhook config. The secret value
-# is never printed. Re-running is safe: an existing secret is reused,
-# and an existing receiver webhook is updated rather than duplicated.
+# the deployment (step 4); ensure it again here in case it is still
+# missing (a true first bootstrap never reaches this line — the
+# deployment fails first, and the re-run's step 4 creates the secret).
+# The same value is handed to GitHub for the webhook config. The secret
+# value is never printed. Re-running is safe: an existing secret is
+# reused, and an existing receiver webhook is updated rather than duplicated.
 # Without gh, the script prints the manual steps instead of failing
 # the deploy.
 ensure_webhook_secret "$KEY_VAULT_NAME"
@@ -374,7 +379,7 @@ if [ -n "${WEBHOOK_SECRET:-}" ]; then
     echo "  After ingress is on, register it by hand:" >&2
     echo "    FQDN=\$(az containerapp show -g $RESOURCE_GROUP -n ca-$BASE_NAME --query properties.configuration.ingress.fqdn -o tsv)" >&2
     echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
-    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=https://\$FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -F active=true -f 'events[]=issues' -f \"config[url]=https://\$FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
   elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     WEBHOOK_URL="https://$WEBHOOK_FQDN/"
     echo "gh account: $(gh api user --jq .login)"
@@ -384,17 +389,17 @@ if [ -n "${WEBHOOK_SECRET:-}" ]; then
       echo "warning: more than one receiver webhook found ($HOOK_IDS) — not guessing; update the right one by hand." >&2
     elif [ "$HOOK_COUNT" -eq 1 ]; then
       echo "Updating existing receiver webhook $HOOK_IDS to $WEBHOOK_URL."
-      if ! gh api "repos/$GITHUB_REPO/hooks/$HOOK_IDS" --method PATCH -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null; then
+      if ! gh api "repos/$GITHUB_REPO/hooks/$HOOK_IDS" --method PATCH -F active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null; then
         echo "warning: webhook update failed; register it by hand:" >&2
         echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
-        echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=$WEBHOOK_URL\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+        echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -F active=true -f 'events[]=issues' -f \"config[url]=$WEBHOOK_URL\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
       fi
     else
       echo "Creating webhook for $WEBHOOK_URL."
-      if ! gh api "repos/$GITHUB_REPO/hooks" --method POST -f name=web -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null; then
+      if ! gh api "repos/$GITHUB_REPO/hooks" --method POST -f name=web -F active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null; then
         echo "warning: webhook creation failed; register it by hand:" >&2
         echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
-        echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=$WEBHOOK_URL\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+        echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -F active=true -f 'events[]=issues' -f \"config[url]=$WEBHOOK_URL\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
       fi
     fi
     gh api "repos/$GITHUB_REPO/hooks" --jq '.[] | {id, url: .config.url, active, events}'
@@ -403,7 +408,7 @@ if [ -n "${WEBHOOK_SECRET:-}" ]; then
     echo "  Register it by hand:" >&2
     echo "    FQDN=\$(az containerapp show -g $RESOURCE_GROUP -n ca-$BASE_NAME --query properties.configuration.ingress.fqdn -o tsv)" >&2
     echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
-    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=https://\$FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -F active=true -f 'events[]=issues' -f \"config[url]=https://\$FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
   fi
   unset WEBHOOK_SECRET
 fi

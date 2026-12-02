@@ -3,7 +3,10 @@
 With a task argument, runs that one task and exits (local runs). With
 no argument, runs the default self-build task first, then polls GitHub
 issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
-between polls, until the credit/deadline stop rule fires. GitHub issue
+between polls, until the credit/deadline stop rule fires. The loop
+below is the local default. The deployed app runs
+`python -m crew --receiver` instead: a signed GitHub `issues`
+delivery starts a one-shot Job, and the app does not poll. GitHub issue
 state selects queued work; heartbeat tasks also require a persisted
 watch release. A formal rejection of an issue task's PR re-queues
 that issue instead of settling it as stalled.
@@ -74,8 +77,9 @@ DEFAULT_TASK = (
 )
 
 # Poll interval in seconds (John, Nov 19, 2026: 1 minute). Overridable
-# via CREW_POLL_SECONDS for local runs; the interval costs nothing
-# extra — the replica runs either way, and a poll is one GitHub API call.
+# via CREW_POLL_SECONDS for local runs. The loop is the local mode —
+# the deployed app runs --receiver and does not poll; a poll is one
+# GitHub API call per interval.
 POLL_SECONDS = 60
 
 

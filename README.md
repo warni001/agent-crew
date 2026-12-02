@@ -2,8 +2,8 @@
 
 An autonomous multi-agent coding crew on Microsoft Agent Framework
 (`agent-framework` 1.26.0, pinned — never `latest`), running on Azure
-and burning the remaining Azure free credit before it expires
-Sat Nov 21, ~6:30pm ET. No human review in the loop: agent review,
+and burning the remaining Azure trial credit before it runs out
+~Dec 26, 2026 (then PAYG). No human review in the loop: agent review,
 tests, and CI are the gates. The crew's first task is to build v1 of
 itself in this repo.
 
@@ -27,8 +27,9 @@ infra/
 scripts/
   crew-diag.sh          container revisions, logs, PRs, issues, token usage
   crew-spend.sh         tracked spend from the Table ledger
-  rollback_watch.py     post-deploy health watch: rolls the new revision
-                        back to the last good one on crash-loop or silence
+  rollback_watch.py     post-deploy health watch: starts the smoke Job
+                        against the new revision and rolls back if it
+                        cannot prove Foundry works
   v1-probe.py           frozen Nov 19 probe that proved api-version=preview
                         on the /openai/v1 path — Magentic-era, not runnable
 ```
@@ -73,6 +74,10 @@ Four things need you before (or right after) the deploy:
    principal `github-agent-crew-deploy` (Contributor on the crew
    resource group; its credential is reset on every re-run and set as
    `AZURE_DEPLOY_CREDENTIALS` in this repo), then the Bicep deploy.
+   Before the Bicep deploy it ensures the GitHub webhook secret
+   exists in the Key Vault, and after the deploy it registers the
+   repo webhook (issues events only) pointing at the app's ingress
+   FQDN — the crew only runs once that webhook is registered.
    Re-running is safe for a fresh setup — the deployment is
    incremental. It is also safe against a live crew: `deploy.sh`
    passes the sha-tagged image for the current checkout (or
@@ -108,7 +113,7 @@ tracker and the deadline.
   it in `crew/spend.py`. The running total persists as `spend`
   events in the run ledger, so a restart picks up where the last run
   left off. When the total reaches the stop threshold, the client
-  refuses the next call, and the loop stops itself. One call can
+  refuses the next call, and the run stops itself. One call can
   still cross the threshold because the client checks spend before
   sending the call.
 
@@ -130,17 +135,17 @@ or deadline settings.
 
 ## Compute: Container Apps, not a VM
 
-The crew runs as one always-on replica (`minReplicas: 1`,
-`maxReplicas: 1`) in Azure Container Apps. A VM would need a VNet,
+The crew runs event-driven in Azure Container Apps: the app scales
+to zero (`minReplicas: 0`, `maxReplicas: 1`) and wakes on a GitHub
+webhook delivery, which starts a one-shot Job. A VM would need a VNet,
 NIC, public IP, NSG, SSH keys, patching, and a bootstrap script —
 more moving parts, more ways for a first deploy to fail. Container
 Apps needs none of that: the environment plus the app, logs in Log
 Analytics, and the SystemAssigned identity reads the vault and calls
-the models with Entra ID. Cost is a rounding error either way
-(~$0.40/day at 0.5 vCPU / 1 GiB). The app starts on a public
-placeholder image (`mcr.microsoft.com/azuredocs/containerapps-helloworld`);
-shipping the crew's own image (GHCR, public repo pulls anonymously)
-is the crew's first task.
+the models with Entra ID. Cost is ~$0 at idle (scaled to zero; Jobs
+bill per execution). The app starts on a public placeholder image
+(`mcr.microsoft.com/azuredocs/containerapps-helloworld`); the crew's
+own image now ships from GHCR (public repo pulls anonymously).
 
 ## Models
 
@@ -152,10 +157,10 @@ is the crew's first task.
 
 Two Foundry accounts: the GPT account lives in westus3, where
 gpt-5.4-mini's 200K TPM Data Zone quota and gpt-6.2-sol's 1M TPM
-Global Standard pool were verified (Nov 27);
-eastus2 hosts all three Claude families. Capacity is 200
-(thousands of TPM) for the mini deployment and 100 for the Sol
-deployment.
+Global Standard pool (subscription allocation, not the deployment
+ceiling) were verified (Nov 27); eastus2 hosts all three Claude
+families. Capacity is 200 (thousands of TPM) for the mini
+deployment and 500 for the Sol deployment.
 
 Open questions, flagged in the template rather than guessed:
 
@@ -168,33 +173,28 @@ Open questions, flagged in the template rather than guessed:
 
 ## Verification status
 
-Checked before this push (Nov 19):
+Last checked live Dec 2, 2026 (the Nov 19 pre-push check is
+superseded — the template has deployed many times since):
 
-- `bicep build` and `bicep lint` pass on the template (Bicep CLI
-  0.49.2). One warning remains: BCP037, `modelProviderData` not in
-  the Bicep type for deployments. That property is required — it is
-  how the marketplace offer gets auto-signed — and Microsoft's own
-  starter kit emits the identical warning with the same Bicep
-  version. The property is present in the compiled ARM JSON.
-- Compiled ARM JSON inspected: all 24 resources present (vault,
+- `az bicep build` clean on the template. One warning remains:
+  BCP037, `modelProviderData` not in the Bicep type for deployments.
+  That property is required — it is how the marketplace offer gets
+  auto-signed — and Microsoft's own starter kit emits the identical
+  warning with the same Bicep version. The property is present in
+  the compiled ARM JSON.
+- Compiled ARM JSON inspected: all 32 resources present (vault,
   Log Analytics, 2 Foundry accounts, 2 projects, 3 deployments,
-  Container Apps environment + app, 8 role assignments, storage
-  account + ledger container + ledger table, 2 diagnostic settings).
-- `shellcheck` clean on `deploy.sh`.
+  Container Apps environment + app, 2 Jobs, 14 role assignments,
+  storage account + ledger container + ledger table, 2 diagnostic
+  settings).
+- `bash -n` clean on `deploy.sh`.
+- The app runs event-driven at 0 replicas with ingress on; both
+  Jobs exist; `deploy.sh` registers the repo webhook.
 - Model names, versions, and regions checked against Microsoft Learn
   and the Claude on Foundry starter kit (see the table above).
 - `agent-framework==1.26.0` resolves cleanly on Python 3.14 (dry-run
   install); the wheel hash matches PyPI. Versions 1.26.1/1.26.2 were
   hijacked and removed — never install them.
-
-Still needs a live deploy to confirm (no `az` on the build machine,
-and nothing here has touched Azure yet):
-
-- TPM quota for claude-sonnet-5-5 in eastus2 (gpt-5.4-mini quota verified:
-  200K TPM Data Zone Standard in westus3, Nov 27; gpt-6.2-sol 1M TPM pool
-  verified live Nov 27, trial deployment provisioned and answered).
-- Claude subscription eligibility (Enterprise / MCA-E).
-- The Claude version/hosting question above.
 
 ## How to run locally
 
@@ -234,14 +234,15 @@ kept. The default ledger, the configured local ledger, `.env` files, and
 `*.local` files are protected. Keep other local secrets outside the
 checkout. If preparation fails, no agent runs.
 
-The crew runs as one always-on replica in Container App
-`ca-agent-crew` (see "Compute" above). On start it loads config
-from the environment only, reads its token from Key Vault
-`kv-agentcrew-vaxvu3c2`, and picks up its next task from GitHub
-issues in this repo. Roles: Planner (GPT-5.4 Mini) plans,
-Builder (GPT-5.4 Mini) implements and opens the PR, Reviewer
-(GPT-5.4 Mini) reviews against Ponytail and signs off, and Merger
-(GPT-5.4 Mini) reports delivery status. See `docs/crew-instructions.md`
+The crew runs event-driven in Container App `ca-agent-crew` (see
+"Compute" above): the app serves GitHub webhook deliveries at 0
+replicas, and a signed `issues` delivery starts a one-shot Job.
+On start it loads config from the environment only, reads its token
+from Key Vault `kv-agentcrew-wi3vr36i`, and picks up its next task
+from GitHub issues in this repo. Roles: Planner (GPT-6.2 Sol) plans,
+Builder (GPT-6.2 Sol) implements and opens the PR, Reviewer
+(GPT-6.2 Sol) reviews against Ponytail and signs off, and Merger
+(GPT-6.2 Sol) reports delivery status. See `docs/crew-instructions.md`
 for operating instructions and `ponytail.md` for coding rules.
 
 The first task is building/improving v1 of itself in this repo —
@@ -268,12 +269,15 @@ GHCR push never uses the crew token. The flow is:
    commit, verifies the sha-tagged manifest resolves, then updates
    the app with a unique revision suffix and verifies the new
    revision reports ready — a push to main deploys automatically.
-   Never deploy `:latest`: updating with an unchanged `:latest`
-   string mints no new revision, and a `:latest` pull can resolve to
-   a stale cached manifest. A sha tag can only ever point at one
-   digest. A deploy restarts the container, so an in-flight task
-   restarts — finished work is never re-run (a closed task issue is
-   done; DEFAULT_TASK is guarded by its done note on #1). The manual fallback, if the deploy job ever needs
+   The deploy job updates the app image only — the two Jobs keep
+   the image `deploy.sh` last applied (updating them on merge needs
+   the human workflow diff). Never deploy `:latest`: updating with an
+   unchanged `:latest` string mints no new revision, and a `:latest`
+   pull can resolve to a stale cached manifest. A sha tag can only
+   ever point at one digest. An app deploy restarts the receiver
+   container, not a running Job — a Job is a separate resource and
+   keeps running; finished work is never re-run (a closed task issue
+   is done; DEFAULT_TASK is guarded by its done note on #1). The manual fallback, if the deploy job ever needs
    bypassing, is:
 
    ```bash
