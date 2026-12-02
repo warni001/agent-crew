@@ -386,19 +386,20 @@ platform (a separate private repo) — it arrives through an issue
 when v1 is ready.
 
 Tasks arrive as GitHub issues labelled `crew-task` in this repo. The
-reconciler Job (`python -m crew --reconcile`, every 2 minutes)
-admits any open `crew-task` issue the dispatch Table is missing and
-starts a one-shot Job that claims every pending delivery and works
-the tasks sequentially, oldest eligible issue first. A signed
+receiver pulls on startup: when the app starts it lists the open
+`crew-task` issues and admits any the dispatch Table is missing,
+then starts a one-shot Job that claims every pending delivery and
+works the tasks sequentially, oldest eligible issue first. A signed
 `issues` delivery to the receiver is the fast path — instant when a
-replica is warm — but traffic does not wake the app from zero, so a
-delivery to a cold receiver 503s and the reconciler recovers it on
-its next run. There is no per-batch cap: each attempt is still
-bounded by the per-task limits ($3 and 59 minutes by default), a
-failed attempt is not retried automatically, and its delivery stays
-pending for the next reconciler run or the scheduled liveness run.
-An explicit local task argument runs one task directly, outside the
-batch, under the same per-task limits.
+replica is warm — but a delivery to a cold receiver is lost
+(GitHub disconnects at 10 seconds, the container takes ~23
+seconds to be ready), so the webhook is the wake-up and the
+startup-pull is the guarantee. There is no per-batch cap: each
+attempt is still bounded by the per-task limits ($3 and 59 minutes
+by default), a failed attempt is not retried automatically, and its
+delivery stays pending for the next wake or the scheduled liveness
+run. An explicit local task argument runs one task directly, outside
+the batch, under the same per-task limits.
 
 A normal run opens a draft PR and watches CI and mergeability on the
 verified pushed commit before review. Empty or pending checks and unknown
@@ -440,24 +441,22 @@ that PR and source issue authorizes shipping the rework after a fresh
 approval of the verified head. Re-queue notes alone never authorize
 shipping. One-shot runs have no source issue to re-queue.
 
-### Trigger: reconciler, receiver, liveness, smoke
+### Trigger: receiver (startup-pull), liveness, smoke
 
-The trigger is the reconciler, not the webhook. The app runs
+The trigger is the receiver, not the webhook. The app runs
 `python -m crew --receiver` at 0 replicas with ingress on, and a
 signed GitHub `issues` delivery admitted by the receiver starts a
 one-shot Container Apps Job (`python -m crew --run-batch`) that
 works the batch and exits — instant, when a replica is warm. But
-traffic does not wake the app from zero (Dec 2, 2026: ~450
-requests over 90 seconds left 0 replicas, every one 503), so a
-delivery to a cold receiver 503s and is lost. The reconciler Job
-(`python -m crew --reconcile`) is the guarantee underneath: every
-2 minutes (`reconcileCron` in the bicep — the tightest cadence
-that stays inside the free grant; 1 minute is ~$0-1 a month, and
-90 seconds is not expressible because Container Apps cron is
-minute-granularity) it lists the open `crew-task` issues and
-admits any the dispatch Table has no row for, then starts the
-batch Job. An admission writes a `reconcile_admit` ledger event
-with the issue number and the delivery ID. `--liveness`
+a delivery to a cold receiver is lost: GitHub disconnects at 10
+seconds and the container takes ~23 seconds to be ready (Dec 2,
+2026 re-test: both deliveries for the cold-start test issue
+timed out at 10s), so the receiver never sees the payload. The
+startup-pull is the guarantee underneath: on startup the receiver
+lists the open `crew-task` issues and admits any the dispatch
+Table has no row for, then starts the batch Job. An admission
+writes a `reconcile_admit` ledger event with the issue number and
+the delivery ID. `--liveness`
 (scheduled, every 30 minutes) restarts a batch whose execution
 died, and `python -m crew --smoke` makes one token unit of work
 — a single small model call, retries off — and writes a `smoke`

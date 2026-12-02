@@ -93,9 +93,6 @@ param containerRevisionSuffix string = ''
 @description('Cron for the liveness Job (crew --liveness): the sparse run that restarts a batch whose execution died. Cadence is set at review — this default (every 30 minutes) is the value to confirm, not a measured need.')
 param livenessCron string = '*/30 * * * *'
 
-@description('Cron for the reconciler Job (crew --reconcile): the run that admits open crew-task issues the dispatch Table is missing. Every 2 minutes is the tightest cadence that stays inside the free grant (1 minute is ~$0-1 a month; 90 seconds is not expressible — Container Apps cron is minute-granularity).')
-param reconcileCron string = '*/2 * * * *'
-
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${replace(baseName, '-', '')}-${take(suffix, 8)}'
 var gptAccountName = 'foundry-gpt-${take(suffix, 8)}'
@@ -112,7 +109,6 @@ var containerEnvName = 'cae-${baseName}'
 var containerAppName = 'ca-${baseName}'
 var crewJobName = 'ca-${baseName}-job'
 var livenessJobName = 'ca-${baseName}-liveness'
-var reconcileJobName = 'ca-${baseName}-reconcile'
 var smokeJobName = 'ca-${baseName}-smoke'
 var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
 var ledgerBlobUrl = 'https://${storageAccountName}.blob.${environment().suffixes.storage}/ledger/crew-ledger.jsonl'
@@ -753,88 +749,6 @@ resource livenessJob 'Microsoft.App/jobs@2024-03-01' = {
   }
 }
 
-// The reconciler Job: a scheduled run (crew --reconcile) every 2
-// minutes that admits any open crew-task issue the dispatch Table
-// is missing. It is the trigger now — the receiver is only the fast
-// path, because traffic does not wake the app from zero and a
-// delivery to a cold receiver 503s. It needs the GitHub token (it
-// lists issues via gh) plus the Table and the Jobs API, but no
-// model endpoint and no reviewer token — it calls no model and
-// does no review.
-resource reconcileJob 'Microsoft.App/jobs@2024-03-01' = {
-  name: reconcileJobName
-  location: location
-  identity: {
-    type: 'SystemAssigned'
-  }
-  properties: {
-    environmentId: containerEnv.id
-    configuration: {
-      triggerType: 'Schedule'
-      scheduleTriggerConfig: {
-        cronExpression: reconcileCron
-        parallelism: 1
-        replicaCompletionCount: 1
-      }
-      // Same ceiling as the other Jobs: the schema requires the
-      // property and the maximum costs nothing — a reconciler run
-      // is seconds.
-      replicaTimeout: 86400
-      secrets: [
-        {
-          name: 'githubtoken'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/foundry-agent-crew-gh-pat-repo'
-          identity: 'system'
-        }
-      ]
-    }
-    template: {
-      containers: [
-        {
-          name: 'crew'
-          image: containerImage
-          args: [
-            'python'
-            '-m'
-            'crew'
-            '--reconcile'
-          ]
-          resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
-          }
-          env: [
-            {
-              name: 'CREW_LEDGER_TABLE_URL'
-              value: ledgerTableUrl
-            }
-            {
-              name: 'GITHUB_TOKEN'
-              secretRef: 'githubtoken'
-            }
-            {
-              name: 'GH_TOKEN'
-              secretRef: 'githubtoken'
-            }
-            {
-              name: 'CREW_JOB_NAME'
-              value: crewJobName
-            }
-            {
-              name: 'CREW_AZURE_SUBSCRIPTION_ID'
-              value: subscription().subscriptionId
-            }
-            {
-              name: 'CREW_AZURE_RESOURCE_GROUP'
-              value: resourceGroup().name
-            }
-          ]
-        }
-      ]
-    }
-  }
-}
-
 // The smoke Job: a manual run (crew --smoke) that makes one token
 // unit of work and writes a `smoke` ledger event. The deploy watch
 // starts it against a new revision; a Succeeded execution plus a
@@ -1053,40 +967,6 @@ resource livenessJobStartAccess 'Microsoft.Authorization/roleAssignments@2022-04
   }
 }
 
-// The reconciler Job's identity: vault access for its GitHub token
-// secret, Table access (it reads dispatch state and writes
-// reconcile admissions), and Contributor on the work Job (it
-// starts it). No models, no reviewer token.
-resource reconcileJobVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(vault.id, reconcileJob.id, keyVaultSecretsUserRoleId)
-  scope: vault
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
-    principalId: reconcileJob.identity.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource reconcileJobTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(ledgerTable.id, reconcileJob.id, tableContributor)
-  scope: ledgerTable
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributor)
-    principalId: reconcileJob.identity.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource reconcileJobStartAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(crewJob.id, reconcileJob.id, contributorRoleId)
-  scope: crewJob
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
-    principalId: reconcileJob.identity.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
 // The smoke Job's identity: Table access (it writes the smoke
 // event) and Cognitive Services User on the Foundry account (the
 // one token unit of work). No vault, no GitHub, no Job start.
@@ -1124,7 +1004,6 @@ output claudeEndpoint string = claudeAccount.properties.endpoint
 output containerAppName string = crewApp.name
 output crewJobName string = crewJob.name
 output livenessJobName string = livenessJob.name
-output reconcileJobName string = reconcileJob.name
 output smokeJobName string = smokeJob.name
 output ledgerStorageAccountName string = ledgerStorage.name
 output ledgerBlobUrl string = ledgerBlobUrl

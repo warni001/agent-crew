@@ -4,14 +4,15 @@ With a task argument, runs that one task and exits (local runs). With
 no argument, runs the default self-build task first, then polls GitHub
 issues labelled `crew-task` for a bounded batch, sleeping POLL_SECONDS
 between polls, until the credit/deadline stop rule fires. The loop
-below is the local default. Deployed, the trigger is the reconciler
-Job (`python -m crew --reconcile`, every 2 minutes): it admits any
-open `crew-task` issue the dispatch Table is missing and starts the
-batch Job. A signed GitHub `issues` delivery to the receiver is the
-fast path — instant when a replica is warm — but traffic does not
-wake the app from zero, so a delivery to a cold receiver 503s and
-GitHub never redelivers it; the reconciler is what guarantees the
-work runs. GitHub issue state selects queued work; heartbeat tasks
+below is the local default. Deployed, the receiver is the trigger:
+on startup it pulls the open `crew-task` issues and admits any the
+dispatch Table is missing (the startup-pull), then serves webhook
+deliveries. A signed GitHub `issues` delivery is the fast path —
+instant when a replica is warm — but a delivery to a cold receiver
+is lost (GitHub disconnects at 10 seconds, the container takes
+~23 seconds to be ready), so the payload never reaches the
+receiver; the startup-pull is what guarantees the work runs.
+GitHub issue state selects queued work; heartbeat tasks
 also require a persisted watch release. A formal rejection of an
 issue task's PR re-queues that issue instead of settling it as
 stalled.
@@ -84,9 +85,9 @@ DEFAULT_TASK = (
 
 # Poll interval in seconds (John, Nov 19, 2026: 1 minute). Overridable
 # via CREW_POLL_SECONDS for local runs. The loop is the local mode.
-# Deployed, the reconciler Job polls every 2 minutes (reconcileCron
-# in the bicep) — a poll is one GitHub API call per interval — and the
-# receiver is the fast path, not the trigger.
+# Deployed, the receiver pulls on startup (the startup-pull) and the
+# webhook is the wake-up plus the warm fast path — there is no
+# polling Job.
 POLL_SECONDS = 60
 
 
@@ -613,10 +614,26 @@ def main(argv: list[str] | None = None) -> int:
             assert_repo_allowed(config.repo)
             from .receiver import serve
 
+            # Startup-pull: a webhook wakes the container, but
+            # GitHub disconnects at 10 seconds and the container
+            # takes ~23 seconds to be ready, so a delivery to a
+            # cold receiver is lost and the receiver never sees
+            # the payload. Admit any open crew-task issue on
+            # startup instead; the webhook is the wake-up, this
+            # is the guarantee. A failed pull must not stop the
+            # receiver from serving — the next wake retries it.
+            try:
+                ledger = build_ledger(config)
+                dispatcher = build_dispatcher(config)
+                if _reconcile(config, ledger, dispatcher) != 0:
+                    log.warning("startup reconcile failed; serving anyway")
+            except TableError as exc:
+                print(f"receiver error: {exc}", file=sys.stderr)
+                return 1
             old_handler = signal.signal(signal.SIGTERM, _terminate)
             try:
                 try:
-                    serve(config)
+                    serve(config, dispatcher)
                 except _Terminate:
                     log.info("SIGTERM: receiver stopping")
                     return 0
@@ -842,7 +859,7 @@ def _run_liveness(config) -> int:
 def _reconcile_delivery(repo: str, number: int, task: str) -> str:
     """Stable delivery identity for one issue's task text.
 
-    The reconciler has no GitHub delivery ID, so it mints one from
+    The startup-pull has no GitHub delivery ID, so it mints one from
     the issue and its task text: the same text re-admits the same
     delivery (idempotent — admit returns True on an existing row),
     and a requeue (changed text) mints a new one. UUIDv5, so the
@@ -852,18 +869,21 @@ def _reconcile_delivery(repo: str, number: int, task: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"crew-reconcile:{repo}:{number}:{digest}"))
 
 
-def _reconcile(config, ledger) -> int:
+def _reconcile(config, ledger, dispatcher=None) -> int:
     """Admit every open crew-task issue the dispatch Table is missing.
 
     The receiver is the fast path — instant when a replica is warm —
-    but traffic does not wake the app from zero (Dec 2, 2026: ~450
-    requests over 90 seconds left 0 replicas), so a delivery to a
-    cold receiver 503s and GitHub never redelivers it. The
-    reconciler is the guarantee underneath: it lists the open
+    but a delivery to a cold receiver is lost: GitHub disconnects at
+    10 seconds and the container takes ~23 seconds to be ready (Dec
+    2, 2026 re-test: both deliveries for the cold-start test issue
+    timed out at 10s), so the receiver never sees the payload. This
+    pull is the guarantee underneath: it lists the open
     `crew-task` issues and admits any with no dispatch row, then
-    starts the batch Job. GitHub state selects the work, not audit
-    history (see _poll_tasks): a closed issue is done, an on-hold
-    issue is excluded by list_task_issues, and issue #1 carries no
+    starts the batch Job. The receiver runs it on startup (the
+    startup-pull); `--reconcile` runs it as a manual one-shot.
+    GitHub state selects the work, not audit history (see
+    _poll_tasks): a closed issue is done, an on-hold issue is
+    excluded by list_task_issues, and issue #1 carries no
     crew-task label. A row already Done is left alone — the task
     ran; a still-open issue there means its close failed, and
     re-running a finished task is not the repair. A failed Job
@@ -871,7 +891,7 @@ def _reconcile(config, ledger) -> int:
     the run exits 1 so the failure is visible.
     """
     log = logging.getLogger("crew")
-    dispatcher = build_dispatcher(config)
+    dispatcher = dispatcher or build_dispatcher(config)
     try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending

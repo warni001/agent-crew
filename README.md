@@ -77,8 +77,9 @@ Four things need you before (or right after) the deploy:
    Before the Bicep deploy it ensures the GitHub webhook secret
    exists in the Key Vault, and after the deploy it registers the
    repo webhook (issues events only) pointing at the app's ingress
-   FQDN. The webhook is the fast path — the reconciler Job (every
-   2 minutes) is what guarantees the crew runs.
+   FQDN. The webhook is the wake-up and the fast path — the receiver
+   pulls on startup (the startup-pull) is what guarantees the crew
+   runs.
    Re-running is safe for a fresh setup — the deployment is
    incremental. It is also safe against a live crew: `deploy.sh`
    passes the sha-tagged image for the current checkout (or
@@ -137,12 +138,14 @@ or deadline settings.
 ## Compute: Container Apps, not a VM
 
 The crew runs in Azure Container Apps: the app scales
-to zero (`minReplicas: 0`, `maxReplicas: 1`), and the reconciler Job
-(every 2 minutes) admits open `crew-task` issues and starts a
-one-shot Job. A GitHub webhook delivery is the fast path — instant
-when a replica is warm — but traffic does not wake the app from
-zero, so a delivery to a cold receiver 503s and the reconciler
-recovers it. A VM would need a VNet,
+to zero (`minReplicas: 0`, `maxReplicas: 1`), and on startup the
+receiver pulls the open `crew-task` issues and admits any the
+dispatch Table is missing (the startup-pull). A GitHub webhook
+delivery is the fast path — instant when a replica is warm — but
+a delivery to a cold receiver is lost (GitHub disconnects at 10
+seconds, the container takes ~23 seconds to be ready), so the
+webhook wakes the app and the startup-pull guarantees the work
+runs. A VM would need a VNet,
 NIC, public IP, NSG, SSH keys, patching, and a bootstrap script —
 more moving parts, more ways for a first deploy to fail. Container
 Apps needs none of that: the environment plus the app, logs in Log
@@ -241,8 +244,9 @@ checkout. If preparation fails, no agent runs.
 
 The crew runs in Container App `ca-agent-crew` (see
 "Compute" above): the app serves GitHub webhook deliveries at 0
-replicas, and the reconciler Job admits open `crew-task` issues
-every 2 minutes and starts a one-shot Job.
+replicas, and on startup the receiver pulls the open `crew-task`
+issues and admits any the dispatch Table is missing (the
+startup-pull).
 On start it loads config from the environment only, reads its token
 from Key Vault `kv-agentcrew-wi3vr36i`, and picks up its next task
 from GitHub issues in this repo. Roles: Planner (GPT-6.2 Sol) plans,
