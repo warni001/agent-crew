@@ -39,6 +39,11 @@
 #      the vault already has it; warns and skips when the token is not
 #      supplied. Without it the reviewer cannot post formal GitHub
 #      reviews, so the merger cannot merge without a human approval.
+#   7. Registers the crew's GitHub webhook: stores a webhook secret
+#      in the Key Vault as github-webhook-secret (generating it with
+#      openssl when absent), then creates or updates the repo webhook
+#      pointing at the container app's ingress FQDN (issues events
+#      only). Without gh, prints the manual steps instead.
 #
 # Re-running is safe: the deployment is incremental, and it keeps the
 # crew running — the image is the sha-tagged image for the current
@@ -257,6 +262,75 @@ else
   echo "warning: REVIEWER_GITHUB_TOKEN not set and ReviewerGitHubToken is not in the vault; the reviewer cannot post formal GitHub reviews until it is stored." >&2
   echo "  Create the classic token in the GitHub web UI (Settings -> Developer settings -> Personal access tokens -> Tokens (classic)), public_repo scope, then run:" >&2
   echo "    az keyvault secret set --vault-name $KEY_VAULT_NAME --name ReviewerGitHubToken --value \"\$TOKEN\" -o none" >&2
+fi
+
+# Webhook: the receiver lives in the container app, so GitHub needs a
+# webhook pointing at its ingress FQDN. The secret is generated here
+# (openssl) when the vault does not already have it, stored as
+# github-webhook-secret — the bicep wires it into the container, and
+# the same value is handed to GitHub for the webhook config. The
+# secret value is never printed. Re-running is safe: an existing
+# secret is reused, and an existing receiver webhook is updated
+# rather than duplicated. Without gh, the script prints the manual
+# steps instead of failing the deploy.
+WEBHOOK_SECRET_NAME="github-webhook-secret"
+# The deployer needs Key Vault Secrets Officer both to store a new
+# secret and to read the existing one back (to hand to GitHub).
+# Idempotent: a no-op when the role is already assigned.
+DEPLOYER_OID="$(az ad signed-in-user show --query id -o tsv)"
+VAULT_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$KEY_VAULT_NAME"
+if [ -z "$(az role assignment list --assignee "$DEPLOYER_OID" --role "Key Vault Secrets Officer" --scope "$VAULT_SCOPE" --query "[0].id" -o tsv)" ]; then
+  az role assignment create --assignee "$DEPLOYER_OID" --role "Key Vault Secrets Officer" --scope "$VAULT_SCOPE" -o none
+  echo "Granted Key Vault Secrets Officer on $KEY_VAULT_NAME to the deployer; waiting 45s for propagation..."
+  sleep 45
+fi
+if az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$WEBHOOK_SECRET_NAME" >/dev/null 2>&1; then
+  echo "$WEBHOOK_SECRET_NAME already in Key Vault $KEY_VAULT_NAME; reusing it."
+  WEBHOOK_SECRET="$(az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$WEBHOOK_SECRET_NAME" --query value -o tsv)"
+elif command -v openssl >/dev/null 2>&1; then
+  WEBHOOK_SECRET="$(openssl rand -hex 32)"
+  az keyvault secret set --vault-name "$KEY_VAULT_NAME" --name "$WEBHOOK_SECRET_NAME" --value "$WEBHOOK_SECRET" -o none
+  echo "Stored $WEBHOOK_SECRET_NAME in Key Vault $KEY_VAULT_NAME."
+else
+  echo "warning: openssl not found and $WEBHOOK_SECRET_NAME is not in the vault; the webhook cannot be registered by this script." >&2
+  echo "  Generate a secret, store it, then register the webhook by hand (steps printed below)." >&2
+  WEBHOOK_SECRET=""
+fi
+
+# Register the webhook (issues events only) against the app's ingress
+# FQDN. Best-effort: a missing FQDN (ingress off) or a missing gh
+# warns and prints the manual steps instead of failing the deploy.
+if [ -n "${WEBHOOK_SECRET:-}" ]; then
+  WEBHOOK_FQDN="$(az containerapp show -g "$RESOURCE_GROUP" -n "ca-$BASE_NAME" --query properties.configuration.ingress.fqdn -o tsv 2>/dev/null || true)"
+  if [ -z "$WEBHOOK_FQDN" ] || [ "$WEBHOOK_FQDN" = "null" ]; then
+    echo "warning: no ingress FQDN for ca-$BASE_NAME — the webhook cannot be registered until ingress is on." >&2
+    echo "  After ingress is on, register it by hand:" >&2
+    echo "    FQDN=\$(az containerapp show -g $RESOURCE_GROUP -n ca-$BASE_NAME --query properties.configuration.ingress.fqdn -o tsv)" >&2
+    echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
+    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=https://\$FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+  elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    WEBHOOK_URL="https://$WEBHOOK_FQDN/"
+    echo "gh account: $(gh api user --jq .login)"
+    HOOK_IDS="$(gh api "repos/$GITHUB_REPO/hooks" --jq '.[] | select(.config.url | test("azurecontainerapps\\.io")) | .id')"
+    HOOK_COUNT="$(echo "$HOOK_IDS" | grep -c . || true)"
+    if [ "$HOOK_COUNT" -gt 1 ]; then
+      echo "warning: more than one receiver webhook found ($HOOK_IDS) — not guessing; update the right one by hand." >&2
+    elif [ "$HOOK_COUNT" -eq 1 ]; then
+      echo "Updating existing receiver webhook $HOOK_IDS to $WEBHOOK_URL."
+      gh api "repos/$GITHUB_REPO/hooks/$HOOK_IDS" --method PATCH -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null || echo "warning: webhook update failed; register it by hand (steps above)." >&2
+    else
+      echo "Creating webhook for $WEBHOOK_URL."
+      gh api "repos/$GITHUB_REPO/hooks" --method POST -f name=web -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null || echo "warning: webhook creation failed; register it by hand (steps above)." >&2
+    fi
+    gh api "repos/$GITHUB_REPO/hooks" --jq '.[] | {id, url: .config.url, active, events}'
+  else
+    echo "warning: gh CLI not found or not authenticated; the webhook was not registered." >&2
+    echo "  Register it by hand:" >&2
+    echo "    FQDN=\$(az containerapp show -g $RESOURCE_GROUP -n ca-$BASE_NAME --query properties.configuration.ingress.fqdn -o tsv)" >&2
+    echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
+    echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=https://\$FQDN/\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+  fi
+  unset WEBHOOK_SECRET
 fi
 
 echo
