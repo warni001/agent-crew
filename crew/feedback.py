@@ -262,11 +262,18 @@ def list_task_issues(repo: str) -> list[dict]:
 
     Each entry: {"number": int, "title": str, "body": str, "task": str}.
     `gh issue list` returns newest first, so the list is reversed.
+
+    The label is filtered here, not via `--label`: `gh issue list
+    --label` leans on GitHub's search index, which can lag minutes
+    behind a newly labelled issue (Dec 2, 2026: #228/#229 invisible
+    to `--label` 15+ min after filing), so the startup-pull admits
+    0 tasks and the queue stalls. Fetching all open issues and
+    filtering here sees the label immediately.
     """
     _check_repo(repo)
     rows = _gh_json(
         repo,
-        ["issue", "list", "--label", TASK_LABEL, "--state", "open",
+        ["issue", "list", "--state", "open",
          # 100, not 20: the list is newest-first and reversed to
          # oldest-first, so a 20-cap would hide the oldest tasks
          # once the queue passed 20 — exactly the tasks the loop
@@ -281,7 +288,8 @@ def list_task_issues(repo: str) -> list[dict]:
             "task": task_text(row.get("title", ""), row.get("body", "")),
         }
         for row in rows
-        if not _task_on_hold(row.get("body") or "", {label["name"] for label in row.get("labels", [])})
+        if TASK_LABEL in {label["name"] for label in row.get("labels", [])}
+        and not _task_on_hold(row.get("body") or "", {label["name"] for label in row.get("labels", [])})
     ]
     out.reverse()
     return out

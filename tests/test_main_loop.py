@@ -91,15 +91,30 @@ def test_task_text_title_only_when_no_body(feedback_mod):
 
 def test_list_task_issues_oldest_first(feedback_mod, monkeypatch):
     # gh returns newest first; the crew takes the oldest.
+    labels = [{"name": "crew-task"}]
     payload = [
-        {"number": 3, "title": "Third", "body": ""},
-        {"number": 2, "title": "Second", "body": "b"},
+        {"number": 3, "title": "Third", "body": "", "labels": labels},
+        {"number": 2, "title": "Second", "body": "b", "labels": labels},
     ]
     proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
     monkeypatch.setattr(feedback_mod.subprocess, "run", lambda *a, **k: proc)
     rows = feedback_mod.list_task_issues("warni001/agent-crew")
     assert [r["number"] for r in rows] == [2, 3]
     assert rows[0]["task"] == "Second\n\nb"
+
+
+def test_list_task_issues_ignores_unlabelled(feedback_mod, monkeypatch):
+    # The label is filtered client-side (gh --label leans on GitHub's
+    # search index, which can lag a newly labelled issue): an open
+    # issue without the crew-task label is not a task.
+    payload = [
+        {"number": 5, "title": "No label", "body": "", "labels": []},
+        {"number": 4, "title": "Task", "body": "", "labels": [{"name": "crew-task"}]},
+    ]
+    proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+    monkeypatch.setattr(feedback_mod.subprocess, "run", lambda *a, **k: proc)
+    rows = feedback_mod.list_task_issues("warni001/agent-crew")
+    assert [r["number"] for r in rows] == [4]
 
 
 def test_list_task_issues_rejects_other_repos(feedback_mod):
