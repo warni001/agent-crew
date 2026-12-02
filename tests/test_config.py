@@ -105,6 +105,20 @@ def test_from_env_max_rounds_reads_env(config_mod, clean_env, monkeypatch):
     assert cfg.max_rounds == 5
 
 
+def test_from_env_receiver_port_default_is_8080(config_mod, clean_env, monkeypatch):
+    # 8080, not 80: the container runs as non-root appuser and cannot
+    # bind a privileged port (PermissionError on startup, crash loop).
+    monkeypatch.delenv("CREW_RECEIVER_PORT", raising=False)
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.receiver_port == 8080
+
+
+def test_from_env_receiver_port_reads_env(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_RECEIVER_PORT", "9090")
+    cfg = config_mod.CrewConfig.from_env()
+    assert cfg.receiver_port == 9090
+
+
 def test_from_env_model_defaults_are_sol(config_mod, clean_env, monkeypatch):
     for var in (
         "CREW_MODEL_PLANNER",
