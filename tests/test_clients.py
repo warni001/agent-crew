@@ -96,3 +96,29 @@ def test_default_factory_api_version_must_be_passed_explicitly(clients_mod):
     """The SDK default is "preview", not the proven version — the
     constant exists so the call site cannot silently drop it."""
     assert clients_mod.AZURE_OPENAI_API_VERSION == PROVEN_API_VERSION
+
+
+def test_smoke_client_points_at_openai_v1_surface(clients_mod):
+    """Construction only — no network, no token fetch at construction.
+
+    The smoke client must post Responses to ``<endpoint>/openai/v1/``,
+    the surface the framework itself uses in Responses mode. The
+    classic ``azure_endpoint`` makes Responses hit
+    ``<endpoint>/openai/responses``, which 404s for the
+    ``gpt-6-2-sol`` deployment — that 404 failed every deploy's
+    rollback-watch smoke (Dec 2, 2026). Retries stay off.
+    """
+    from agent_framework_openai import OpenAIChatClient
+
+    client = clients_mod.build_smoke_client(CLASSIC_ENDPOINT, "gpt-6-2-sol")
+    assert isinstance(client, OpenAIChatClient)
+    assert client.model == "gpt-6-2-sol"
+    assert client.api_version == PROVEN_API_VERSION
+    assert str(client.client.base_url) == f"{CLASSIC_ENDPOINT}/openai/v1/"
+    assert client.client.max_retries == 0
+
+
+def test_smoke_client_strips_trailing_slash_from_endpoint(clients_mod):
+    """A trailing slash on the endpoint must not double the slash."""
+    client = clients_mod.build_smoke_client(f"{CLASSIC_ENDPOINT}/", "gpt-6-2-sol")
+    assert str(client.client.base_url) == f"{CLASSIC_ENDPOINT}/openai/v1/"

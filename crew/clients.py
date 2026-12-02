@@ -128,13 +128,23 @@ def build_smoke_client(endpoint, model, api_version=AZURE_OPENAI_API_VERSION):
     next to the factory it parallels, not in __main__. It is NOT a
     CountingChatClient: the smoke call is deploy overhead, not crew
     work, and must not touch spend tracking.
+
+    The client points at ``<endpoint>/openai/v1/``, not at the
+    classic ``azure_endpoint``. The framework's Responses-mode wiring
+    does the same (``load_openai_service_settings`` sets
+    ``base_url`` to ``<endpoint>/openai/v1/`` when it builds the
+    client itself). The classic endpoint makes Responses calls hit
+    ``<endpoint>/openai/responses``, which 404s for the
+    ``gpt-6-2-sol`` deployment — that 404 failed every deploy's
+    rollback-watch smoke (Dec 2, 2026). The ``/openai/v1`` surface
+    is the one that serves Responses for this deployment.
     """
     from azure.identity import DefaultAzureCredential
     from openai import AsyncAzureOpenAI
 
     credential = DefaultAzureCredential()
     client = AsyncAzureOpenAI(
-        azure_endpoint=endpoint,
+        base_url=f"{endpoint.rstrip('/')}/openai/v1/",
         api_version=api_version,
         azure_ad_token_provider=lambda: credential.get_token(
             "https://cognitiveservices.azure.com/.default"
