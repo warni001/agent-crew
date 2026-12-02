@@ -127,6 +127,7 @@ class ReviewAttempt:
     outputs: list[Any] = field(default_factory=list)
     shipping: bool = False
     merged: bool = False
+    no_edit_ship: bool = False
 
     def is_rework(self, config: CrewConfig) -> bool:
         if self.issue_number is None:
@@ -663,7 +664,7 @@ async def _watch_auto_merge(config: CrewConfig, pr_number: int, pr_id: str, head
 
 
 async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session: Any,
-                     outputs: list[Any], review: ReviewAttempt, *, no_edit_ship: bool = False) -> str:
+                     outputs: list[Any], review: ReviewAttempt) -> str:
     repo = config.repo
     pr_number = review.target.number
     log = logging.getLogger(__name__)
@@ -704,7 +705,7 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
                 review.delivery_status = ""
                 return f"GitHub confirmed PR #{pr_number} merged at approved head {head}."
         review.note_delivery("\n".join(findings))
-        if no_edit_ship:
+        if review.no_edit_ship:
             raise review.delivery_stall("pr_blocked", RuntimeError(
                 f"PR #{pr_number} has blockers; no edits were authorized."
             ))
@@ -767,18 +768,18 @@ async def run_task(
         review = ReviewAttempt(tools.task_branch_name(None, task))
     review.shipping = title.startswith("[ship] ")
     review.outputs = outputs
-    no_edit_ship = existing is not None
-    if no_edit_ship:
+    if existing is not None:
         try:
             review.target = _verify_existing_pr(config.repo, int(existing[1]))
         except TaskLimitExceeded:
             raise
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
             raise TaskStalled("pr_blocked", f"Could not verify the requested PR #{existing[1]}: {exc}", outputs) from exc
+        review.no_edit_ship = True
     builder_session = None
     lesson_context = "Repo lessons (advisory):\n" + json.dumps(lessons) if lessons else ""
     for name in _PARTICIPANT_ORDER:
-        if name == "builder" and no_edit_ship:
+        if name == "builder" and review.no_edit_ship:
             continue
         agent = roles[name]
         session = agent.create_session()
@@ -793,7 +794,7 @@ async def run_task(
             ]
             if lesson_context:
                 messages.append(_user_message(lesson_context))
-            if no_edit_ship:
+            if review.no_edit_ship:
                 messages.append(_user_message(
                     f"Verified no-edit request for PR #{review.target.number} at head "
                     f"{review.target.head}. Use Files: [] and plan only review and delivery."
@@ -801,16 +802,14 @@ async def run_task(
             response = await agent.run(messages=messages, session=session)
         else:
             if name == "merger" and review.shipping:
-                status = await _ship_task(
-                    config, roles, builder_session, outputs, review, no_edit_ship=no_edit_ship,
-                )
+                status = await _ship_task(config, roles, builder_session, outputs, review)
                 # Report the observed result without another model call after merge.
                 response = AgentResponse(messages=[Message(
                     role="assistant", author_name="merger", contents=[Content.from_text(status)],
                 )])
             elif name == "reviewer":
                 response = await _run_reviewer(agent, previous, session, review, config, outputs)
-                if no_edit_ship:
+                if review.no_edit_ship:
                     # The reviewer is not in its usual slot when the builder is skipped.
                     if not response.messages:
                         response.messages.append(Message(role="assistant", author_name="reviewer", contents=[]))
@@ -831,7 +830,7 @@ async def run_task(
         previous = response
         log.info("%s response:\n%s", name, str(response) or "(no text)")
         if name == "planner":
-            options = {"no_edit_ship": True} if no_edit_ship else {}
+            options = {"no_edit_ship": True} if review.no_edit_ship else {}
             if problem := _plan_read_problem(response, **options):
                 raise TaskStalled("planner_unverified", problem, outputs)
         if name == "builder":

@@ -312,6 +312,50 @@ def test_no_edit_ship_reviews_existing_head_without_builder(monkeypatch, tmp_pat
     assert flow.agent_summaries(outputs)[1] == ("reviewer", "review complete")
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, interrupted):
+    from crew import __main__ as main
+
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    findings = "Fix the regression before merging."
+    task = "[ship] Merge PR #42"
+
+    async def reject(messages, *, session):
+        assert tools._review_context.get().target == tools.TaskPR("existing-work", 42, HEAD)
+        ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                      verdict="changes_requested", head_sha=HEAD, notes=findings)
+        if interrupted:
+            raise RuntimeError("workflow interrupted after review")
+        return _text_response("review complete")
+
+    roles = {"planner": FakeAgent([_text_response("Files: []\nReview and ship the existing PR.")]),
+             "builder": Mock(), "reviewer": Mock(run=reject), "merger": Mock()}
+    monkeypatch.setattr(main, "ensure_task_branch", lambda *args: BRANCH)
+    monkeypatch.setattr(main, "build_roles", lambda _: roles)
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=dict(snapshot(armed=False), headRefName="existing-work")))
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock())
+    monkeypatch.setattr(main, "requeue_task_issue", requeue := Mock())
+    monkeypatch.setattr(main, "close_task_issue", close := Mock())
+    monkeypatch.setattr(main, "tag_task_stalled", tag := Mock())
+    monkeypatch.setattr(main, "report_stalled", report := Mock())
+
+    assert main.run_one_task(config, ledger, task, issue_number=7) == 1
+    roles["builder"].create_session.assert_not_called()
+    roles["builder"].run.assert_not_called()
+    arm.assert_not_called()
+    requeue.assert_not_called()
+    events = [row for row in ledger.entries() if row["event"].startswith("task_")]
+    assert [row["event"] for row in events] == ["task_started", "task_stalled"]
+    assert events[-1]["reason"] == "review"
+    summary = report.call_args.args[2]
+    report.assert_called_once_with(REPO, task, summary, reason="review", issue_number=7)
+    for detail in (f"https://github.com/{REPO}/pull/42", HEAD, findings, "Human action needed"):
+        assert detail in summary
+    close.assert_called_once_with(REPO, 7, f"Stalled: review\n\n{summary}", not_planned=True)
+    tag.assert_called_once_with(REPO, 7)
+
+
 @pytest.mark.parametrize("task", [
     "[ship] Implement changes for PR #42",
     "Prepare a PR\n\n[ship] Ship PR #42",
