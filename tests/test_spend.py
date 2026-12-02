@@ -112,6 +112,26 @@ def test_sol_cached_input_price(spend_mod):
     assert spend_mod.price_usd("gpt-6-2-sol", usage) == pytest.approx(0.10)
 
 
+@pytest.mark.parametrize(
+    ("model", "cache_writes", "expected"),
+    [
+        ("gpt-6-2-sol", 1_000_000, 3.525),
+        ("gpt-6.2-sol-2026-11-17", 2_000_000, 3.775),  # capped at 1.5M
+        ("gpt-6-2-sol", None, 3.025),
+        ("gpt-6-2-sol", -1, 3.025),
+        ("gpt-5-4-mini", 1_000_000, 1.2675),  # regular input rate for writes
+        ("gpt-9-2-mystery", 1_000_000, 12.10),  # fallback input rate for writes
+    ],
+)
+def test_sol_cache_write_input_price(spend_mod, model, cache_writes, expected):
+    usage = {
+        "input_token_count": 1_750_000,
+        "cache_read_input_token_count": 250_000,
+        "cache_creation_input_token_count": cache_writes,
+    }
+    assert spend_mod.price_usd(model, usage) == pytest.approx(expected)
+
+
 def test_sol_dotted_and_versioned_names_map(spend_mod):
     # The API reports "gpt-6.2-sol" (and the versioned deployment name);
     # both price at Sol rates, not the Astra fallback.
