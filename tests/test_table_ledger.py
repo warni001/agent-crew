@@ -65,6 +65,23 @@ def test_import_repeats_and_indexes_preserve_append_order(tmp_path):
         ledger.import_jsonl(path)
 
 
+def test_entries_skips_dispatch_rows_without_payload():
+    # The webhook dispatch store shares the ledger table; its rows
+    # carry Done/Issue/Sequence and no Payload keys. entries() must
+    # skip them instead of crashing the whole read in _decode
+    # (Dec 2: 13 dispatch rows failed every deploy watch with
+    # json.loads("") — "Expecting value: line 1 column 1 (char 0)").
+    client = FakeTable()
+    ledger = TableLedger(URL, client=client)
+    ledger.record('spend', usd=5)
+    client.rows[('dispatch', '038764e4-d9b7-53f4-947a-ecfe3f71cffd')] = {
+        'PartitionKey': 'dispatch',
+        'RowKey': '038764e4-d9b7-53f4-947a-ecfe3f71cffd',
+        'Done': 'True', 'Issue': '228', 'Sequence': '8',
+    }
+    assert [row['event'] for row in ledger.entries()] == ['spend']
+
+
 def test_heartbeat_checkpoint_survives_table_reopen():
     client = FakeTable()
     ledger = TableLedger(URL, client=client)
