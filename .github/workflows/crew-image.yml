@@ -1,5 +1,6 @@
-# GHCR push rule: the crew's fine-grained PAT is Actions read-only and has
-# no Packages permission, so it can never push an image. This workflow pushes
+# GHCR push rule: the crew token is a classic PAT, repo scope — it has
+# no Packages permission (so it can never push an image) and no workflow
+# scope (so it can never touch this file). This workflow pushes
 # with GITHUB_TOKEN only (permissions: packages: write below) — never the
 # crew PAT, and never a direct `docker push` from a machine.
 #
@@ -89,12 +90,15 @@ jobs:
   # keep running stale code while the repo moved on (self-building
   # write-only). Guards, in order: the image build above must pass,
   # the CI run for this commit must conclude success, the sha-tagged
-  # manifest must resolve, and the new revision must report ready.
+  # manifest must resolve, and the new revision must exist on the new
+  # image. It cannot report ready at scale-to-zero (0 replicas, health
+  # None is the steady state) — the smoke Job in the watch step below
+  # is the proof the new image works.
   # Deploys serialize (concurrency, no cancel) so two pushes deploy
-  # in order instead of racing. A deploy restarts the container: an
-  # in-flight task restarts, but finished work is never re-run (the
-  # "[crew] Done:" issue guard), so the cost is lost in-flight
-  # progress, not duplicated work.
+  # in order instead of racing. A deploy restarts the receiver
+  # container, not a running Job — Jobs run to completion, and a batch
+  # admitted but never started is retried by the liveness run — so the
+  # cost is a cold receiver, not duplicated work.
   deploy:
     # Deploy only on a push to main — never on a PR, and never from
     # fork code. The image for this commit was already built and
@@ -153,7 +157,11 @@ jobs:
       - name: Record the last good revision
         id: last-good
         run: |
-          PREVIOUS=$(az containerapp show -g rg-agent-crew -n ca-agent-crew --query properties.latestReadyRevisionName -o tsv)
+          # latestReadyRevisionName is null at scale-to-zero (no revision
+          # ever reports ready with 0 replicas), so read the newest
+          # active revision from the revision list instead. The list
+          # is oldest-first, so sort by createdTime and take the last.
+          PREVIOUS=$(az containerapp revision list -g rg-agent-crew -n ca-agent-crew --query "sort_by([?properties.active==`true`], &properties.createdTime)[-1].name" -o tsv)
           echo "revision=$PREVIOUS" >> "$GITHUB_OUTPUT"
           echo "Last good revision: $PREVIOUS"
 
@@ -170,36 +178,57 @@ jobs:
             --image ghcr.io/warni001/agent-crew:sha-"$GITHUB_SHA" \
             --revision-suffix "$SUFFIX"
 
-      - name: Verify the new revision is ready
+      - name: Update the crew Jobs
+        run: |
+          # The deploy job used to update only the app image; the Jobs
+          # kept the image deploy.sh last applied. Update them here so
+          # a merge alone moves everything to the new sha. There is
+          # deliberately no reconciler line: PR #222 took the
+          # reconciler Job out of the bicep and the live one is
+          # deleted by hand — the workflow must never update it.
+          az containerapp job update -g rg-agent-crew -n ca-agent-crew-job \
+            --image ghcr.io/warni001/agent-crew:sha-"$GITHUB_SHA"
+          az containerapp job update -g rg-agent-crew -n ca-agent-crew-liveness \
+            --image ghcr.io/warni001/agent-crew:sha-"$GITHUB_SHA"
+          az containerapp job update -g rg-agent-crew -n ca-agent-crew-smoke \
+            --image ghcr.io/warni001/agent-crew:sha-"$GITHUB_SHA"
+
+      - name: Verify the new revision landed
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
           EXPECTED="ca-agent-crew--$SUFFIX"
-          for _ in $(seq 1 30); do
-            READY=$(az containerapp show -g rg-agent-crew -n ca-agent-crew --query properties.latestReadyRevisionName -o tsv)
-            if [ "$READY" = "$EXPECTED" ]; then
-              echo "Revision $EXPECTED is ready."
+          IMAGE="ghcr.io/warni001/agent-crew:sha-$GITHUB_SHA"
+          # A revision cannot report ready at scale-to-zero (0 replicas,
+          # health None is the steady state), so this step only checks
+          # the revision exists, is active, and runs the new image.
+          # The smoke Job in the watch step below is the real proof
+          # the new image works.
+          for _ in $(seq 1 12); do
+            IMAGE_GOT=$(az containerapp revision show -g rg-agent-crew -n ca-agent-crew --revision "$EXPECTED" --query properties.template.containers[0].image -o tsv 2>/dev/null)
+            ACTIVE_GOT=$(az containerapp revision show -g rg-agent-crew -n ca-agent-crew --revision "$EXPECTED" --query properties.active -o tsv 2>/dev/null)
+            if [ "$IMAGE_GOT" = "$IMAGE" ] && [ "$ACTIVE_GOT" = "true" ]; then
+              echo "Revision $EXPECTED is active on the new image."
               exit 0
             fi
             sleep 10
           done
-          echo "Revision $EXPECTED never became ready (latest ready: $READY)."
+          echo "Revision $EXPECTED did not land on the new image."
           exit 1
 
-      # A bad change that passes tests still ships, and the loop is the
-      # thing that broke — so it cannot repair itself. Watch the new
-      # revision: a running replica plus a ledger heartbeat within 10
-      # minutes means healthy. A crash-loop or silence reactivates the
-      # last good revision, deactivates the new one, and fails this
-      # job loudly (exit 1) so the rollback is visible, not silent.
+      # A bad change that passes tests still ships, and the crew cannot
+      # repair itself. Watch the new revision: the watch starts the
+      # smoke Job against it, and a Succeeded execution plus a `smoke`
+      # ledger event means healthy. A failed smoke Job (or one that
+      # never finishes) reactivates the last good revision, deactivates
+      # the new one, and fails this job loudly (exit 1) so the rollback
+      # is visible, not silent.
       # Exit 2 (cannot verify, e.g. the deploy SP has no Storage Table
       # Data Reader yet) also fails the job, but rolls nothing back.
       - name: Install the watch's Azure SDK
         run: python3 -m pip install --quiet azure-data-tables==12.5.0 azure-identity==1.27.0
 
       - name: Watch the new revision, roll back if unhealthy
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           SUFFIX="deploy-$SHORT_SHA-a$GITHUB_RUN_ATTEMPT"
