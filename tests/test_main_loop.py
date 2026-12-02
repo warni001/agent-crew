@@ -338,17 +338,52 @@ def test_account_endpoint_derives(config_mod):
 # --- poll interval and one-shot mode ---
 
 
-def test_smoke_checks_table_without_selecting_work(main_mod, monkeypatch):
+def test_smoke_runs_one_token_unit_and_records_it(main_mod, monkeypatch):
     ledger = mock.Mock(spec=main_mod.TableLedger)
     monkeypatch.setattr(main_mod, "build_ledger", mock.Mock(return_value=ledger))
+    response = mock.Mock()
+    response.messages = [mock.Mock()]
+    response.text = "OK"
+    client = mock.AsyncMock()
+    client.get_response.return_value = response
+    monkeypatch.setattr(main_mod, "build_smoke_client", mock.Mock(return_value=client))
     monkeypatch.delenv("FOUNDRY_PROJECT_ENDPOINT", raising=False)
     monkeypatch.delenv("FOUNDRY_GPT_ENDPOINT", raising=False)
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
     for name in ("_poll_tasks", "default_task_done", "build_roles", "run_one_task"):
         monkeypatch.setattr(main_mod, name, mock.Mock(side_effect=AssertionError(name)))
     assert main_mod.main(["--smoke"]) == 0
-    ledger.spend_entries.assert_called_once_with()
+    client.get_response.assert_called_once()
+    ledger.enqueue.assert_called_once()
+    event, fields = ledger.enqueue.call_args.args[0], ledger.enqueue.call_args.args[1]
+    assert event == "smoke" and fields["verdict"] == "ok"
+    assert ledger.enqueue.call_args.kwargs.get("acknowledge") is True
     ledger.record.assert_not_called()
+
+
+def test_smoke_treats_throttling_as_healthy(main_mod, monkeypatch):
+    ledger = mock.Mock(spec=main_mod.TableLedger)
+    monkeypatch.setattr(main_mod, "build_ledger", mock.Mock(return_value=ledger))
+    throttled = Exception("429 Too Many Requests")
+    throttled.status_code = 429
+    client = mock.AsyncMock()
+    client.get_response.side_effect = throttled
+    monkeypatch.setattr(main_mod, "build_smoke_client", mock.Mock(return_value=client))
+    assert main_mod.main(["--smoke"]) == 0
+    event, fields = ledger.enqueue.call_args.args[0], ledger.enqueue.call_args.args[1]
+    assert event == "smoke" and fields["verdict"] == "throttled"
+
+
+def test_smoke_fails_on_auth_error(main_mod, monkeypatch):
+    ledger = mock.Mock(spec=main_mod.TableLedger)
+    monkeypatch.setattr(main_mod, "build_ledger", mock.Mock(return_value=ledger))
+    denied = Exception("401 Unauthorized")
+    denied.status_code = 401
+    client = mock.AsyncMock()
+    client.get_response.side_effect = denied
+    monkeypatch.setattr(main_mod, "build_smoke_client", mock.Mock(return_value=client))
+    assert main_mod.main(["--smoke"]) == 1
+    ledger.enqueue.assert_not_called()
 
 
 def test_poll_seconds_default_is_60(main_mod, monkeypatch):

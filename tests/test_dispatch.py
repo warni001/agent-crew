@@ -41,10 +41,11 @@ class MemoryStore:
 
 def test_admission_during_finish_is_covered():
     store = MemoryStore()
-    start = Mock(return_value=True)
+    start = Mock(return_value="execution-1")
     dispatch = Dispatcher(store, start)
     first, second = str(uuid4()), str(uuid4())
     assert dispatch.admit(first, 41)
+    assert dispatch.execution_name() == "execution-1"
     token = start.call_args.args[0]
     assert dispatch.claim(token, "execution-1", 1) == [(first, 41)]
     dispatch.complete(token, "execution-1", first)
@@ -66,7 +67,7 @@ def test_admission_during_finish_is_covered():
 
 
 def test_redelivery_retries_unconfirmed_start_with_same_token():
-    start = Mock(side_effect=[TimeoutError, True])
+    start = Mock(side_effect=[TimeoutError, "execution-1"])
     dispatch = Dispatcher(MemoryStore(), start)
     delivery = str(uuid4())
 
@@ -96,7 +97,7 @@ def test_concurrent_first_admissions_reserve_only_one_start():
         return commit(state, etag, **kwargs)
 
     store.commit = race
-    start = Mock(return_value=True)
+    start = Mock(return_value="execution-1")
     dispatch = Dispatcher(store, start)
     with ThreadPoolExecutor(max_workers=2) as pool:
         one = pool.submit(dispatch.admit, str(uuid4()), 41)
@@ -104,6 +105,31 @@ def test_concurrent_first_admissions_reserve_only_one_start():
         assert sorted([one.result(), two.result()]) == [False, True]
     start.assert_called_once()
     assert {row["Issue"] for row in store.pending()} == {41, 42}
+
+
+def test_recover_resets_terminal_batch_only():
+    store = MemoryStore()
+    start = Mock(return_value="execution-1")
+    dispatch = Dispatcher(store, start)
+    delivery = str(uuid4())
+    assert dispatch.admit(delivery, 41)
+    assert not dispatch.recover(lambda name: "Running")
+    token = start.call_args.args[0]
+    assert dispatch.token() == token
+    assert dispatch.execution_name() == "execution-1"
+    assert dispatch.claim(token, "execution-1", 1) == [(delivery, 41)]
+    assert not dispatch.recover(lambda name: "Running")
+    assert dispatch.recover(lambda name: "Failed")
+    # A reset batch is claimable again by the next Job.
+    assert dispatch.claim(token, "execution-2", 1) == [(delivery, 41)]
+
+
+def test_recover_needs_an_execution_name():
+    store = MemoryStore()
+    dispatch = Dispatcher(store, Mock(return_value=None))
+    assert dispatch.admit(str(uuid4()), 41)
+    assert dispatch.execution_name() is None
+    assert not dispatch.recover(lambda name: "Failed")
 
 
 @pytest.mark.parametrize("conflict", [409, 412])

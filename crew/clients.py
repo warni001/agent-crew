@@ -118,10 +118,36 @@ def _default_factory(endpoint, model, api_version=AZURE_OPENAI_API_VERSION, **kw
     )
 
 
+def build_smoke_client(endpoint, model, api_version=AZURE_OPENAI_API_VERSION):
+    """A plain OpenAIChatClient for the deploy smoke call: one attempt, retries off.
+
+    The framework exposes no retries knob — the only way to turn
+    retries off is to hand it a pre-built AsyncAzureOpenAI with
+    max_retries=0. That replicates the framework's Azure wiring
+    (endpoint + Entra token provider) for one call, so it lives here
+    next to the factory it parallels, not in __main__. It is NOT a
+    CountingChatClient: the smoke call is deploy overhead, not crew
+    work, and must not touch spend tracking.
+    """
+    from azure.identity import DefaultAzureCredential
+    from openai import AsyncAzureOpenAI
+
+    credential = DefaultAzureCredential()
+    client = AsyncAzureOpenAI(
+        azure_endpoint=endpoint,
+        api_version=api_version,
+        azure_ad_token_provider=lambda: credential.get_token(
+            "https://cognitiveservices.azure.com/.default"
+        ).token,
+        max_retries=0,
+    )
+    return OpenAIChatClient(model=model, async_client=client)
+
+
 def build_chat_client(endpoint, model, api_version=AZURE_OPENAI_API_VERSION, client_factory=None):
     """Build a chat client for ``endpoint`` + ``model`` via ``client_factory``."""
     factory = client_factory or _default_factory
     return factory(endpoint, model, api_version=api_version)
 
 
-__all__ = ["AZURE_OPENAI_API_VERSION", "CountingChatClient", "build_chat_client"]
+__all__ = ["AZURE_OPENAI_API_VERSION", "CountingChatClient", "build_chat_client", "build_smoke_client"]

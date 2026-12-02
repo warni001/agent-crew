@@ -1,40 +1,38 @@
 #!/usr/bin/env python3
 """Watch a new Container Apps revision after deploy; roll it back if unhealthy.
 
-A bad crew change that passes tests ships via auto-deploy, and the loop
-is the thing that broke — so it cannot repair itself. This is the
-safety net: after the deploy job verifies the new revision is ready,
-it watches the new revision and, if the revision crash-loops or goes
-silent, reactivates the previous (last good) revision and deactivates
-the new one, then fails the workflow loudly so the rollback is visible.
+A bad crew change that passes tests ships via auto-deploy, and the
+crew cannot repair itself. This is the safety net: after the deploy
+it starts the smoke Job (crew --smoke) against the new revision and
+waits for it to finish. The smoke Job makes one token unit of work
+— a single small model call, retries off — and writes a `smoke`
+ledger event when the call comes back 200, or 429 (a live endpoint
+enforcing quota, not a broken revision).
 
-Health needs BOTH signals, unless nothing is queued:
-- a replica of the new revision is Running (a crash-looping revision
-  never holds a running replica), and
-- a ledger heartbeat: a task_started, task_finished, spend, or
-  heartbeat_poll event in the Table ledger timestamped at or after the
-  new revision was created. A poll servicing heartbeat tasks can show
-  liveness without starting an attempt.
-- When no task is queued (the default task is settled and no open
-  crew-task issue has an unsettled task string), a running replica
-  with no heartbeat is healthy, not silent — an idle loop is not a
-  broken one. Silence only rolls back when work is queued but the
-  loop is not doing it.
+Health is the smoke Job, not a replica and not a loop heartbeat:
+- the Job execution Succeeded AND a `smoke` event is in the Table
+  ledger timestamped at or after the new revision was created.
+- the execution Failed (or never finishes inside the watch window)
+  means the new revision cannot prove Foundry works: roll back.
+- the Job cannot be started, or the ledger cannot be read, means
+  the deploy is unverifiable: fail loudly (exit 2) without rolling
+  back. Rolling back on an unverifiable signal would revert healthy
+  deploys (e.g. the deploy SP has no Storage Table Data Reader yet).
 
 Exit codes: 0 healthy (deploy stands), 1 unhealthy and rolled back,
-2 cannot verify (no previous revision to roll back to, or the ledger
-could not be read) — no rollback happens on 2, the failure is loud
-instead of guessing.
+2 cannot verify (no previous revision to roll back to, the smoke Job
+could not be started, or the ledger could not be read) — no rollback
+happens on 2, the failure is loud instead of guessing.
 
-Prerequisite: whoever runs this needs Storage Table Data Reader on the
-ledger storage account to read the heartbeat. The deploy service
-principal does NOT have it by default — grant it once (the bicep
-takes an optional deployServicePrincipalId for this), e.g.:
-  az role assignment create --role "Storage Table Data Reader" \
-    --assignee-object-id <deploy-SP-object-id> \
-    --assignee-principal-type ServicePrincipal \
-    --scope <ledger-storage-account-resource-id>
-Until then the watch fails loudly (exit 2) instead of rolling back.
+Prerequisite: whoever runs this needs Storage Table Data Reader on
+the ledger table (to read the smoke event) and the Job start
+permission on the Job. The bicep grants the deploy service
+principal Table Data Reader on the table when
+`deployServicePrincipalId` is set (deploy.sh passes it), and the
+deploy service principal is Contributor on the resource group, which
+covers the Job start. If either is missing the watch fails loudly
+(exit 2) instead of rolling back — a missing read is unverifiable,
+not a broken revision.
 
 Limitations (shortcut: one level of rollback): if the previous
 revision is also bad, this does not help — a human still has to
@@ -58,8 +56,7 @@ from datetime import datetime, timedelta, timezone
 # repo root so the script works wherever it is run from.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend", "heartbeat_poll"})
-SETTLED_EVENTS = frozenset({"task_finished", "task_failed", "task_stalled"})
+HEARTBEAT_EVENTS = frozenset({"task_started", "task_finished", "spend", "heartbeat_poll", "smoke"})
 
 EXIT_HEALTHY = 0
 EXIT_ROLLED_BACK = 1
@@ -67,16 +64,9 @@ EXIT_CANNOT_VERIFY = 2
 
 DEFAULT_RESOURCE_GROUP = "rg-agent-crew"
 DEFAULT_APP = "ca-agent-crew"
-DEFAULT_REPO = "warni001/agent-crew"
-DEFAULT_WATCH_SECONDS = 600  # 10 minutes: container startup plus a first task
+DEFAULT_JOB = "ca-agent-crew-job"
+DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or two
 DEFAULT_POLL_SECONDS = 30
-
-TASK_LABEL = "crew-task"
-DONE_TITLE_PREFIX = "[crew] Done: "
-DEFAULT_TASK = (
-    "Build v1 of the crew system itself in this repo: improve the crew "
-    "package, tools, gates, and docs, opening a PR for each change."
-)
 
 
 def parse_ts(value: object) -> datetime | None:
@@ -105,90 +95,6 @@ def has_heartbeat(entries: list[dict], since: datetime, revision: str | None = N
     return False
 
 
-def replica_running(states: list[str]) -> bool:
-    """True if at least one replica of the revision is Running."""
-    return "Running" in states
-
-
-def task_text(title: str, body: str = "") -> str:
-    """The task string for an issue: title, plus body when there is one.
-
-    This exact string is what the crew runs and what lands in the
-    ledger, so the loop can tell a queued task from one already
-    settled. Must match crew/feedback.task_text.
-    """
-    title = title.strip()
-    body = (body or "").strip()
-    return f"{title}\n\n{body}" if body else title
-
-
-def settled_task_texts(entries: list[dict]) -> set[str]:
-    """Task strings the ledger says are finished, failed, or stalled."""
-    return {
-        str(e.get("task", ""))
-        for e in entries
-        if e.get("event") in SETTLED_EVENTS and e.get("task")
-    }
-
-
-def list_open_task_issues(runner, repo: str) -> list[dict]:
-    """Open issues labelled crew-task, with number/title/body."""
-    out = runner([
-        "gh", "issue", "list", "--repo", repo,
-        "--label", TASK_LABEL, "--state", "open",
-        "--limit", "100", "--json", "number,title,body",
-    ])
-    return json.loads(out)
-
-
-def list_done_task_texts(runner, repo: str) -> set[str]:
-    """Task strings that already have an open "[crew] Done:" issue."""
-    out = runner([
-        "gh", "issue", "list", "--repo", repo, "--state", "open",
-        "--search", DONE_TITLE_PREFIX, "--limit", "50", "--json", "title",
-    ])
-    done = set()
-    for row in json.loads(out):
-        title = row.get("title", "")
-        if title.startswith(DONE_TITLE_PREFIX):
-            done.add(title[len(DONE_TITLE_PREFIX):])
-    return done
-
-
-def has_queued_task(runner, repo: str, entries: list[dict]) -> bool:
-    """True if the crew has a task to pick up.
-
-    Mirrors the crew loop's selection: the default task if it is not
-    settled, else the oldest open crew-task issue whose task string
-    is not settled in the ledger or covered by a Done issue. No
-    queued task means an idle loop is healthy, not silent.
-    """
-    done = settled_task_texts(entries) | list_done_task_texts(runner, repo)
-    if DEFAULT_TASK not in done:
-        return True
-    for issue in list_open_task_issues(runner, repo):
-        if task_text(issue.get("title", ""), issue.get("body", "")) not in done:
-            return True
-    return False
-
-
-def decide(running: bool, heartbeat: bool, queued: bool = True) -> str:
-    """Health verdict: 'healthy', 'crash-loop', or 'silent'.
-
-    A running replica with no heartbeat is healthy when nothing is
-    queued (idle loop), silent only when work is queued but the loop
-    is not doing it. `queued` defaults to True so a caller that does
-    not know keeps the old strict behaviour.
-    """
-    if running and heartbeat:
-        return "healthy"
-    if not running:
-        return "crash-loop"
-    if not queued:
-        return "healthy"
-    return "silent"
-
-
 def _run(cmd: list[str]) -> str:
     """Run a command (no shell), return stdout, raise on failure."""
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -212,18 +118,6 @@ def revision_created_time(runner, resource_group: str, app: str, revision: str) 
     if created is None:
         raise RuntimeError(f"could not parse revision createdTime: {out!r}")
     return created
-
-
-def replica_states(runner, resource_group: str, app: str, revision: str) -> list[str]:
-    """Running states of a revision's replicas, from `az containerapp replica list`."""
-    out = runner(
-        [
-            "az", "containerapp", "replica", "list",
-            "-g", resource_group, "-n", app, "--revision", revision,
-            "--query", "[].properties.runningState", "-o", "tsv",
-        ]
-    )
-    return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 def revision_table_url(runner, resource_group: str, app: str, revision: str) -> str:
@@ -252,6 +146,31 @@ def open_table(url):
         raise RuntimeError(str(exc)) from exc
 
 
+def start_smoke_job(runner, resource_group: str, job: str) -> str:
+    """Start one smoke Job execution; return its ARM execution name."""
+    out = runner(
+        ["az", "containerapp", "job", "start",
+         "-g", resource_group, "-n", job, "-o", "json"]
+    )
+    execution = json.loads(out).get("name") if out.strip() else None
+    if not isinstance(execution, str) or not execution:
+        raise RuntimeError(f"smoke Job start returned no execution name: {out!r}")
+    return execution
+
+
+def job_execution_status(runner, resource_group: str, job: str, execution: str) -> str:
+    """Status of one Job execution: Running, Succeeded, Failed."""
+    out = runner(
+        ["az", "containerapp", "job", "execution", "show",
+         "-g", resource_group, "-n", job,
+         "--job-execution-name", execution,
+         "--query", "properties.status", "-o", "tsv"]
+    ).strip()
+    if not out:
+        raise RuntimeError(f"no status for Job execution {execution}")
+    return out
+
+
 def rollback(runner, resource_group: str, app: str, previous: str, new: str) -> None:
     """Reactivate the last good revision, then deactivate the new one."""
     runner(
@@ -274,14 +193,15 @@ def watch(
     runner=_run,
     sleep=time.sleep,
     now=lambda: datetime.now(timezone.utc),
-    repo: str = DEFAULT_REPO,
+    job: str = DEFAULT_JOB,
     table_factory=open_table,
 ) -> int:
-    """Watch the new revision; roll back on crash-loop or silence.
+    """Start the smoke Job; roll back unless it succeeds and writes a smoke event.
 
     Returns an exit code: 0 healthy, 1 rolled back, 2 cannot verify.
-    A running replica with no heartbeat is healthy when nothing is
-    queued — an idle loop is not a silent one.
+    A Job that succeeds but writes no smoke event is unverifiable,
+    not healthy — the event is the proof, and a missing one means
+    the write path (or the read) is broken.
     """
     if not previous_revision or previous_revision == new_revision:
         print(
@@ -296,34 +216,41 @@ def watch(
         if not url:
             raise RuntimeError("new revision does not have a Table ledger")
         table = table_factory(url)
+        execution = start_smoke_job(runner, resource_group, job)
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
         print(f"cannot verify new revision: {exc}", file=sys.stderr)
         return EXIT_CANNOT_VERIFY
 
+    print(f"smoke Job execution {execution} started for revision {new_revision}.")
     deadline = now() + timedelta(seconds=watch_seconds)
-    verdict = "silent"
+    verdict = "smoke-timed-out"
     while True:
         try:
-            running = replica_running(
-                replica_states(runner, resource_group, app, new_revision)
-            )
-            entries = table.entries()
-            heartbeat = has_heartbeat(entries, since, revision=new_revision)
-            queued = has_queued_task(runner, repo, entries)
+            status = job_execution_status(runner, resource_group, job, execution)
         except Exception as exc:
-            # A failed read is not a signal either way: fail loudly
-            # without rolling back. Rolling back on an unverifiable
-            # signal would revert healthy deploys (e.g. the deploy SP
-            # has no Storage Table Data Reader yet).
             print(f"cannot verify new revision: {exc}", file=sys.stderr)
             return EXIT_CANNOT_VERIFY
-        verdict = decide(running, heartbeat, queued)
-        if verdict == "healthy":
-            if queued:
-                print(f"revision {new_revision} is healthy (running replica + heartbeat).")
-            else:
-                print(f"revision {new_revision} is healthy (running replica, no task queued).")
-            return EXIT_HEALTHY
+        if status == "Succeeded":
+            try:
+                entries = table.entries()
+            except Exception as exc:
+                print(f"cannot verify new revision: {exc}", file=sys.stderr)
+                return EXIT_CANNOT_VERIFY
+            if has_heartbeat(entries, since):
+                print(
+                    f"revision {new_revision} is healthy "
+                    f"(smoke Job {execution} succeeded and wrote a smoke event)."
+                )
+                return EXIT_HEALTHY
+            print(
+                f"smoke Job {execution} succeeded but wrote no smoke event; "
+                "cannot verify",
+                file=sys.stderr,
+            )
+            return EXIT_CANNOT_VERIFY
+        if status in {"Failed", "Cancelled"}:
+            verdict = "smoke-failed"
+            break
         if now() >= deadline:
             break
         sleep(poll_seconds)
@@ -349,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resource-group", default=DEFAULT_RESOURCE_GROUP)
     parser.add_argument("--app", default=DEFAULT_APP)
-    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--job", default=DEFAULT_JOB)
     parser.add_argument("--new-revision", required=True)
     parser.add_argument("--previous-revision", required=True)
     parser.add_argument("--watch-seconds", type=int, default=DEFAULT_WATCH_SECONDS)
@@ -362,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         args.previous_revision,
         watch_seconds=args.watch_seconds,
         poll_seconds=args.poll_seconds,
-        repo=args.repo,
+        job=args.job,
     )
 
 

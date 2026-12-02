@@ -103,8 +103,13 @@ class Dispatcher:
 
     def _start(self, token):
         accepted = False
+        execution = None
         try:
-            accepted = self.start(token)
+            # start returns the ARM execution name on a confirmed
+            # start, and raises on an unconfirmed one (the receiver
+            # answers 503 so GitHub redelivers).
+            execution = self.start(token)
+            accepted = True
             return accepted
         finally:
             while True:
@@ -112,8 +117,46 @@ class Dispatcher:
                 if state.get("Token") != token or state["Phase"] != "starting":
                     break  # The execution claimed while ARM was answering.
                 state["Phase"] = "accepted" if accepted else "retry"
+                if isinstance(execution, str) and execution:
+                    # The ARM name, not the claim identity: the Job
+                    # reads it back to claim, and the liveness run
+                    # reads it to check the execution status.
+                    state["ExecutionName"] = execution
                 if self.store.commit(state, etag):
                     break
+
+    def execution_name(self):
+        """The ARM execution name for the current batch, if one started."""
+        state, _ = self._state()
+        name = state.get("ExecutionName")
+        return name if isinstance(name, str) and name else None
+
+    def token(self):
+        """The token for the current batch, if one was admitted."""
+        state, _ = self._state()
+        token = state.get("Token")
+        return token if isinstance(token, str) and token else None
+
+    def recover(self, execution_status):
+        """Reset a batch whose execution is terminal, so the next Job claims it.
+
+        Returns True only when a stuck batch was reset. A batch is
+        stuck only when its execution status is terminal (Succeeded
+        or Failed) — a live or unreadable execution is never reset,
+        and elapsed time is never evidence of death.
+        """
+        while True:
+            state, etag = self._state()
+            if state.get("Phase") not in {"running", "starting"}:
+                return False
+            name = state.get("ExecutionName")
+            if not isinstance(name, str) or not name:
+                return False
+            if execution_status(name) not in {"Succeeded", "Failed"}:
+                return False
+            state["Phase"] = "retry"
+            if self.store.commit(state, etag):
+                return True
 
     def claim(self, token, execution, limit):
         if not token or not execution or type(limit) is not int or limit < 1:
