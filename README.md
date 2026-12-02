@@ -77,7 +77,8 @@ Four things need you before (or right after) the deploy:
    Before the Bicep deploy it ensures the GitHub webhook secret
    exists in the Key Vault, and after the deploy it registers the
    repo webhook (issues events only) pointing at the app's ingress
-   FQDN — the crew only runs once that webhook is registered.
+   FQDN. The webhook is the fast path — the reconciler Job (every
+   2 minutes) is what guarantees the crew runs.
    Re-running is safe for a fresh setup — the deployment is
    incremental. It is also safe against a live crew: `deploy.sh`
    passes the sha-tagged image for the current checkout (or
@@ -135,9 +136,13 @@ or deadline settings.
 
 ## Compute: Container Apps, not a VM
 
-The crew runs event-driven in Azure Container Apps: the app scales
-to zero (`minReplicas: 0`, `maxReplicas: 1`) and wakes on a GitHub
-webhook delivery, which starts a one-shot Job. A VM would need a VNet,
+The crew runs in Azure Container Apps: the app scales
+to zero (`minReplicas: 0`, `maxReplicas: 1`), and the reconciler Job
+(every 2 minutes) admits open `crew-task` issues and starts a
+one-shot Job. A GitHub webhook delivery is the fast path — instant
+when a replica is warm — but traffic does not wake the app from
+zero, so a delivery to a cold receiver 503s and the reconciler
+recovers it. A VM would need a VNet,
 NIC, public IP, NSG, SSH keys, patching, and a bootstrap script —
 more moving parts, more ways for a first deploy to fail. Container
 Apps needs none of that: the environment plus the app, logs in Log
@@ -234,9 +239,10 @@ kept. The default ledger, the configured local ledger, `.env` files, and
 `*.local` files are protected. Keep other local secrets outside the
 checkout. If preparation fails, no agent runs.
 
-The crew runs event-driven in Container App `ca-agent-crew` (see
+The crew runs in Container App `ca-agent-crew` (see
 "Compute" above): the app serves GitHub webhook deliveries at 0
-replicas, and a signed `issues` delivery starts a one-shot Job.
+replicas, and the reconciler Job admits open `crew-task` issues
+every 2 minutes and starts a one-shot Job.
 On start it loads config from the environment only, reads its token
 from Key Vault `kv-agentcrew-wi3vr36i`, and picks up its next task
 from GitHub issues in this repo. Roles: Planner (GPT-6.2 Sol) plans,
@@ -267,9 +273,12 @@ GHCR push never uses the crew token. The flow is:
 4. The Container App is updated to the sha-tagged image automatically:
    the deploy job in `crew-image.yml` waits for CI to pass on the
    commit, verifies the sha-tagged manifest resolves, then updates
-   the app with a unique revision suffix and verifies the new
-   revision reports ready — a push to main deploys automatically.
-   The deploy job updates the app image only — the two Jobs keep
+   the app with a unique revision suffix — a push to main deploys
+   automatically. The new revision cannot report ready at
+   scale-to-zero (0 replicas, health None is the steady state), so
+   the smoke Job in the watch step is the proof the new image works;
+   the watch step runs once the workflow's verify step is fixed by
+   the human workflow diff. The deploy job updates the app image only — the four Jobs keep
    the image `deploy.sh` last applied (updating them on merge needs
    the human workflow diff). Never deploy `:latest`: updating with an
    unchanged `:latest` string mints no new revision, and a `:latest`

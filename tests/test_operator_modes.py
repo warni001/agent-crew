@@ -220,3 +220,108 @@ def test_liveness_fails_when_status_is_unreadable(main_mod, dispatch_mod, monkey
         mock.Mock(side_effect=main_mod.JobError("ARM unreachable")),
     )
     assert main_mod.main(["--liveness"]) == 1
+
+
+def _empty_dispatcher(dispatch_mod):
+    """A real Dispatcher on an empty in-memory store."""
+    return dispatch_mod.Dispatcher(MemoryStore(), mock.Mock(return_value="execution-1"))
+
+
+def _reconcile_issue(number=42, task="Do the thing\n\n"):
+    return {"number": number, "title": "Do the thing", "body": "", "task": task}
+
+
+def test_reconcile_admits_missing_issue(main_mod, dispatch_mod, monkeypatch):
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue()]))
+    assert main_mod.main(["--reconcile"]) == 0
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    row, _ = dispatcher.store.get(delivery)
+    assert row is not None and row["Done"] is False
+    dispatcher.start.assert_called_once()
+    ledger.enqueue.assert_called_once()
+    assert ledger.enqueue.call_args[0][0] == "reconcile_admit"
+    assert ledger.enqueue.call_args[0][1]["issue_number"] == 42
+
+
+def test_reconcile_skips_already_queued_issue(main_mod, dispatch_mod, monkeypatch):
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    assert dispatcher.admit(delivery, 42)
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue()]))
+    assert main_mod.main(["--reconcile"]) == 0
+    dispatcher.start.assert_not_called()
+    ledger.enqueue.assert_not_called()
+
+
+def test_reconcile_skips_done_delivery(main_mod, dispatch_mod, monkeypatch):
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    assert dispatcher.admit(delivery, 42)
+    dispatcher.store.rows[delivery]["Done"] = True
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue()]))
+    assert main_mod.main(["--reconcile"]) == 0
+    dispatcher.start.assert_not_called()
+    ledger.enqueue.assert_not_called()
+
+
+def test_reconcile_admits_requeued_text_as_new_delivery(main_mod, dispatch_mod, monkeypatch):
+    ledger = _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    first = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    assert dispatcher.admit(first, 42)
+    dispatcher.store.rows[first]["Done"] = True
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(
+        main_mod, "list_task_issues",
+        mock.Mock(return_value=[_reconcile_issue(task="Do the other thing\n\n")]),
+    )
+    assert main_mod.main(["--reconcile"]) == 0
+    second = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the other thing\n\n")
+    assert second != first
+    row, _ = dispatcher.store.get(second)
+    assert row is not None and row["Done"] is False
+    dispatcher.start.assert_called_once()
+    ledger.enqueue.assert_called_once()
+
+
+def test_reconcile_returns_1_when_issue_list_fails(main_mod, dispatch_mod, monkeypatch):
+    _ledger(main_mod, monkeypatch)
+    dispatcher = _empty_dispatcher(dispatch_mod)
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(side_effect=RuntimeError("gh down")))
+    assert main_mod.main(["--reconcile"]) == 1
+    dispatcher.start.assert_not_called()
+
+
+def test_reconcile_returns_1_when_start_fails_but_admission_lands(main_mod, dispatch_mod, monkeypatch):
+    _ledger(main_mod, monkeypatch)
+    dispatcher = dispatch_mod.Dispatcher(
+        MemoryStore(), mock.Mock(side_effect=main_mod.JobError("ARM unreachable"))
+    )
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(return_value=[_reconcile_issue()]))
+    assert main_mod.main(["--reconcile"]) == 1
+    delivery = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    row, _ = dispatcher.store.get(delivery)
+    assert row is not None and row["Done"] is False
+
+
+def test_reconcile_delivery_is_stable_and_text_sensitive(main_mod):
+    from uuid import UUID
+
+    first = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    again = main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the thing\n\n")
+    assert first == again
+    assert str(UUID(first)) == first
+    assert (
+        main_mod._reconcile_delivery("warni001/agent-crew", 42, "Do the other thing\n\n")
+        != first
+    )
+    assert main_mod._reconcile_delivery("warni001/agent-crew", 43, "Do the thing\n\n") != first

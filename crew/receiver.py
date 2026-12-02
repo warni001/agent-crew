@@ -10,6 +10,11 @@ the batch in Phase retry for the liveness run. The Job starts
 asynchronously (the ARM call returns on acceptance, not completion),
 so the ack lands inside GitHub's 10-second window. Nothing about
 the delivery — body, signature, or secret — is ever logged.
+
+The reconciler (`python -m crew --reconcile`, every 2 minutes)
+admits any delivery the receiver missed while cold — traffic does
+not wake the app from zero, so the receiver is the fast path, not
+the guarantee.
 """
 from __future__ import annotations
 
