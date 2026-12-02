@@ -128,7 +128,7 @@ jobs:
           # CI runs in a separate workflow, so wait for its run for this
           # commit to conclude — deploy nothing on a red or missing CI.
           for _ in $(seq 1 40); do
-            RUN_JSON=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --json status,conclusion --jq '.[0] // empty')
+            RUN_JSON=$(gh run list --workflow ci.yml --limit 10 --json status,conclusion,headSha --jq "[.[] | select(.headSha == \"$GITHUB_SHA\")][0] // empty")
             if [ -n "$RUN_JSON" ]; then
               STATUS=$(echo "$RUN_JSON" | jq -r .status)
               CONCLUSION=$(echo "$RUN_JSON" | jq -r .conclusion)
