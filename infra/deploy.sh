@@ -317,10 +317,18 @@ if [ -n "${WEBHOOK_SECRET:-}" ]; then
       echo "warning: more than one receiver webhook found ($HOOK_IDS) — not guessing; update the right one by hand." >&2
     elif [ "$HOOK_COUNT" -eq 1 ]; then
       echo "Updating existing receiver webhook $HOOK_IDS to $WEBHOOK_URL."
-      gh api "repos/$GITHUB_REPO/hooks/$HOOK_IDS" --method PATCH -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null || echo "warning: webhook update failed; register it by hand (steps above)." >&2
+      if ! gh api "repos/$GITHUB_REPO/hooks/$HOOK_IDS" --method PATCH -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null; then
+        echo "warning: webhook update failed; register it by hand:" >&2
+        echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
+        echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=$WEBHOOK_URL\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+      fi
     else
       echo "Creating webhook for $WEBHOOK_URL."
-      gh api "repos/$GITHUB_REPO/hooks" --method POST -f name=web -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null || echo "warning: webhook creation failed; register it by hand (steps above)." >&2
+      if ! gh api "repos/$GITHUB_REPO/hooks" --method POST -f name=web -f active=true -f 'events[]=issues' -f "config[url]=$WEBHOOK_URL" -f 'config[content_type]=json' -f "config[secret]=$WEBHOOK_SECRET" -f 'config[insecure_ssl]=0' >/dev/null; then
+        echo "warning: webhook creation failed; register it by hand:" >&2
+        echo "    SECRET=\$(az keyvault secret show --vault-name $KEY_VAULT_NAME --name $WEBHOOK_SECRET_NAME --query value -o tsv)" >&2
+        echo "    gh api repos/$GITHUB_REPO/hooks --method POST -f name=web -f active=true -f 'events[]=issues' -f \"config[url]=$WEBHOOK_URL\" -f 'config[content_type]=json' -f \"config[secret]=\$SECRET\" -f 'config[insecure_ssl]=0'" >&2
+      fi
     fi
     gh api "repos/$GITHUB_REPO/hooks" --jq '.[] | {id, url: .config.url, active, events}'
   else
