@@ -161,7 +161,7 @@ jobs:
           # ever reports ready with 0 replicas), so read the newest
           # active revision from the revision list instead. The list
           # is oldest-first, so sort by createdTime and take the last.
-          PREVIOUS=$(az containerapp revision list -g rg-agent-crew -n ca-agent-crew --query "sort_by([?properties.active==`true`], &properties.createdTime)[-1].name" -o tsv)
+          PREVIOUS=$(az containerapp revision list -g rg-agent-crew -n ca-agent-crew --query 'sort_by([?properties.active==`true`], &properties.createdTime)[-1].name' -o tsv)
           echo "revision=$PREVIOUS" >> "$GITHUB_OUTPUT"
           echo "Last good revision: $PREVIOUS"
 
