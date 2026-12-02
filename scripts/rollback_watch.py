@@ -18,6 +18,10 @@ Health is the smoke Job, not a replica and not a loop heartbeat:
   the deploy is unverifiable: fail loudly (exit 2) without rolling
   back. Rolling back on an unverifiable signal would revert healthy
   deploys (e.g. the deploy SP has no Storage Table Data Reader yet).
+  A transient ledger read is retried first (3 attempts, a fresh
+  ledger each time) — three straight deploys failed the watch on a
+  single transient read (#237: 4s read timeout; #239/#233: empty
+  response failing json.loads).
 
 Exit codes: 0 healthy (deploy stands), 1 unhealthy and rolled back,
 2 cannot verify (no previous revision to roll back to, the smoke Job
@@ -67,6 +71,13 @@ DEFAULT_APP = "ca-agent-crew"
 DEFAULT_JOB = "ca-agent-crew-smoke"
 DEFAULT_WATCH_SECONDS = 600  # 10 minutes: the smoke Job should finish in one or two
 DEFAULT_POLL_SECONDS = 30
+# Transient Azure Table reads failed the watch on three straight
+# deploys (#237: 4s read timeout; #239/#233: empty response failing
+# json.loads), each time after the smoke Job had already succeeded.
+# Retry the ledger read this many times before calling the deploy
+# unverifiable. The retry interval reuses poll_seconds: at most two
+# extra 30s waits, inside the watch window.
+LEDGER_READ_ATTEMPTS = 3
 
 
 def parse_ts(value: object) -> datetime | None:
@@ -183,6 +194,32 @@ def rollback(runner, resource_group: str, app: str, previous: str, new: str) -> 
     )
 
 
+def _read_ledger_with_retry(table_factory, url, sleep, poll_seconds,
+                            attempts=LEDGER_READ_ATTEMPTS):
+    """Read the ledger, retrying transient failures; None if all fail.
+
+    Each attempt opens a fresh ledger: a TableLedger that failed a
+    read keeps the failure and refuses the next read, so only a new
+    instance actually retries. A systematic failure (no Table Data
+    Reader, bad URL) fails every attempt the same way and still
+    ends unverifiable, just 60s later.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return table_factory(url).entries()
+        except Exception as exc:
+            last_error = exc
+            print(
+                f"ledger read failed (attempt {attempt + 1}/{attempts}): {exc}",
+                file=sys.stderr,
+            )
+            if attempt + 1 < attempts:
+                sleep(poll_seconds)
+    print(f"cannot verify new revision: {last_error}", file=sys.stderr)
+    return None
+
+
 def watch(
     resource_group: str,
     app: str,
@@ -215,6 +252,10 @@ def watch(
         url = revision_table_url(runner, resource_group, app, new_revision)
         if not url:
             raise RuntimeError("new revision does not have a Table ledger")
+        # Startup probe: constructing the ledger reads one row, so a
+        # ledger that cannot be read at all fails here, before the
+        # smoke Job starts. `table` itself is not read again; the
+        # post-smoke read opens a fresh ledger per retry attempt.
         table = table_factory(url)
         execution = start_smoke_job(runner, resource_group, job)
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
@@ -231,10 +272,10 @@ def watch(
             print(f"cannot verify new revision: {exc}", file=sys.stderr)
             return EXIT_CANNOT_VERIFY
         if status == "Succeeded":
-            try:
-                entries = table.entries()
-            except Exception as exc:
-                print(f"cannot verify new revision: {exc}", file=sys.stderr)
+            entries = _read_ledger_with_retry(
+                table_factory, url, sleep, poll_seconds
+            )
+            if entries is None:
                 return EXIT_CANNOT_VERIFY
             if has_heartbeat(entries, since):
                 print(
