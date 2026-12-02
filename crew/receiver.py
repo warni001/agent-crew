@@ -1,0 +1,90 @@
+"""HTTP adapter for GitHub deliveries: verify, admit, acknowledge fast.
+
+Stdlib only (http.server). The handler reads the exact body bytes,
+passes them to crew.webhook.handle_delivery with the dispatcher's
+admit and start_current bound, and returns the status it gets — 202
+on admission, whether or not the Job start that follows succeeds.
+GitHub does not redeliver a failed delivery, so the ack means the
+delivery is recorded, not that a Job started; a failed start leaves
+the batch in Phase retry for the liveness run. The Job starts
+asynchronously (the ARM call returns on acceptance, not completion),
+so the ack lands inside GitHub's 10-second window. Nothing about
+the delivery — body, signature, or secret — is ever logged.
+"""
+from __future__ import annotations
+
+import logging
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import jobs
+from .dispatch import Dispatcher, TableStore
+from .ledger import TableError, table_client
+from .webhook import handle_delivery
+
+_LOG = logging.getLogger(__name__)
+
+
+def build_dispatcher(config) -> Dispatcher:
+    """A Dispatcher on the ledger table, starting the Job per batch.
+
+    Fails loudly when the Table is unreachable — a receiver that
+    cannot admit work must not start and 503 every delivery.
+    """
+    if not config.ledger_table_url:
+        raise TableError("receiver requires CREW_LEDGER_TABLE_URL")
+    try:
+        client = table_client(config.ledger_table_url)
+        next(iter(client.list_entities(results_per_page=1, select=["RowKey"])), None)
+    except Exception as exc:
+        raise TableError(f"dispatch Table startup probe failed ({type(exc).__name__}): {exc}") from exc
+    return Dispatcher(TableStore(client), lambda token: jobs.start_job(config))
+
+
+def _handler(dispatcher: Dispatcher, secret: str):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # noqa: D102 - stdlib logs requests; stay quiet
+            return None
+
+        def _send(self, status: HTTPStatus) -> None:
+            body = b""
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802 - stdlib handler name
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send(HTTPStatus.LENGTH_REQUIRED)
+                return
+            body = self.rfile.read(length) if length > 0 else b""
+            status = handle_delivery(
+                body,
+                signature=self.headers.get("X-Hub-Signature-256") or "",
+                event=self.headers.get("X-GitHub-Event") or "",
+                delivery=self.headers.get("X-GitHub-Delivery") or "",
+                secret=secret,
+                admit=dispatcher.admit,
+                start=dispatcher.start_current,
+            )
+            self._send(status)
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib handler name
+            self._send(HTTPStatus.NOT_FOUND)
+
+    return Handler
+
+
+def serve(config, dispatcher: Dispatcher | None = None) -> None:
+    """Serve deliveries until the process is stopped. Never returns."""
+    if not config.webhook_secret:
+        raise TableError("receiver requires CREW_WEBHOOK_SECRET")
+    dispatcher = dispatcher or build_dispatcher(config)
+    server = ThreadingHTTPServer(("0.0.0.0", config.receiver_port), _handler(dispatcher, config.webhook_secret))
+    server.daemon_threads = True
+    _LOG.info("receiver listening on port %s", config.receiver_port)
+    server.serve_forever(poll_interval=0.5)

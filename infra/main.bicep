@@ -88,6 +88,9 @@ param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-hellowo
 @description('Revision suffix for the crew app. Empty means Azure generates the revision name; set it to name the revision.')
 param containerRevisionSuffix string = ''
 
+@description('Cron for the liveness Job (crew --liveness): the sparse run that restarts a batch whose execution died. Cadence is set at review — this default (every 30 minutes) is the value to confirm, not a measured need.')
+param livenessCron string = '*/30 * * * *'
+
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = 'kv-${replace(baseName, '-', '')}-${take(suffix, 8)}'
 var gptAccountName = 'foundry-gpt-${take(suffix, 8)}'
@@ -102,6 +105,8 @@ var claudeAccountName = 'foundry-claude-${take(suffix, 8)}'
 var logAnalyticsName = 'log-${baseName}'
 var containerEnvName = 'cae-${baseName}'
 var containerAppName = 'ca-${baseName}'
+var crewJobName = 'ca-${baseName}-job'
+var livenessJobName = 'ca-${baseName}-liveness'
 var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
 var ledgerBlobUrl = 'https://${storageAccountName}.blob.${environment().suffixes.storage}/ledger/crew-ledger.jsonl'
 var ledgerTableName = 'CrewLedgerEvents'
@@ -356,10 +361,11 @@ resource ledgerContainer 'Microsoft.Storage/storageAccounts/blobServices/contain
   }
 }
 
-// Container Apps: the crew's runtime. One always-on replica, no
-// ingress (nothing calls into the crew). It starts on a public
-// placeholder image — shipping the crew's own image is the crew's
-// first task. GHCR public images pull anonymously, so no registry
+// Container Apps: the crew's runtime. The app is the webhook
+// receiver (crew --receiver): ingress on, zero replicas when idle,
+// woken by a delivery. It starts on a public placeholder image —
+// shipping the crew's own image is the crew's first task. GHCR
+// public images pull anonymously, so no registry
 resource ledgerTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = {
   name: '${ledgerStorage.name}/default/${ledgerTableName}'
 }
@@ -419,6 +425,14 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
     managedEnvironmentId: containerEnv.id
     configuration: {
       activeRevisionsMode: 'Single'
+      // Ingress on: GitHub delivers webhooks to the receiver, and
+      // the built-in HTTP scaler wakes the app from zero replicas
+      // on a delivery. The receiver listens on targetPort 80.
+      ingress: {
+        external: true
+        targetPort: 80
+        transport: 'auto'
+      }
       // The crew's GitHub token, read from the vault at runtime by the
       // app's own identity (Key Vault Secrets User, granted below).
       // No token value is ever in this template or in the image.
@@ -433,6 +447,15 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
           keyVaultUrl: '${vault.properties.vaultUri}secrets/ReviewerGitHubToken'
           identity: 'system'
         }
+        {
+          // The GitHub webhook HMAC secret. It must exist in the
+          // vault before deploy.sh runs — create it first (the
+          // same silent-read one-liner as the token swaps), or
+          // this deployment fails on the missing secret.
+          name: 'webhooksecret'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/github-webhook-secret'
+          identity: 'system'
+        }
       ]
     }
     template: {
@@ -441,6 +464,16 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
         {
           name: 'crew'
           image: containerImage
+          // args, not command: the image entrypoint
+          // (/app/entrypoint.sh) stays in place and execs this argv,
+          // so the git setup still runs. command would replace the
+          // entrypoint outright.
+          args: [
+            'python'
+            '-m'
+            'crew'
+            '--receiver'
+          ]
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
@@ -488,13 +521,213 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'REVIEWER_GITHUB_TOKEN'
               secretRef: 'reviewergithubtoken'
             }
+            {
+              // The webhook HMAC secret, from the vault. The
+              // receiver refuses every delivery without it.
+              name: 'CREW_WEBHOOK_SECRET'
+              secretRef: 'webhooksecret'
+            }
+            {
+              // Where the receiver starts the Job: the Job's name,
+              // and the subscription and resource group it lives in.
+              name: 'CREW_JOB_NAME'
+              value: crewJobName
+            }
+            {
+              name: 'CREW_AZURE_SUBSCRIPTION_ID'
+              value: subscription().subscriptionId
+            }
+            {
+              name: 'CREW_AZURE_RESOURCE_GROUP'
+              value: resourceGroup().name
+            }
           ]
         }
       ]
       scale: {
-        minReplicas: 1
+        minReplicas: 0
         maxReplicas: 1
+        rules: [
+          {
+            // The built-in HTTP scaler: wake from zero on a delivery.
+            // concurrentRequests 100 is the platform default, not a
+            // tuned value — one replica handles the ack either way.
+            name: 'http-scale'
+            http: {
+              metadata: {
+                concurrentRequests: '100'
+              }
+            }
+          }
+        ]
       }
+    }
+  }
+}
+
+// The work Job: one execution per admitted batch (crew --run-batch).
+// Manual trigger — the receiver and the liveness Job start it via
+// the ARM Jobs API. Same image and env as the app (it runs the same
+// task pipeline), minus the webhook secret, which only the receiver
+// needs. Its own identity gets the same grants as the app's, plus
+// Contributor on itself so a batch can hand off to the next Job.
+resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: crewJobName
+  location: location
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      // replicaTimeout is required by the Jobs schema. 86400 is the
+      // platform maximum, not a tuned limit: the per-task caps (59
+      // minutes) are the real bound, and a batch of several tasks
+      // must never be cut off by this ceiling first.
+      replicaTimeout: 86400
+      secrets: [
+        {
+          name: 'githubtoken'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/foundry-agent-crew-gh-pat-repo'
+          identity: 'system'
+        }
+        {
+          name: 'reviewergithubtoken'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/ReviewerGitHubToken'
+          identity: 'system'
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'crew'
+          image: containerImage
+          args: [
+            'python'
+            '-m'
+            'crew'
+            '--run-batch'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: [
+            {
+              name: 'KEY_VAULT_URL'
+              value: vault.properties.vaultUri
+            }
+            {
+              name: 'FOUNDRY_GPT_ENDPOINT'
+              value: gptAccount.properties.endpoint
+            }
+            {
+              name: 'FOUNDRY_PROJECT_ENDPOINT'
+              value: gptProjectEndpoint
+            }
+            {
+              name: 'CREW_LEDGER_TABLE_URL'
+              value: ledgerTableUrl
+            }
+            {
+              name: 'FOUNDRY_CLAUDE_ENDPOINT'
+              value: claudeAccount.properties.endpoint
+            }
+            {
+              name: 'GITHUB_TOKEN'
+              secretRef: 'githubtoken'
+            }
+            {
+              name: 'GH_TOKEN'
+              secretRef: 'githubtoken'
+            }
+            {
+              name: 'REVIEWER_GITHUB_TOKEN'
+              secretRef: 'reviewergithubtoken'
+            }
+            {
+              name: 'CREW_JOB_NAME'
+              value: crewJobName
+            }
+            {
+              name: 'CREW_AZURE_SUBSCRIPTION_ID'
+              value: subscription().subscriptionId
+            }
+            {
+              name: 'CREW_AZURE_RESOURCE_GROUP'
+              value: resourceGroup().name
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+
+// The liveness Job: a sparse scheduled run (crew --liveness) that
+// restarts a batch whose execution died. It touches only the Table
+// and the Jobs API, so it carries no GitHub token, no reviewer token,
+// and no model endpoint.
+resource livenessJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: livenessJobName
+  location: location
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Schedule'
+      scheduleTriggerConfig: {
+        cronExpression: livenessCron
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      // Same ceiling as the work Job: the liveness run is short, but
+      // the schema requires the property and the maximum costs nothing.
+      replicaTimeout: 86400
+    }
+    template: {
+      containers: [
+        {
+          name: 'crew'
+          image: containerImage
+          args: [
+            'python'
+            '-m'
+            'crew'
+            '--liveness'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: [
+            {
+              name: 'CREW_LEDGER_TABLE_URL'
+              value: ledgerTableUrl
+            }
+            {
+              name: 'CREW_JOB_NAME'
+              value: crewJobName
+            }
+            {
+              name: 'CREW_AZURE_SUBSCRIPTION_ID'
+              value: subscription().subscriptionId
+            }
+            {
+              name: 'CREW_AZURE_RESOURCE_GROUP'
+              value: resourceGroup().name
+            }
+          ]
+        }
+      ]
     }
   }
 }
@@ -590,6 +823,73 @@ resource crewTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
   }
 }
 
+// The work Job's identity: the same grants as the app's (vault,
+// models, Table), plus Contributor on the Job itself so a batch can
+// hand off to the next Job. The app already holds Contributor on the
+// whole resource group, so it needs no new grant to start this Job.
+resource crewJobVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(vault.id, crewJob.id, keyVaultSecretsUserRoleId)
+  scope: vault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: crewJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource crewJobGptAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(gptAccount.id, crewJob.id, cognitiveServicesUserRoleId)
+  scope: gptAccount
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
+    principalId: crewJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource crewJobTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(ledgerTable.id, crewJob.id, tableContributor)
+  scope: ledgerTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributor)
+    principalId: crewJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource crewJobSelfAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(crewJob.id, crewJob.id, contributorRoleId)
+  scope: crewJob
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: crewJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// The liveness Job's identity: Table access (it reads and resets
+// dispatch state) and Contributor on the work Job (it starts it).
+// No vault, no models, no GitHub — it never touches those.
+resource livenessJobTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(ledgerTable.id, livenessJob.id, tableContributor)
+  scope: ledgerTable
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributor)
+    principalId: livenessJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource livenessJobStartAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(crewJob.id, livenessJob.id, contributorRoleId)
+  scope: crewJob
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: livenessJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 resource deployTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployServicePrincipalId)) {
   name: guid(ledgerTable.id, deployServicePrincipalId, tableReader)
   scope: ledgerTable
@@ -602,6 +902,8 @@ resource deployTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' 
 
 output claudeEndpoint string = claudeAccount.properties.endpoint
 output containerAppName string = crewApp.name
+output crewJobName string = crewJob.name
+output livenessJobName string = livenessJob.name
 output ledgerStorageAccountName string = ledgerStorage.name
 output ledgerBlobUrl string = ledgerBlobUrl
 output ledgerTableUrl string = ledgerTableUrl

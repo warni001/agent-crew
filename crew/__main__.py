@@ -25,7 +25,12 @@ import signal
 import sys
 import time
 from datetime import datetime, timezone
+from uuid import uuid4
 
+from agent_framework import Content, Message
+
+from . import jobs
+from .clients import build_smoke_client
 from .config import CrewConfig
 from .credit import stop_reason
 from .feedback import (
@@ -44,8 +49,10 @@ from .feedback import (
     task_issue_runnable,
     task_text,
 )
+from .jobs import JobError
 from .ledger import Ledger, TableError, TableLedger, build_ledger, use_review_ledger
 from .orchestration import ReviewAttempt, TaskStalled, builder_tool_calls, format_run_summary, run_task
+from .receiver import build_dispatcher
 from .roles import build_roles, diagnose_stall
 from .spend import (
     TRACKER,
@@ -547,10 +554,19 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_argument("--retire-lesson", nargs=2, metavar=("ID", "REASON"),
                           help="retire a lesson by ID")
     commands.add_argument("--import-ledger", metavar="JSONL", help="import and verify a frozen JSONL export")
+    commands.add_argument("--smoke", action="store_true",
+                          help="one token unit of work, retries off; 200 or 429 is healthy")
+    commands.add_argument("--receiver", action="store_true",
+                          help="serve GitHub webhook deliveries until stopped")
+    commands.add_argument("--run-batch", action="store_true",
+                          help="claim the queued dispatch batch and run each task once")
+    commands.add_argument("--liveness", action="store_true",
+                          help="restart a batch whose execution died")
     args = parser.parse_args(argv)
     lesson_command = args.record_lesson or args.list_lessons or args.retire_lesson or args.import_ledger
-    if lesson_command and args.task is not None:
-        parser.error("ledger commands cannot be combined with a task")
+    operator_command = lesson_command or args.smoke or args.receiver or args.run_batch or args.liveness
+    if operator_command and args.task is not None:
+        parser.error("operator commands cannot be combined with a task")
     if args.task and _HEARTBEAT_PREFIX.match(args.task.lstrip()):
         print("Heartbeat directives require a crew-task issue; one-shot mode cannot watch.", file=sys.stderr)
         return 2
@@ -572,6 +588,38 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if lesson_command:
             return _manage_lessons(config, args)
+        if args.smoke:
+            assert_repo_allowed(config.repo)
+            ledger = build_ledger(config)
+            if not isinstance(ledger, TableLedger):
+                raise TableError("smoke requires CREW_LEDGER_TABLE_URL")
+            return _smoke(config, ledger)
+        if args.receiver:
+            # The receiver never calls a model, so it does not need
+            # the chat endpoint validate() requires.
+            assert_repo_allowed(config.repo)
+            from .receiver import serve
+
+            old_handler = signal.signal(signal.SIGTERM, _terminate)
+            try:
+                try:
+                    serve(config)
+                except _Terminate:
+                    log.info("SIGTERM: receiver stopping")
+                    return 0
+            except TableError as exc:
+                print(f"receiver error: {exc}", file=sys.stderr)
+                return 1
+            finally:
+                signal.signal(signal.SIGTERM, old_handler)
+            return 0
+        if args.liveness:
+            assert_repo_allowed(config.repo)
+            try:
+                return _run_liveness(config)
+            except TableError as exc:
+                print(f"liveness error: {exc}", file=sys.stderr)
+                return 1
         config.validate()
     except (ValueError, TableError) as exc:
         print(f"config error: {exc}", file=sys.stderr)
@@ -580,10 +628,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ledger = build_ledger(config)
         if not isinstance(ledger, TableLedger):
+            if args.run_batch:
+                return _run_batch(config, ledger)
             return _run_loop(config, ledger, args.task)
         old_handler = signal.signal(signal.SIGTERM, _terminate)
         try:
             ledger.start_writer()
+            if args.run_batch:
+                return _run_batch(config, ledger)
             return _run_loop(config, ledger, args.task)
         except _Terminate:
             log.info("SIGTERM: checkpointing accounted spend and draining Table writes")
@@ -609,19 +661,167 @@ def _terminate(*_):
     raise _Terminate()
 
 
-def _run_loop(config, ledger, task):
-    log = logging.getLogger("crew")
+def _init_spend(config, ledger) -> None:
+    """Seed the spend tracker from the ledger, as the loop does.
 
-    # Spend tracking starts here: seed from the manual offset (spend
-    # incurred before this guard existed), restore the total from the
-    # last `spend` ledger event, and write a `spend` event at every
-    # $5 crossed so a restart loses at most $5 of history.
+    Spend tracking starts here: seed from the manual offset (spend
+    incurred before this guard existed), restore the total from the
+    last `spend` ledger event, and write a `spend` event at every
+    $5 crossed so a restart loses at most $5 of history.
+    """
     reset_spend(config.budget_spent_usd, config.budget_limit_usd)
     TRACKER.on_milestone = lambda usd, snap: _record(
         ledger, "spend", usd=usd, by_model=snap["by_model"]
     )
     restore_spend(ledger.spend_entries())
-    log.info("tracked spend at startup: $%.2f", spent_usd())
+    logging.getLogger("crew").info("tracked spend at startup: $%.2f", spent_usd())
+
+
+def _smoke(config, ledger) -> int:
+    """One token unit of work, retries off: 200 or 429 is healthy.
+
+    A 429 is a response from a live endpoint enforcing quota, not a
+    broken revision. Anything else (401, 403, 404, 5xx, connection
+    error, timeout) fails the Job and the watch rolls back. On a
+    healthy verdict the smoke event is written (acknowledged) so the
+    watch can read it; a failed write fails the smoke call too. The
+    call bypasses spend tracking: it is deploy overhead, not crew
+    work, and must not trip the task or budget stops.
+    """
+    log = logging.getLogger("crew")
+    client = build_smoke_client(config.resolve_azure_openai_endpoint(), config.builder_model)
+    try:
+        response = asyncio.run(client.get_response(
+            [Message(role="user", contents=[Content.from_text("Reply with the single word OK.")])]
+        ))
+    except Exception as exc:  # noqa: BLE001 - the verdict is the status, not the type
+        if getattr(exc, "status_code", None) == 429 or "RateLimit" in type(exc).__name__:
+            verdict = "throttled"
+        else:
+            log.error("smoke: model call failed: %s", exc)
+            return 1
+    else:
+        if not response.messages or not response.text.strip():
+            log.error("smoke: model call returned no completion")
+            return 1
+        verdict = "ok"
+    try:
+        _record(ledger, "smoke", acknowledge=True,
+                revision=os.environ.get("CONTAINER_APP_REVISION"),
+                model=config.builder_model, verdict=verdict)
+    except TableError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a failed smoke event fails the smoke call
+        log.error("smoke: could not record the smoke event: %s", exc)
+        return 1
+    log.info("smoke: healthy (%s)", verdict)
+    return 0
+
+
+def _run_batch(config, ledger) -> int:
+    """Claim the queued dispatch batch and run each task once, then hand off.
+
+    Each claimed delivery runs the full task pipeline (branch, roles,
+    review, settle) and is completed only after its run settles. A
+    delivery whose issue is gone, or whose task text changed, is
+    completed as stale — the new text arrives as its own delivery.
+    A heartbeat delivery runs only when its watch released; while it
+    waits, the delivery stays pending for the watch or liveness to
+    re-queue. A Table failure aborts the batch without completing
+    anything further, so the liveness run recovers it.
+    """
+    log = logging.getLogger("crew")
+    _init_spend(config, ledger)
+    dispatcher = build_dispatcher(config)
+    token = dispatcher.token()
+    if token is None:
+        log.info("no batch to run: dispatcher idle")
+        return 0
+    execution = dispatcher.execution_name() or uuid4().hex
+    pending = len(list(dispatcher.store.pending()))
+    batch = dispatcher.claim(token, execution, max(1, pending))
+    if not batch:
+        log.info("no batch claimed")
+        return 0
+    try:
+        issues = {issue["number"]: issue for issue in list_task_issues(config.repo)}
+    except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
+        log.error("could not list task issues: %s", exc)
+        return 1
+    for delivery, number in batch:
+        issue = issues.get(number)
+        if issue is None:
+            dispatcher.complete(token, execution, delivery)
+            continue
+        task = issue["task"]
+        if _HEARTBEAT_PREFIX.match(task):
+            workflow_text, _checked = _heartbeat_task(config, ledger, issue)
+            if workflow_text is None:
+                # Waiting on a watch, or settled as stalled: complete
+                # only when the issue is no longer runnable (settled);
+                # a waiting watch leaves the delivery pending.
+                try:
+                    runnable = task_issue_runnable(config.repo, number, task)
+                except Exception:  # noqa: BLE001 - fail closed, leave it pending
+                    runnable = True
+                if not runnable:
+                    dispatcher.complete(token, execution, delivery)
+                continue
+            run_one_task(config, ledger, task, issue_number=number, workflow_text=workflow_text)
+            dispatcher.complete(token, execution, delivery)
+            continue
+        try:
+            runnable = task_issue_runnable(config.repo, number, task)
+        except Exception as exc:  # noqa: BLE001 - a failed recheck aborts the batch
+            log.error("could not recheck task #%s: %s", number, exc)
+            return 1
+        if not runnable:
+            dispatcher.complete(token, execution, delivery)
+            continue
+        run_one_task(config, ledger, task, issue_number=number)
+        dispatcher.complete(token, execution, delivery)
+    try:
+        dispatcher.finish(token, execution)
+    except JobError as exc:
+        # The batch ran; only the handoff to the next Job failed.
+        # The pending work stays queued for the liveness run.
+        log.error("could not start the next Job: %s", exc)
+        return 1
+    return 0
+
+
+def _run_liveness(config) -> int:
+    """Start a Job for a batch that needs one, if any.
+
+    The batch needs one when its execution died (reset to retry
+    first), when it is already in Phase retry after a failed start,
+    or when it sits in Phase starting with no confirmed execution.
+    A live execution is never disturbed, and elapsed time is never
+    evidence of death. Nothing stuck means nothing to do.
+    """
+    log = logging.getLogger("crew")
+    dispatcher = build_dispatcher(config)
+    try:
+        stuck = dispatcher.recover(lambda name: jobs.execution_status(config, name))
+    except JobError as exc:
+        log.error("liveness: could not check execution status: %s", exc)
+        return 1
+    if not stuck:
+        log.info("liveness: no stuck batch")
+        return 0
+    try:
+        jobs.start_job(config)
+    except JobError as exc:
+        log.error("liveness: could not start the Job: %s", exc)
+        return 1
+    log.info("liveness: restarted the stuck batch")
+    return 0
+
+
+def _run_loop(config, ledger, task):
+    log = logging.getLogger("crew")
+
+    _init_spend(config, ledger)
 
     # One-shot mode: an explicit task runs once and exits.
     if task:

@@ -1,10 +1,13 @@
 """Auto-rollback for deploys (scripts/rollback_watch.py).
 
-A bad crew change that passes tests ships via auto-deploy, and the loop
-is the thing that broke — so it cannot repair itself. The watch step
-after deploy must roll back to the last good revision when the new one
-crash-loops or goes silent, and fail loudly without rolling back when
-it cannot verify the signals at all.
+After the deploy job verifies the new revision is ready, the watch
+starts the smoke Job (crew --smoke) and waits for it to finish.
+Health is the Job, not a replica and not a loop heartbeat: the
+execution must Succeed AND a `smoke` ledger event must be in the
+Table timestamped at or after the new revision was created. A failed
+execution (or one that never finishes inside the watch window)
+rolls the revision back; a Job that cannot be started, or a ledger
+that cannot be read, fails loudly (exit 2) without rolling back.
 
 The script is loaded from its file (scripts/ is not a package); az
 and the Table read are faked through the runner and a fake table,
@@ -65,7 +68,8 @@ def test_has_heartbeat_counts_only_listed_events_after_since(rw):
     assert rw.has_heartbeat([_entry("task_started", _ts(6, 35, 17))], since)
     assert rw.has_heartbeat([_entry("task_finished", _ts(6, 35, 17))], since)
     assert rw.has_heartbeat([_entry("spend", _ts(6, 35, 17))], since)
-    assert not rw.has_heartbeat([_entry("task_started", _ts(6, 33, 0))], since)
+    assert rw.has_heartbeat([_entry("smoke", _ts(6, 35, 17))], since)
+    assert not rw.has_heartbeat([_entry("smoke", _ts(6, 33, 0))], since)
     fresh = _entry("heartbeat_poll", _ts(6, 35, 17)) | {"revision": "new"}
     stale = _entry("heartbeat_poll", _ts(6, 33, 0)) | {"revision": "new"}
     assert rw.has_heartbeat([fresh], since, "new")
@@ -75,80 +79,6 @@ def test_has_heartbeat_counts_only_listed_events_after_since(rw):
     assert not rw.has_heartbeat([_entry("task_stalled", _ts(6, 35, 17))], since)
     assert not rw.has_heartbeat([{"event": "task_started"}], since)
     assert not rw.has_heartbeat([], since)
-
-
-def test_replica_running_needs_a_running_replica(rw):
-    assert rw.replica_running(["Running"])
-    assert rw.replica_running(["Terminated", "Running"])
-    assert not rw.replica_running(["Failed"])
-    assert not rw.replica_running(["Terminated"])
-    assert not rw.replica_running([])
-
-
-@pytest.mark.parametrize(
-    "running,heartbeat,queued,expected",
-    [
-        (True, True, True, "healthy"),
-        (True, True, False, "healthy"),
-        (False, True, True, "crash-loop"),
-        (False, False, True, "crash-loop"),
-        (True, False, True, "silent"),
-        # Idle loop: running, no heartbeat, nothing queued — healthy,
-        # not silent. This is the Nov 21 e9fb0a4 rollback: the crew
-        # had no task (its only task was settled in the ledger), so
-        # no heartbeat, and the old watch rolled back a good deploy.
-        (True, False, False, "healthy"),
-    ],
-)
-def test_decide_matrix(rw, running, heartbeat, queued, expected):
-    assert rw.decide(running, heartbeat, queued) == expected
-
-
-def test_decide_defaults_to_queued(rw):
-    # Callers that do not pass queued keep the old strict behaviour.
-    assert rw.decide(True, False) == "silent"
-    assert rw.decide(True, True) == "healthy"
-
-
-def test_has_queued_task_default_task_unsettled(rw):
-    # Empty ledger, no Done issues: the default task is queued.
-    runner = FakeRunner()
-    assert rw.has_queued_task(runner, "warni001/agent-crew", [])
-
-
-def test_has_queued_task_idle_when_default_settled_and_no_open_tasks(rw):
-    # Default task covered by a Done issue, no open crew-task issues:
-    # nothing queued, an idle loop is healthy.
-    done = json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}])
-    runner = FakeRunner(done_issues_json=done)
-    assert not rw.has_queued_task(runner, "warni001/agent-crew", [])
-
-
-def test_has_queued_task_open_unsettled_issue_is_queued(rw):
-    done = json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}])
-    task = json.dumps([{
-        "number": 48, "title": "Merge the approved open PRs",
-        "body": "Several PRs are open.",
-    }])
-    runner = FakeRunner(done_issues_json=done, task_issues_json=task)
-    assert rw.has_queued_task(runner, "warni001/agent-crew", [])
-
-
-def test_has_queued_task_settled_issue_is_not_queued(rw):
-    # The issue's task text is in the ledger as stalled: settled,
-    # even though the issue is still open and crew-task labelled.
-    # Removing the label alone does not re-queue it; refining the
-    # issue (changing the task text) does.
-    done = json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}])
-    task = json.dumps([{
-        "number": 48, "title": "Merge the approved open PRs",
-        "body": "Several PRs are open.",
-    }])
-    task_text = "Merge the approved open PRs\n\nSeveral PRs are open."
-    ledger = _ledger({"event": "task_stalled", "task": task_text, "ts": "2026-11-21T17:39:08+00:00"})
-    runner = FakeRunner(done_issues_json=done, task_issues_json=task)
-    entries = [json.loads(line) for line in ledger.splitlines() if line.strip()]
-    assert not rw.has_queued_task(runner, "warni001/agent-crew", entries)
 
 
 # ---------------------------------------------------------------------------
@@ -170,29 +100,31 @@ class FakeClock:
 class FakeRunner:
     """Canned az responses; records every command. The revision show
     answers the created time as TSV and the Table URL as JSON, like
-    the real az. Also answers `gh issue list` for the queued-task
-    check: done issues and open crew-task issues, as JSON."""
+    the real az. `job start` answers the execution name as JSON;
+    each `job execution show` answers the next status in the
+    sequence (the last one repeats)."""
 
     def __init__(
         self,
-        replica_states: str = "Running",
+        execution_statuses: tuple[str, ...] = ("Running", "Succeeded"),
         ledger_text: str = "",
         created: str = "2026-11-20T06:34:02+00:00",
         table_url: str = "https://stexample.table.core.windows.net/CrewLedgerEvents",
+        table_url_by_revision: dict[str, str] | None = None,
         revision_image: str = "ghcr.io/warni001/agent-crew:sha-abcdef0",
         fail_on: tuple[str, ...] = (),
-        done_issues_json: str = "[]",
-        task_issues_json: str = "[]",
+        execution_name: str = "exec-1",
     ):
-        self.replica_states = replica_states
+        self.execution_statuses = execution_statuses
         self.ledger_text = ledger_text
         self.created = created
         self.table_url = table_url
+        self.table_url_by_revision = table_url_by_revision or {}
         self.revision_image = revision_image
         self.fail_on = fail_on
-        self.done_issues_json = done_issues_json
-        self.task_issues_json = task_issues_json
+        self.execution_name = execution_name
         self.commands: list[list[str]] = []
+        self._status_calls = 0
 
     def __call__(self, cmd: list[str]) -> str:
         self.commands.append(list(cmd))
@@ -200,18 +132,22 @@ class FakeRunner:
         for needle in self.fail_on:
             if needle in joined:
                 raise RuntimeError(f"fake az failure on {needle}")
+        if "job start" in joined:
+            return json.dumps({"name": self.execution_name}) + "\n"
+        if "job execution show" in joined:
+            status = self.execution_statuses[
+                min(self._status_calls, len(self.execution_statuses) - 1)
+            ]
+            self._status_calls += 1
+            return status + "\n"
         if "revision show" in joined:
             if "createdTime" in joined:
                 return self.created + "\n"
-            return json.dumps({"image": self.revision_image, "url": self.table_url}) + "\n"
-        if "replica list" in joined:
-            return self.replica_states + "\n"
+            revision = cmd[cmd.index("--revision") + 1]
+            url = self.table_url_by_revision.get(revision, self.table_url)
+            return json.dumps({"image": self.revision_image, "url": url}) + "\n"
         if "revision activate" in joined or "revision deactivate" in joined:
             return ""
-        if "issue list" in joined and "--search" in joined:
-            return self.done_issues_json
-        if "issue list" in joined and "--label" in joined:
-            return self.task_issues_json
         raise AssertionError(f"unexpected command: {joined}")
 
     def rollback_commands(self) -> list[list[str]]:
@@ -220,6 +156,9 @@ class FakeRunner:
             for c in self.commands
             if "revision activate" in " ".join(c) or "revision deactivate" in " ".join(c)
         ]
+
+    def job_start_commands(self) -> list[list[str]]:
+        return [c for c in self.commands if "job start" in " ".join(c)]
 
 
 def _ledger(*entries: dict) -> str:
@@ -261,40 +200,35 @@ def _watch(rw, runner, clock, table_factory=None, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-def test_watch_healthy_when_running_and_heartbeat(rw):
+def test_watch_healthy_when_smoke_job_succeeds_and_writes_event(rw):
     clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(ledger_text=_ledger(_entry("task_started", _ts(6, 35, 17))))
+    runner = FakeRunner(ledger_text=_ledger(_entry("smoke", _ts(6, 35, 17))))
+    assert _watch(rw, runner, clock) == rw.EXIT_HEALTHY
+    assert runner.rollback_commands() == []
+    assert len(runner.job_start_commands()) == 1
+    assert runner.job_start_commands()[0][-3:] == ["ca-agent-crew-job", "-o", "json"]
+    # The smoke event predating the revision does not count.
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(ledger_text=_ledger(_entry("smoke", _ts(6, 33, 0))))
+    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
+    assert runner.rollback_commands() == []
+
+
+def test_watch_running_execution_then_success_is_healthy(rw):
+    # Running on the first status poll, Succeeded on the second:
+    # the deploy stands, no rollback.
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(
+        execution_statuses=("Running", "Succeeded"),
+        ledger_text=_ledger(_entry("smoke", _ts(6, 35, 45))),
+    )
     assert _watch(rw, runner, clock) == rw.EXIT_HEALTHY
     assert runner.rollback_commands() == []
 
 
-@pytest.mark.parametrize(("fields", "healthy"), [
-    pytest.param({"revision": "ca-agent-crew--deploy-abcdef0"}, True, id="matching"),
-    pytest.param({"revision": "ca-agent-crew--deploy-1234567"}, False, id="other"),
-    pytest.param({}, False, id="missing"),
-])
-def test_watch_requires_matching_revision_for_heartbeat_poll(rw, fields, healthy):
-    clock = FakeClock(_ts(6, 35, 17))
-    runner = FakeRunner(
-        ledger_text=_ledger(_entry("heartbeat_poll", clock.now()) | fields),
-        done_issues_json=json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}]),
-        task_issues_json=json.dumps([{"number": 48, "title": "Follow up", "body": ""}]),
-    )
-    result = _watch(rw, runner, clock)
-    if healthy:
-        assert result == rw.EXIT_HEALTHY
-        assert runner.rollback_commands() == []
-    else:
-        assert result == rw.EXIT_ROLLED_BACK
-        assert [(c[3], c[-1]) for c in runner.rollback_commands()] == [
-            ("activate", "ca-agent-crew--deploy-1234567"),
-            ("deactivate", "ca-agent-crew--deploy-abcdef0"),
-        ]
-
-
-def test_watch_crash_loop_rolls_back(rw):
+def test_watch_failed_smoke_job_rolls_back(rw):
     clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(replica_states="Failed", ledger_text="")
+    runner = FakeRunner(execution_statuses=("Failed",))
     assert _watch(rw, runner, clock) == rw.EXIT_ROLLED_BACK
     rollback = runner.rollback_commands()
     assert [c[3] for c in rollback] == ["activate", "deactivate"]
@@ -303,56 +237,110 @@ def test_watch_crash_loop_rolls_back(rw):
     assert rollback[1][-1] == "ca-agent-crew--deploy-abcdef0"
 
 
-def test_watch_silent_rolls_back(rw):
+def test_watch_smoke_job_timeout_rolls_back(rw):
+    # The execution stays Running past the 60-second window: the new
+    # revision cannot prove Foundry works, roll back. The token-unit
+    # call should finish in a minute or two; 600 seconds in
+    # production is a generous budget for it.
     clock = FakeClock(_ts(6, 35, 0))
-    # Running replica, but the only ledger event predates the revision.
-    # The default task is unsettled, so work is queued: silence means
-    # the loop is not doing it, roll back.
     runner = FakeRunner(
-        replica_states="Running",
-        ledger_text=_ledger(_entry("task_started", _ts(6, 33, 0))),
+        execution_statuses=("Running",),
+        ledger_text=_ledger(_entry("smoke", _ts(6, 35, 17))),
     )
     assert _watch(rw, runner, clock) == rw.EXIT_ROLLED_BACK
     assert len(runner.rollback_commands()) == 2
 
 
-def test_watch_idle_with_no_queued_task_is_healthy(rw):
-    # Running replica, no heartbeat, but nothing is queued: the default
-    # task is covered by a Done issue and no crew-task issue is open.
-    # An idle loop is healthy, not silent — no rollback. This is the
-    # Nov 21 e9fb0a4 case, where the old watch rolled back a good
-    # deploy because the crew's only task was settled in the ledger.
+def test_watch_smoke_job_succeeds_without_event_cannot_verify(rw):
+    # The Job succeeded but wrote no smoke event: the write path (or
+    # the read) is broken. Unverifiable, not healthy — and not a
+    # rollback either, since the revision itself may be fine.
     clock = FakeClock(_ts(6, 35, 0))
-    done = json.dumps([{"title": "[crew] Done: " + rw.DEFAULT_TASK}])
+    runner = FakeRunner(execution_statuses=("Succeeded",), ledger_text="")
+    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
+    assert runner.rollback_commands() == []
+
+
+def test_watch_cannot_start_smoke_job_cannot_verify(rw):
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(fail_on=("job start",))
+    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
+    assert runner.rollback_commands() == []
+    # The start was attempted once and failed; nothing else ran.
+    assert len(runner.job_start_commands()) == 1
+
+
+def test_watch_unreadable_ledger_fails_loud_without_rollback(rw):
+    # The Table cannot be read (no Table Data Reader yet): the smoke
+    # event is unverifiable. Rolling back on that signal would revert
+    # healthy deploys, so the watch fails loudly (exit 2) and touches
+    # nothing.
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner()
+
+    def _unreadable(url):
+        raise RuntimeError("fake Table read failure")
+
+    assert _watch(rw, runner, clock, table_factory=_unreadable) == rw.EXIT_CANNOT_VERIFY
+    assert runner.rollback_commands() == []
+
+
+def test_watch_revision_without_table_ledger_cannot_verify(rw):
+    # The new revision runs the placeholder image, so it has no Table
+    # ledger: the watch cannot verify it (exit 2), no rollback. A
+    # Table ledger is mandatory, and a missing one is a failure, not
+    # an empty history.
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(revision_image="containerapps-helloworld")
+    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
+    assert runner.rollback_commands() == []
+
+
+def test_watch_previous_revision_on_another_table_cannot_roll_back(rw):
+    # The previous revision does not use the same Table ledger, so
+    # the rollback target is not the last good state of this ledger:
+    # fail loudly instead of guessing.
+    clock = FakeClock(_ts(6, 35, 0))
     runner = FakeRunner(
-        replica_states="Running",
-        ledger_text="",
-        done_issues_json=done,
-        task_issues_json="[]",
+        execution_statuses=("Failed",),
+        table_url_by_revision={
+            "ca-agent-crew--deploy-1234567": "https://stother.table.core.windows.net/CrewLedgerEvents",
+        },
     )
-    assert _watch(rw, runner, clock) == rw.EXIT_HEALTHY
+    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
     assert runner.rollback_commands() == []
 
 
-def test_watch_late_heartbeat_recovers(rw):
-    # Silent on the first polls, then a heartbeat appears before the
-    # window ends: the deploy stands, no rollback.
+def test_watch_no_previous_revision_cannot_roll_back(rw):
     clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(replica_states="Running")
+    runner = FakeRunner(execution_statuses=("Failed",), ledger_text="")
+    assert rw.watch(
+        "rg-agent-crew", "ca-agent-crew",
+        "ca-agent-crew--deploy-abcdef0", "",
+        watch_seconds=60, poll_seconds=30,
+        runner=runner, sleep=clock.sleep, now=clock.now,
+    ) == rw.EXIT_CANNOT_VERIFY
+    assert runner.commands == []
 
-    class LateTable(FakeTable):
-        def __init__(self):
-            super().__init__("")
-            self.calls = 0
 
-        def entries(self):
-            self.calls += 1
-            if self.calls >= 2:
-                return [_entry("spend", _ts(6, 35, 45))]
-            return []
+def test_watch_previous_equals_new_cannot_roll_back(rw):
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(execution_statuses=("Failed",), ledger_text="")
+    assert rw.watch(
+        "rg-agent-crew", "ca-agent-crew",
+        "ca-agent-crew--deploy-abcdef0", "ca-agent-crew--deploy-abcdef0",
+        watch_seconds=60, poll_seconds=30,
+        runner=runner, sleep=clock.sleep, now=clock.now,
+    ) == rw.EXIT_CANNOT_VERIFY
+    assert runner.commands == []
 
-    assert _watch(rw, runner, clock, table_factory=lambda url: LateTable()) == rw.EXIT_HEALTHY
-    assert runner.rollback_commands() == []
+
+def test_watch_rollback_failure_still_exits_rolled_back(rw):
+    clock = FakeClock(_ts(6, 35, 0))
+    runner = FakeRunner(
+        execution_statuses=("Failed",), ledger_text="", fail_on=("revision activate",)
+    )
+    assert _watch(rw, runner, clock) == rw.EXIT_ROLLED_BACK
 
 
 def test_open_table_malformed_url_raises(rw):
@@ -398,66 +386,6 @@ def test_open_table_probe_failure_raises(rw, monkeypatch):
     monkeypatch.setattr(crew.ledger, "TableLedger", _boom)
     with pytest.raises(RuntimeError, match="fake Table probe failure"):
         rw.open_table("https://stexample.table.core.windows.net/CrewLedgerEvents")
-
-
-def test_watch_revision_without_table_ledger_cannot_verify(rw):
-    # The new revision runs the placeholder image, so it has no Table
-    # ledger: the watch cannot verify it (exit 2), no rollback. The
-    # old blob behaviour (a missing blob means an empty ledger, and
-    # an idle loop is healthy) does not carry over — a Table ledger
-    # is mandatory, and a missing one is a failure, not an empty
-    # history.
-    clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(revision_image="containerapps-helloworld")
-    assert _watch(rw, runner, clock) == rw.EXIT_CANNOT_VERIFY
-    assert runner.rollback_commands() == []
-
-
-def test_watch_unreadable_ledger_fails_loud_without_rollback(rw):
-    # The Table cannot be read (no Table Data Reader yet): the
-    # heartbeat is unverifiable. Rolling back on that signal would
-    # revert healthy deploys, so the watch fails loudly (exit 2) and
-    # touches nothing.
-    clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner()
-
-    def _unreadable(url):
-        raise RuntimeError("fake Table read failure")
-
-    assert _watch(rw, runner, clock, table_factory=_unreadable) == rw.EXIT_CANNOT_VERIFY
-    assert runner.rollback_commands() == []
-
-
-def test_watch_no_previous_revision_cannot_roll_back(rw):
-    clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(replica_states="Failed", ledger_text="")
-    assert rw.watch(
-        "rg-agent-crew", "ca-agent-crew",
-        "ca-agent-crew--deploy-abcdef0", "",
-        watch_seconds=60, poll_seconds=30,
-        runner=runner, sleep=clock.sleep, now=clock.now,
-    ) == rw.EXIT_CANNOT_VERIFY
-    assert runner.commands == []
-
-
-def test_watch_previous_equals_new_cannot_roll_back(rw):
-    clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(replica_states="Failed", ledger_text="")
-    assert rw.watch(
-        "rg-agent-crew", "ca-agent-crew",
-        "ca-agent-crew--deploy-abcdef0", "ca-agent-crew--deploy-abcdef0",
-        watch_seconds=60, poll_seconds=30,
-        runner=runner, sleep=clock.sleep, now=clock.now,
-    ) == rw.EXIT_CANNOT_VERIFY
-    assert runner.commands == []
-
-
-def test_watch_rollback_failure_still_exits_rolled_back(rw):
-    clock = FakeClock(_ts(6, 35, 0))
-    runner = FakeRunner(
-        replica_states="Failed", ledger_text="", fail_on=("revision activate",)
-    )
-    assert _watch(rw, runner, clock) == rw.EXIT_ROLLED_BACK
 
 
 # ---------------------------------------------------------------------------
@@ -508,3 +436,21 @@ def test_bicep_declares_ledger_table_and_grants():
     assert "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3" in bicep
     assert "76199698-9eea-4c19-bc75-cec21354c6b6" in bicep
     assert "CREW_LEDGER_TABLE_URL" in bicep
+
+
+def test_bicep_declares_the_jobs_and_the_receiver():
+    # The event-driven trigger (#213): the app is a receiver at 0
+    # replicas with ingress on, and two Jobs share its image — the
+    # manual work Job (crew --run-batch) and the scheduled liveness
+    # Job (crew --liveness). The watch starts the work Job as the
+    # deploy smoke test, so its name is the watch's default.
+    bicep = (ROOT / "infra" / "main.bicep").read_text()
+    assert "Microsoft.App/jobs@2024-03-01" in bicep
+    assert "crewJobName" in bicep
+    assert "livenessJobName" in bicep
+    assert "'--run-batch'" in bicep
+    assert "'--liveness'" in bicep
+    assert "minReplicas: 0" in bicep
+    assert "external: true" in bicep
+    assert "CREW_WEBHOOK_SECRET" in bicep
+    assert "github-webhook-secret" in bicep

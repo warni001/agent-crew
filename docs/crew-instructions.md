@@ -56,7 +56,9 @@ without sign-off.
   the final comment and close the issue. No new issue is opened.
   DEFAULT_TASK has no issue to close, so its done note lives as a
   comment on #1 with the stable `<!-- crew-done: default-task -->`
-  marker, checked once per poll. The ledger is an audit trail, not
+  marker. The loop checks it before queueing the self-build; the
+  batch never queues it at all — #1 carries no `crew-task` label,
+  so no delivery can admit it. The ledger is an audit trail, not
   the work: never ask it whether work is done.
 - The repo (GitHub issues) is the source of truth and the feedback
   channel. New questions surface there; the crew never waits on a
@@ -374,13 +376,15 @@ issue. The next project after v1 is the ResumeBot multi-tenant
 platform (a separate private repo) — it arrives through an issue
 when v1 is ready.
 
-Tasks arrive as GitHub issues labelled `crew-task` in this repo; the
-crew waits 60 seconds between polls (`CREW_POLL_SECONDS` overrides
-the interval). Set `CREW_MAX_TASKS_PER_POLL` to a positive integer
-(default `1`) to cap how many tasks start per poll. Tasks run sequentially,
-oldest eligible issue first after the initial self-build. Failed attempts
-count toward the cap and are not retried automatically. Excess tasks
-stay queued. This cap does not affect an explicit local task argument.
+Tasks arrive as GitHub issues labelled `crew-task` in this repo; a
+signed `issues` delivery (opened, edited, labelled) starts a one-shot
+Job that claims every pending delivery and works the tasks
+sequentially, oldest eligible issue first. There is no poller and no
+per-batch cap: each attempt is still bounded by the per-task limits
+($3 and 59 minutes by default), a failed attempt is not retried
+automatically, and its delivery stays pending for the next delivery
+or the scheduled liveness run. An explicit local task argument runs
+one task directly, outside the batch, under the same per-task limits.
 
 A normal run opens a draft PR and watches CI and mergeability on the
 verified pushed commit before review. Empty or pending checks and unknown
@@ -416,11 +420,48 @@ a required check if it must block shipping.
 When the reviewer formally requests changes on an issue task's PR,
 the crew records `task_rework` and prepends `Re-queue notes` to the
 original issue. The issue stays open (or is reopened), keeps `crew-task`,
-and loses `stalled` if present. A later poll picks it up and the builder
+and loses `stalled` if present. A later delivery picks it up and the builder
 fixes the same PR on the same task branch. A prior formal rejection for
 that PR and source issue authorizes shipping the rework after a fresh
 approval of the verified head. Re-queue notes alone never authorize
 shipping. One-shot runs have no source issue to re-queue.
+
+### Webhook migration status (#213)
+
+The event-driven trigger is wired: the app runs `python -m crew
+--receiver` at 0 replicas with ingress on, and a signed GitHub
+`issues` delivery admitted by the receiver starts a one-shot
+Container Apps Job (`python -m crew --run-batch`) that works the
+batch and exits. There is no poller. `--liveness` (scheduled) restarts
+a batch whose execution died, and `python -m crew --smoke` makes one
+token unit of work — a single small model call, retries off — and
+writes a `smoke` ledger event when the call comes back 200, or 429
+(a live endpoint enforcing quota, not a broken revision). The deploy
+watch starts the smoke Job directly and reads its completion, so a
+deploy is proven by a model call, not by a replica staying up.
+
+Cutover is two human steps after the bicep lands (deploy.sh as
+Katie): create the vault secret `github-webhook-secret`, then
+register the GitHub webhook on the repo pointing at the app's FQDN
+with that same secret, `issues` events only. Until the webhook is
+registered, no delivery arrives and nothing runs — the receiver
+sitting at 0 replicas is idle, not broken.
+
+GitHub does not automatically redeliver a failed webhook delivery:
+if the receiver is down or takes longer than 10 seconds to respond,
+GitHub records the delivery as a failure and stops. A failed
+delivery can be redelivered by hand from the delivery history (past
+3 days) or by a scheduled script that lists failed deliveries and
+redelivers them — there is no automatic retry. So the receiver
+answers 202 on admission, not on a confirmed Job start: the
+delivery row is written first, the Job start runs after, and a
+failed start leaves the owner in Phase retry for the liveness run
+to pick up. The liveness run also starts a Job for a batch sitting
+in Phase starting with no confirmed execution — the start never
+completed — and a duplicate Job start is harmless, because only
+one execution can claim a token. Before cutover, verify acceptance
+within GitHub's 10-second window from a cold receiver, not just
+from the handler entry point.
 
 ### Heartbeat tasks
 
@@ -442,8 +483,8 @@ The first successful read is the baseline. A later successful read must
 show a change before the deadline; failed reads do not release the task.
 The ledger keeps the baseline and first observed change across restarts and
 review rework. Waiting uses no model credits, attempt time, or start slot.
-The loop checks eligible watches on each poll, including when the batch is
-full. A change makes the issue eligible at that check; it does not preempt an
+The batch checks each heartbeat watch when it works that delivery.
+A change makes the issue eligible at that check; it does not preempt an
 active sequential attempt or bypass normal review or shipping gates.
 
 If the deadline passes without a verified change, the crew reports
@@ -451,9 +492,8 @@ If the deadline passes without a verified change, the crew reports
 an attempt. Invalid directives stall with usage help; one-shot runs reject
 them. To rearm, file a new issue or change the directive (for example, use a
 new deadline), reopen the issue, and remove `stalled`. Editing only the task
-text or body does not rearm it. Polling can miss changes that revert between
-successful reads. A poll that services watches records a liveness event for
-the deploy rollback watch without recording a task start or spend.
+text or body does not rearm it. A check can miss changes that revert between
+successful reads.
 
 ### Blocked tasks
 

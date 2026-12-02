@@ -82,6 +82,24 @@ class CrewConfig:
     ledger_path: str = "crew-ledger.jsonl"
     # Full Table URL; mandatory in Container Apps.
     ledger_table_url: str = ""
+    # GitHub webhook HMAC secret (env CREW_WEBHOOK_SECRET). Set at
+    # runtime from the vault, like GITHUB_TOKEN; the receiver refuses
+    # every delivery without it. Only the receiver mode needs it.
+    webhook_secret: str = ""
+    # Container Apps Job the receiver starts per admitted delivery
+    # (env CREW_JOB_NAME). The bicep names the Job this; override
+    # only if the Job was renamed there.
+    job_name: str = "ca-agent-crew-job"
+    # Azure placement of that Job (env CREW_AZURE_SUBSCRIPTION_ID,
+    # CREW_AZURE_RESOURCE_GROUP). Bicep sets both from its own
+    # subscription() and resourceGroup(); the Job runner needs them
+    # to build the ARM start URL. Only the receiver and batch modes
+    # need them.
+    azure_subscription_id: str = ""
+    azure_resource_group: str = ""
+    # Port the receiver listens on (env CREW_RECEIVER_PORT). Bicep
+    # sets ingress targetPort 80, so 80 is the default.
+    receiver_port: int = 80
     # Round cap for one Magentic run. Unused under sequential
     # orchestration (there are no rounds, only one pass per agent);
     # retained so CREW_MAX_ROUNDS stays a valid knob if a loop-back
@@ -117,6 +135,10 @@ class CrewConfig:
             max_tasks_per_poll = int(env.get("CREW_MAX_TASKS_PER_POLL", str(cls.max_tasks_per_poll)))
         except ValueError as exc:
             raise ConfigError("CREW_MAX_TASKS_PER_POLL must be a positive integer") from exc
+        try:
+            receiver_port = int(env.get("CREW_RECEIVER_PORT", str(cls.receiver_port)))
+        except ValueError as exc:
+            raise ConfigError("CREW_RECEIVER_PORT must be an integer") from exc
         return cls(
             max_tasks_per_poll=max_tasks_per_poll,
             repo=env.get("CREW_REPO", ALLOWED_REPO),
@@ -124,6 +146,11 @@ class CrewConfig:
             azure_openai_endpoint=env.get("AZURE_OPENAI_ENDPOINT", ""),
             key_vault_url=env.get("KEY_VAULT_URL", ""),
             github_token=env.get("GITHUB_TOKEN", ""),
+            webhook_secret=env.get("CREW_WEBHOOK_SECRET", ""),
+            job_name=env.get("CREW_JOB_NAME", cls.job_name),
+            azure_subscription_id=env.get("CREW_AZURE_SUBSCRIPTION_ID", ""),
+            azure_resource_group=env.get("CREW_AZURE_RESOURCE_GROUP", ""),
+            receiver_port=receiver_port,
             planner_model=env.get("CREW_MODEL_PLANNER", "gpt-6-2-sol"),
             reviewer_model=env.get("CREW_MODEL_REVIEWER", "gpt-6-2-sol"),
             builder_model=env.get("CREW_MODEL_BUILDER", "gpt-6-2-sol"),

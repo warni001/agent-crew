@@ -170,23 +170,31 @@ def _decode(entity):
     return json.loads("".join(entity[k] for k in sorted(entity) if k.startswith("Payload")))
 
 
+def table_client(url):
+    """A TableClient for a ledger URL, with the same credential
+    selection as TableLedger: the app's managed identity in Container
+    Apps, DefaultAzureCredential elsewhere. Shared by the ledger and
+    the webhook dispatch store so the construction lives once."""
+    from azure.data.tables import TableClient
+    from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9]+\.table\.core\.windows\.net", parsed.netloc)
+            or not re.fullmatch(r"/[A-Za-z][A-Za-z0-9]{2,62}", parsed.path)
+            or parsed.query or parsed.fragment):
+        raise ValueError("expected an HTTPS Azure Storage Table URL without credentials")
+    credential_type = ManagedIdentityCredential if os.environ.get("CONTAINER_APP_NAME") else DefaultAzureCredential
+    return TableClient(f"https://{parsed.netloc}", parsed.path[1:],
+                       credential=credential_type(**_IO), **_IO)
+
+
 class TableLedger(Ledger):
     """One durable table; indexed reads and a single FIFO runtime writer."""
 
     def __init__(self, url, *, client=None):
         try:
-            parsed = urlsplit(url)
-            if (parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9]+\.table\.core\.windows\.net", parsed.netloc)
-                    or not re.fullmatch(r"/[A-Za-z][A-Za-z0-9]{2,62}", parsed.path)
-                    or parsed.query or parsed.fragment):
-                raise ValueError("expected an HTTPS Azure Storage Table URL without credentials")
             if client is None:
-                from azure.data.tables import TableClient
-                from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
-
-                credential_type = ManagedIdentityCredential if os.environ.get("CONTAINER_APP_NAME") else DefaultAzureCredential
-                client = TableClient(f"https://{parsed.netloc}", parsed.path[1:],
-                                     credential=credential_type(**_IO), **_IO)
+                client = table_client(url)
             self._client = client
             next(iter(client.list_entities(results_per_page=1, select=["RowKey"], **_IO)), None)
         except Exception as exc:

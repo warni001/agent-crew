@@ -15,5 +15,10 @@ agent-framework-tools==1.0.0b261112
 agent-framework-openai==1.18.2
 # Direct import in crew/clients.py (DefaultAzureCredential).
 azure-identity==1.27.0
+# Direct import in crew/clients.py (AsyncAzureOpenAI for the
+# retries-off smoke call). Version is the installed, verified one;
+# agent-framework-openai requires openai>=2.25.0,<4, so this pin
+# stays inside its range.
+openai==3.55.1
 # Durable run ledger in Azure Table Storage.
 azure-data-tables==12.5.0
