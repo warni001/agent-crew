@@ -51,6 +51,11 @@ Planner, Builder, Reviewer, Merger. Read this file first, then
   not attempt a direct GHCR push with your token — your token stays
   Actions read-only. Full flow in `docs/crew-instructions.md` and
   the README.
+- **`gh run list --commit` is broken:** it returns empty even when a
+  run exists for that exact commit (verified Dec 2, 2026 for ecf1399:
+  CI run 46931327837 passed, `--commit` matched nothing, full or short
+  SHA). Never filter runs by `--commit`; list recent runs and select by
+  `headSha` in jq instead.
 - **Stop rules:** stop work at 95% of `CREW_BUDGET_LIMIT_USD` or at
   `CREW_DEADLINE`, whichever comes first. See `CrewConfig` in
   `crew/config.py` for the defaults. Per-task limits stop only the
