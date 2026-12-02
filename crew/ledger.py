@@ -225,7 +225,17 @@ class TableLedger(Ledger):
             raise TableError(f"Table read failed: {exc}") from exc
 
     def entries(self):
-        return [_decode(entity) for entity in sorted(self._query(), key=lambda e: e["RowKey"], reverse=True)]
+        # The table is shared with the webhook dispatch store, whose
+        # rows carry no Payload keys (Dec 2: 13 dispatch rows broke
+        # every deploy watch — _decode does json.loads("") on them).
+        # A ledger event always has at least Payload00 (_serialize),
+        # so a row without one is not a ledger event: skip it
+        # instead of crashing the whole read.
+        return [
+            _decode(entity)
+            for entity in sorted(self._query(), key=lambda e: e["RowKey"], reverse=True)
+            if any(key.startswith("Payload") for key in entity)
+        ]
 
     def _newest(self, partition):
         # Azure Storage returns a partition in ascending RowKey order.
