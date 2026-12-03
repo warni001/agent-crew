@@ -11,13 +11,10 @@ Prices are $ per 1M tokens, as billed on this subscription:
   gpt-5.4-mini (Data Zone Standard): $0.83 input, $0.09 cached input,
   $4.95 output
   gpt-6.2-sol (Global Standard): $2.00 input, $0.10 cached input,
-  $10.00 output (OpenAI pricing page, Nov 17, 2026; verified live
-  Nov 27 — Sol deployment provisioned on this sub, 1M TPM pool)
-Cached tokens are a subset of input tokens, so they are priced at the
-cached rate and the rest of the input at the full rate. Reasoning
+  $2.50 30-minute cache writes, $10.00 output
+Cache reads and writes are subsets of input tokens. Writes use the
+regular input rate for models without a separate write rate. Reasoning
 tokens are a subset of output tokens — they are NOT added twice.
-Cache-write tokens have no separate price here and are counted as
-regular input.
 
 The tracker is deliberately small and dependency-free: it reads plain
 mappings (the framework's UsageDetails is a dict), so it needs no
@@ -52,7 +49,9 @@ log = logging.getLogger(__name__)
 # map here.
 _PRICES_USD_PER_MILLION: dict[str, dict[str, float]] = {
     "gpt-5-4-mini": {"input": 0.83, "cached_input": 0.09, "output": 4.95},
-    "gpt-6-2-sol": {"input": 2.0, "cached_input": 0.10, "output": 10.0},
+    "gpt-6-2-sol": {
+        "input": 2.0, "cached_input": 0.10, "cache_write_input": 2.50, "output": 10.0,
+    },
 }
 _ALIASES = {
     "gpt-5.4-mini": "gpt-5-4-mini",
@@ -146,8 +145,9 @@ def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
     """Dollars for one response's reported usage. None usage costs $0.
 
     usage keys (framework UsageDetails): input_token_count,
-    cache_read_input_token_count, output_token_count. Missing keys
-    count as zero; cached tokens are capped at the input total.
+    cache_read_input_token_count, cache_creation_input_token_count,
+    output_token_count. Missing counts are zero; reads are capped at
+    total input, and writes at the input remaining after reads.
     """
     if not usage:
         return 0.0
@@ -155,10 +155,15 @@ def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
     total_in = int(usage.get("input_token_count") or 0)
     cached = int(usage.get("cache_read_input_token_count") or 0)
     cached = min(max(cached, 0), total_in)
+    uncached = total_in - cached
+    # shortcut: use reported writes only; reconcile with Azure billing if usage omits them.
+    cache_writes = int(usage.get("cache_creation_input_token_count") or 0)
+    cache_writes = min(max(cache_writes, 0), uncached)
     output = int(usage.get("output_token_count") or 0)
     return (
-        (total_in - cached) * prices["input"]
+        (uncached - cache_writes) * prices["input"]
         + cached * prices["cached_input"]
+        + cache_writes * prices.get("cache_write_input", prices["input"])
         + output * prices["output"]
     ) / 1_000_000
 
