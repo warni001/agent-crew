@@ -90,7 +90,7 @@ local fallback.
    and Pull Requests write; do not grant Workflows permission. Protect `main`
    with required reviews and CI and do not let the App bypass those rules. An
    installation token is repo-scoped, not branch-scoped.
-2. Store the App's PEM in Key Vault as `CrewGitHubAppPrivateKey` and export
+2. Store the App's PEM in Key Vault as `agent-crew-gh-private-app-key` and export
    `CREW_GITHUB_APP_ID` and `CREW_GITHUB_APP_INSTALLATION_ID` before applying
    `infra/main.bicep` as the Azure operator. The batch alone receives the
    signing key in its environment. The sandbox has no identity, secrets,

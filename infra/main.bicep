@@ -628,8 +628,8 @@ resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
         }
         ... (configureSandbox ? [
           {
-            name: 'githubappkey'
-            keyVaultUrl: '${vault.properties.vaultUri}secrets/CrewGitHubAppPrivateKey'
+            name: 'agent-crew-gh-private-app-key'
+            keyVaultUrl: '${vault.properties.vaultUri}secrets/agent-crew-gh-private-app-key'
             identity: 'system'
           }
         ] : [])
@@ -688,7 +688,7 @@ resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
               { name: 'CREW_SANDBOX_MAILBOX_URL', value: '${mailboxStorage.properties.primaryEndpoints.blob}${mailboxName}' }
               { name: 'CREW_GITHUB_APP_ID', value: githubAppId }
               { name: 'CREW_GITHUB_APP_INSTALLATION_ID', value: githubAppInstallationId }
-              { name: 'CREW_GITHUB_APP_PRIVATE_KEY', secretRef: 'githubappkey' }
+              { name: 'CREW_GITHUB_APP_PRIVATE_KEY', secretRef: 'agent-crew-gh-private-app-key' }
             ] : [])
             {
               name: 'CREW_JOB_NAME'
