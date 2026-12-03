@@ -144,8 +144,11 @@ async def open_sandbox(config, branch):
                     or not re.fullmatch(r'[a-z][a-z0-9-]*', config.sandbox_job_name)
                     or config.sandbox_job_name == config.job_name
                     or not re.fullmatch(r'[1-9][0-9]*', config.github_app_id)
-                    or not re.fullmatch(r'[1-9][0-9]*', config.github_app_installation_id)):
-                raise ValueError('missing or invalid sandbox settings')
+                    or not re.fullmatch(r'[1-9][0-9]*', config.github_app_installation_id)
+                    or not os.environ.get('CREW_GITHUB_APP_PRIVATE_KEY', '').strip()
+                    or not config.azure_subscription_id.strip()
+                    or not config.azure_resource_group.strip()):
+                raise SandboxUnavailable('missing or invalid sandbox settings')
             url = urlsplit(config.sandbox_mailbox_url)
             if url.scheme != 'https' or not url.hostname or url.query or url.fragment or url.netloc != url.hostname:
                 raise ValueError('invalid mailbox URL')

@@ -70,7 +70,7 @@ def start_job(config, *, template=None) -> str:
 
 def stop_execution(config, execution: str) -> None:
     """Stop only the named execution, never the whole Job."""
-    _request(_job_url(config, f"/stop/{execution}"), method="POST")
+    _request(_job_url(config, f"/executions/{execution}/stop"), method="POST")
 
 
 def execution_status(config, execution: str) -> str:

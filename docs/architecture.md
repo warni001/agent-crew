@@ -102,14 +102,28 @@ local fallback.
    mailbox on exit. Failed cleanup is bounded by credential expiry and the
    one-hour Job timeout; remove orphaned mailbox objects as an operator.
 
-Before marking #248 complete, run a deployed build with a credential-absence
-probe. Record the execution name and only present/absent results for the crew
-PAT, reviewer token, App signing key, ledger settings, and a harmless marker
-file placed in the batch checkout. Confirm the worker is non-root and starts
-with a fresh checkout. Then ship a routine task and record the execution name,
-PR, and merged SHA. Verify retries and repair retain the same execution, and
-confirm a no-edit ship starts none. Never dump the environment, ARM override,
-Git config, or mailbox contents in acceptance output.
+**Pre-merge gate for PR #249:** Keep auto-merge off until you've applied the
+candidate Bicep with both App IDs and the Key Vault PEM in place, retaining the
+currently deployed SHA image in production, and completed the canary checks
+below. The main-push workflow updates images but does not apply Bicep. If you
+skip this gate, edit issues can be closed as `sandbox_unavailable` on an
+unconfigured deployment.
+
+Before merging, deploy the candidate SHA image in an isolated canary with
+equivalent Job and mailbox grants:
+
+- From inside a real builder run, check for the crew PAT, reviewer token, App
+  signing key, ledger credentials and settings, and a harmless marker file you
+  placed in the batch checkout. Record only present/absent for each probe and
+  require all to be absent.
+- Confirm the worker is non-root, starts with a fresh checkout, and stops on
+  cleanup rather than reaching its Job timeout. Verify retries and repair reuse
+  the same execution.
+- Ship a routine task and record the execution name, PR, and merged SHA.
+  Confirm that no-edit shipping starts no sandbox.
+
+Never dump the environment, ARM override, Git config, or mailbox contents in
+acceptance output. The deploy smoke Job does not verify builder isolation.
 
 Container Apps Jobs do not expose capability-drop or custom seccomp controls.
 The boundary relies on the non-root container, no shared mounts or managed

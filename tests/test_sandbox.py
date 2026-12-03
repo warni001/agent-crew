@@ -31,6 +31,47 @@ def test_builder_read_cannot_open_parent_ledger(monkeypatch, tmp_path):
         asyncio.run(invoke())
 
 
+@pytest.mark.parametrize('missing', ['sandbox_settings', 'signing_key',
+                                     'azure_subscription_id', 'azure_resource_group'])
+def test_missing_sandbox_configuration_stalls_before_service_calls(monkeypatch, missing):
+    settings = dict(azure_subscription_id='sub-1', azure_resource_group='rg-agent-crew')
+    if missing != 'sandbox_settings':
+        settings.update(sandbox_job_name='ca-agent-crew-sandbox',
+                        sandbox_mailbox_url='https://example.blob.core.windows.net/sandbox',
+                        github_app_id='123', github_app_installation_id='456')
+    settings.pop(missing, None)
+    if missing in {'sandbox_settings', 'signing_key'}:
+        monkeypatch.delenv('CREW_GITHUB_APP_PRIVATE_KEY', raising=False)
+    else:
+        monkeypatch.setenv('CREW_GITHUB_APP_PRIVATE_KEY', 'fake signing key')
+    config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z', **settings)
+
+    class Roles(dict):
+        open_builder = staticmethod(sandbox.open_sandbox)
+
+    builder = Mock(run=AsyncMock())
+    roles = Roles(planner=FakeAgent([_text_response('plan')]), builder=builder)
+    monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
+    monkeypatch.setattr(sandbox.Path, 'read_text', Mock(return_value='a' * 40))
+    monkeypatch.setattr(tools, '_run', Mock(return_value='b' * 40))
+    credential = Mock()
+    blob_service = Mock()
+    mint = Mock()
+    start = Mock()
+    monkeypatch.setattr(sandbox, 'DefaultAzureCredential', credential)
+    monkeypatch.setattr(sandbox, 'BlobServiceClient', blob_service)
+    monkeypatch.setattr(sandbox, 'github_token', mint)
+    monkeypatch.setattr(sandbox.jobs, 'start_job', start)
+    monkeypatch.setattr(sandbox.httpx, 'delete', revoke := Mock())
+
+    with pytest.raises(flow.TaskStalled, match='missing or invalid sandbox settings') as stalled:
+        asyncio.run(flow.run_task(roles, 'Make a change', config,
+                                  review=flow.ReviewAttempt('crew/task-7')))
+    assert stalled.value.reason == 'sandbox_unavailable'
+    for call in (builder.run, credential, blob_service, mint, start, revoke):
+        call.assert_not_called()
+
+
 @pytest.mark.parametrize('mode', ['repair', 'broken', 'no-edit'])
 def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     from crew.ledger import Ledger
