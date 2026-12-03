@@ -758,7 +758,7 @@ async def run_task(
     title = review.original_title
     if title is None:
         title = task.partition("\n")[0]
-    existing = re.fullmatch(r"\[ship\] (?i:merge|ship) PR #([1-9][0-9]*)", title)
+    existing = re.fullmatch(r"\[ship\] (?i:merge|ship|rebase and merge) PR #([1-9][0-9]*)", title)
     review.shipping = not title.startswith("[prepare] ")
     review.outputs = outputs
     if existing is not None:
