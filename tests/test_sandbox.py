@@ -1,0 +1,136 @@
+"""Builder tools must fail closed outside an active sandbox."""
+import asyncio
+import inspect
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from crew import orchestration as flow, sandbox, sandbox_worker, tools
+from test_sequential import FakeAgent, _text_response, _tool_response
+
+from crew.config import CrewConfig
+from crew.roles import build_roles
+
+
+def test_builder_read_cannot_open_parent_ledger(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'crew-ledger.jsonl').write_text('fake parent ledger')
+    monkeypatch.setenv('REVIEWER_GITHUB_TOKEN', 'fake parent reviewer')
+    roles = build_roles(CrewConfig(foundry_project_endpoint='https://example.openai.azure.com'))
+    read = next(t for t in roles['builder'].default_options['tools'] if t.name == 'read_file')
+
+    async def invoke():
+        result = read.func(path='crew-ledger.jsonl')
+        if inspect.isawaitable(result):
+            await result
+
+    with pytest.raises(RuntimeError, match='no active builder sandbox'):
+        asyncio.run(invoke())
+
+
+@pytest.mark.parametrize('mode', ['repair', 'broken', 'no-edit'])
+def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
+    from crew.ledger import Ledger
+    from test_ship import snapshot
+
+    branch, old, new = 'crew/task-7', 'a' * 40, 'b' * 40
+    ledger = Ledger(tmp_path / 'ledger.jsonl')
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso='2099-01-01T00:00:00Z')
+    events = []
+    worker = sandbox.Sandbox(None, Mock(), Mock())
+    worker.receive = AsyncMock(side_effect=[dict(ok=True, text=old), dict(ok=True, text=new)])
+    if mode == 'broken':
+        worker.request.upload_blob.side_effect = OSError('fake transport failure')
+
+    @asynccontextmanager
+    async def start(config, task_branch):
+        assert task_branch == branch
+        events.append('start')
+        marker = sandbox._ACTIVE.set(worker)
+        try:
+            yield worker
+        finally:
+            sandbox._ACTIVE.reset(marker)
+            events.append('stop')
+
+    class Roles(dict):
+        open_builder = staticmethod(start)
+
+    class Builder(FakeAgent):
+        async def run(self, messages, *, session):
+            response = await super().run(messages, session=session)
+            if mode == 'broken':
+                # The framework may swallow the tool's exception; the gate must not.
+                with pytest.raises(sandbox.SandboxUnavailable):
+                    await worker.call('run_shell', {'command': 'pwd'})
+            return response
+
+    async def approve(**kwargs):
+        head = tools._review_context.get().target.head
+        events.append(head)
+        ledger.record('review_sign_off', pr_number=42, head_sha=head, verdict='approved')
+        return _text_response('approved')
+
+    def view(repo, pr, fields):
+        head = worker.head or old
+        return dict(snapshot(head, armed=False), headRefName=branch)
+
+    def gh(cmd, **kwargs):
+        assert cmd[:4] == ['gh', 'api', '--hostname', 'github.com']
+        assert cmd[4].endswith(f'compare/main...{worker.head}')
+        return '1'
+
+    monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
+    monkeypatch.setattr(tools, '_pr_view', view)
+    monkeypatch.setattr(tools, '_run', gh)
+    monkeypatch.setattr(tools, 'list_open_prs', Mock(return_value='[{"number":42}]'))
+    monkeypatch.setattr(tools, '_ship_findings', Mock(side_effect=[['CI failure'], []] if mode == 'repair' else [[]]))
+    monkeypatch.setattr(tools, 'merge_pr', arm := Mock(return_value='PR_node'))
+    monkeypatch.setattr(flow, '_watch_auto_merge', AsyncMock(return_value=[]))
+    builder = Builder([_text_response(''), _tool_response('pushed'), _tool_response('repaired')])
+    roles = Roles(planner=FakeAgent([_text_response('plan')]), builder=builder,
+                  reviewer=Mock(run=approve), merger=Mock())
+    review = flow.ReviewAttempt(branch)
+    task = 'Merge PR #42' if mode == 'no-edit' else 'Make a change'
+    if mode == 'broken':
+        with pytest.raises(flow.TaskStalled) as stalled:
+            asyncio.run(flow.run_task(roles, task, config, review=review))
+        assert stalled.value.reason == 'sandbox_unavailable'
+        assert events == ['start', 'stop']
+        assert len(builder.calls) == 1
+        arm.assert_not_called()
+    else:
+        outputs = asyncio.run(flow.run_task(roles, task, config, review=review))
+        assert 'GitHub confirmed' in str(outputs[-1])
+        if mode == 'repair':
+            assert events == ['start', old, new, 'stop']
+            assert len(builder.calls) == 3 and len(set(map(id, builder.sessions))) == 1
+            arm.assert_called_once_with(config.repo, 42, new)
+        else:
+            assert events == [old] and not builder.calls
+            arm.assert_called_once_with(config.repo, 42, old)
+
+
+def test_worker_bootstrap_uses_fresh_checkout(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'crew-ledger.jsonl').touch()
+    for name in ('HOME', 'GH_CONFIG_DIR', 'GH_HOST', 'GH_PROMPT_DISABLED',
+                 'GIT_TERMINAL_PROMPT', 'GIT_CONFIG_NOSYSTEM'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(tools, '_run', Mock(return_value=''))
+    bootstrap = dict(repo=tools.ALLOWED_REPO, branch='crew/task-7', commit='a' * 40,
+                     token='fake_worker_token')
+    checkouts = []
+    for attempt in ('first', 'second'):
+        root = tmp_path / attempt
+        root.mkdir()
+        sandbox_worker.checkout(root, bootstrap)
+        checkouts.append(Path.cwd())
+        assert not Path('crew-ledger.jsonl').exists()
+        assert not Path('scratch').exists()
+        Path('scratch').touch()
+        assert (Path(os.environ['GH_CONFIG_DIR']) / 'hosts.yml').stat().st_mode & 0o777 == 0o600
+    assert checkouts == [tmp_path / 'first/checkout', tmp_path / 'second/checkout']

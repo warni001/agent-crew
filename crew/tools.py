@@ -1113,19 +1113,19 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
 # the instruction to check before acting looped forever, each check
 # re-sending full history as prompt tokens, and repeated checks
 # preceded a 400 about a missing tool call.
-# NOTE: the builder's shell is NOT in BUILD_TOOLS — it is the
-# framework's LocalShellTool, built per task in roles.build_roles
-# (one tool per builder attempt) and added to the builder's tools
-# there as `run_shell`. write_file is NOT in BUILD_TOOLS either: the
+# The worker uses BUILD_FUNCTIONS and its own LocalShellTool. The
+# Builder agent gets only the RPC wrappers in sandbox.remote_tools.
+# write_file is NOT in BUILD_TOOLS either: the
 # builder edits only with the edit tool (view/create/str_replace/
 # insert); write_file stays in ALL_TOOLS as the whole-file primitive.
 READ_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, list_branches, list_open_prs, list_repo_files,
 )]
-BUILD_TOOLS = [tool(f) for f in (
+BUILD_FUNCTIONS = (
     read_repo_file, read_file, view_file, create_file, edit_file, insert_file,
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
-)]
+)
+BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
     read_pr, list_open_prs, check_review_sign_off,

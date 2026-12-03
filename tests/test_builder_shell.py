@@ -141,9 +141,7 @@ def test_shell_tool_runs_allowed_command_and_returns_denial_as_text(
 
 
 def test_builder_agent_receives_run_shell_tool():
-    # build_roles wires one framework shell tool per builder attempt
-    # (build_roles runs once per task); the builder edits with the edit
-    # tool, never a whole-file write back.
+    # The agent receives an RPC tool; only the worker installs LocalShellTool.
     roles = require_crew("roles")
     config_mod = require_crew("config")
     env = {
@@ -157,7 +155,8 @@ def test_builder_agent_receives_run_shell_tool():
     names = [t.name for t in tools]
     assert "run_shell" in names
     shell = next(t for t in tools if t.name == "run_shell")
-    assert shell.approval_mode == "never_require"
+    with pytest.raises(RuntimeError, match="no active builder sandbox"):
+        asyncio.run(shell.func(command="pwd"))
     for name in ("view_file", "create_file", "edit_file", "insert_file"):
         assert name in names
     assert "write_file" not in names

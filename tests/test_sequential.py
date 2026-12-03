@@ -259,7 +259,8 @@ def test_gate_stalls_and_reports_without_running_later_agents(
     monkeypatch.setattr(main, "stall_fix_source", lambda *a, **k: None)
     monkeypatch.setattr(main, "close_task_issue", Mock())
     monkeypatch.setattr(main, "tag_task_stalled", Mock())
-    monkeypatch.setattr(tools, "_run", Mock(return_value="crew/task-126"))
+    monkeypatch.setattr(flow := require_crew("orchestration"), "_capture_builder_head", AsyncMock())
+    monkeypatch.setattr(flow, "_ACTIVE", Mock(get=Mock(return_value=SimpleNamespace(head="a" * 40, check=lambda: None))))
     monkeypatch.setattr(tools, "list_open_prs", listing := Mock(return_value='[{"title":"No number"}]'))
 
     assert main.run_one_task(config, ledger, "change the repo", issue_number=126) == 1
@@ -280,16 +281,25 @@ def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):
     tools = require_crew("tools")
     branch = "crew/task-126"
     head = "a" * 40
-    monkeypatch.setattr(tools, "_run", Mock(side_effect=[branch, "", "1", head] * 2))
+    worker = SimpleNamespace(head=head)
+    monkeypatch.setattr(flow, "_ACTIVE", Mock(get=Mock(return_value=worker)))
+    monkeypatch.setattr(tools, "_run", compare := Mock(return_value="1"))
     monkeypatch.setattr(tools, "list_open_prs", Mock(return_value='[{"number":42}]'))
     pr = dict(headRefOid=head, headRefName=branch, baseRefName="main", state="OPEN", isCrossRepository=False)
     monkeypatch.setattr(tools, "_pr_view", Mock(return_value=pr))
     assert flow._verify_builder_pr(tools.ALLOWED_REPO, branch) == tools.TaskPR(branch, 42, head)
+    compare.assert_called_once_with([
+        'gh', 'api', '--hostname', 'github.com',
+        f'repos/{tools.ALLOWED_REPO}/compare/main...{head}', '--jq', '.ahead_by',
+    ], raw_stdout=True)
+    compare.return_value = '0'
+    with pytest.raises(RuntimeError, match='No task commit'):
+        flow._verify_builder_pr(tools.ALLOWED_REPO, branch)
     pr["headRefOid"] = "b" * 40
     with pytest.raises(RuntimeError, match="does not match the pushed task commit"):
         flow._verify_builder_pr(tools.ALLOWED_REPO, branch)
-    monkeypatch.setattr(tools, "_run", Mock(return_value="crew/task-other"))
-    with pytest.raises(RuntimeError, match="Expected the task checkout"):
+    worker.head = None
+    with pytest.raises(RuntimeError, match="did not report a clean task head"):
         flow._verify_builder_pr(tools.ALLOWED_REPO, branch)
 
 

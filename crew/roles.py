@@ -24,15 +24,9 @@ from agent_framework_openai import OpenAIChatClient
 from .clients import build_chat_client
 from .config import CrewConfig
 from .orchestration import _plan_read_problem
+from .sandbox import open_sandbox, remote_tools
 from .spend import check_task_cost, remaining_task_seconds
-from .tools import (
-    BUILD_TOOLS,
-    MERGE_TOOLS,
-    READ_TOOLS,
-    REVIEW_TOOLS,
-    build_builder_shell,
-    list_repo_files,
-)
+from .tools import MERGE_TOOLS, READ_TOOLS, REVIEW_TOOLS, list_repo_files
 
 PONYTAIL_CHECKLIST = """Ponytail rules — check every PR against these:
 1. Does it need to exist? Skip features nobody asked for.
@@ -195,6 +189,11 @@ async def diagnose_stall(config: CrewConfig, reason: str, evidence: str, *, task
     return proposal
 
 
+class _Roles(dict):
+    # Injected role dictionaries in offline tests do not launch Azure Jobs.
+    open_builder = staticmethod(open_sandbox)
+
+
 def build_roles(config: CrewConfig) -> dict[str, Agent]:
     """The four role agents, in pipeline order.
 
@@ -220,18 +219,11 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         tools=READ_TOOLS,
     )
     builder_client = make_chat_client(config, config.builder_model)
-    # One framework shell tool per builder attempt (per task: build_roles
-    # runs once per task). Stateless, so no session to close and no state
-    # leaks across attempts. Declared to the client as a local shell tool.
-    builder_shell = build_builder_shell()
     builder = Agent(
         builder_client,
         instructions=_role_instructions("builder"),
         name="builder",
-        tools=[
-            *BUILD_TOOLS,
-            builder_client.get_shell_tool(func=builder_shell.as_function()),
-        ],
+        tools=remote_tools(),
     )
     reviewer = Agent(
         make_chat_client(config, config.reviewer_model),
@@ -245,12 +237,7 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         name="merger",
         tools=MERGE_TOOLS,
     )
-    return {
-        "planner": planner,
-        "builder": builder,
-        "reviewer": reviewer,
-        "merger": merger,
-    }
+    return _Roles(planner=planner, builder=builder, reviewer=reviewer, merger=merger)
 
 
 __all__ = [

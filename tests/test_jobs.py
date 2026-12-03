@@ -57,11 +57,19 @@ def test_start_returns_execution_name(arm):
     assert start_job(_config()) == "exec-1"
     request = seen[0]
     assert request.method == "POST"
+    assert request.data is None
     assert request.full_url.endswith(
         "/subscriptions/sub-1/resourceGroups/rg-agent-crew"
         "/providers/Microsoft.App/jobs/ca-agent-crew-job/start?api-version=2024-03-01"
     )
     assert request.get_header("Authorization") == "Bearer arm-token"
+
+
+def test_start_with_execution_template(arm):
+    seen, _ = arm
+    template = {'containers': [{'name': 'sandbox', 'image': 'sha-image'}]}
+    assert start_job(_config(), template=template) == 'exec-1'
+    assert json.loads(seen[0].data) == template
 
 
 def test_start_without_execution_name_is_unconfirmed(arm):

@@ -1,10 +1,7 @@
 """Start a Container Apps Job execution and read its status.
 
-One POST to the ARM Jobs API per start, no new SDK: the only call
-is the `start` action, and azure-identity (already a dependency)
-supplies the token. The api-version matches the bicep's
-containerApps resource (2024-03-01). stdlib urllib does the HTTP —
-no new dependency for a single call (see ponytail.md, rung 3).
+Use ARM for start, status and stop, with azure-identity for auth.
+The API version matches the Bicep Job resource (2024-03-01).
 
 The start returns the ARM execution name. The receiver stores it
 in the dispatch row (crew/dispatch.py) so the liveness run can tell
@@ -46,9 +43,10 @@ def _token() -> str:
     return DefaultAzureCredential().get_token(_ARM_SCOPE).token
 
 
-def _request(url: str, *, method: str = "GET", timeout: int = 30) -> dict:
+def _request(url: str, *, method: str = "GET", timeout: int = 30, template=None) -> dict:
     """One ARM call; returns the parsed JSON body."""
-    request = urllib.request.Request(url, method=method)
+    data = json.dumps(template).encode() if template is not None else None
+    request = urllib.request.Request(url, method=method, data=data)
     request.add_header("Authorization", f"Bearer {_token()}")
     request.add_header("Content-Type", "application/json")
     try:
@@ -60,19 +58,19 @@ def _request(url: str, *, method: str = "GET", timeout: int = 30) -> dict:
         raise JobError(f"ARM {method} unreachable: {exc.reason}") from exc
 
 
-def start_job(config) -> str:
-    """Start one Job execution; return its ARM execution name.
-
-    Raises JobError when the start is not confirmed — the caller
-    (crew/dispatch.py) treats that as an unconfirmed start, and the
-    webhook receiver answers 503 so GitHub redelivers.
-    """
-    body = _request(_job_url(config, "/start"), method="POST")
+def start_job(config, *, template=None) -> str:
+    """Start once, optionally overriding the execution template."""
+    body = _request(_job_url(config, "/start"), method="POST", template=template)
     name = body.get("name") if isinstance(body, dict) else None
     if not isinstance(name, str) or not name:
         raise JobError("Job start accepted but returned no execution name")
     _LOG.info("started Job execution %s", name)
     return name
+
+
+def stop_execution(config, execution: str) -> None:
+    """Stop only the named execution, never the whole Job."""
+    _request(_job_url(config, f"/stop/{execution}"), method="POST")
 
 
 def execution_status(config, execution: str) -> str:

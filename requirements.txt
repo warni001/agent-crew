@@ -22,3 +22,7 @@ azure-identity==1.27.0
 openai==3.55.1
 # Durable run ledger in Azure Table Storage.
 azure-data-tables==12.5.0
+# Task mailbox and GitHub App signing (already transitive in the image).
+azure-storage-blob==12.31.1
+PyJWT[crypto]==2.15.1
+httpx==0.28.1
