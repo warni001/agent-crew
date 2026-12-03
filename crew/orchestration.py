@@ -31,7 +31,8 @@ call sends only new content instead of the whole history.
 
 Tasks ship by default, checking for blockers before arming and during the
 auto-merge watch. An original title starting with `[prepare] ` leaves the
-reviewed PR open. A title like `[ship] Merge PR #42` reviews and ships that
+reviewed PR open. A title like `Merge PR #42 (description)` or
+`[ship] Rebase and merge PR #42` reviews and ships that
 existing PR without building or repairing it. Findings can send the PR back
 to the builder once for repair and a fresh review.
 
@@ -758,7 +759,12 @@ async def run_task(
     title = review.original_title
     if title is None:
         title = task.partition("\n")[0]
-    existing = re.fullmatch(r"\[ship\] (?i:merge|ship|rebase and merge) PR #([1-9][0-9]*)", title)
+    # Default-to-ship (#233): the [ship] prefix is redundant, so the
+    # existing-PR route accepts it as optional, as well as an optional
+    # trailing "(description)" — the merge-issue title format, e.g.
+    # "Merge PR #42 (spend.py cache-write pricing)". Anything else
+    # trailing the PR number still needs a file plan.
+    existing = re.fullmatch(r"(?:\[ship\] )?(?i:merge|ship|rebase and merge) PR #([1-9][0-9]*)(?: \([^)]*\))?", title)
     review.shipping = not title.startswith("[prepare] ")
     review.outputs = outputs
     if existing is not None:

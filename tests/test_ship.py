@@ -312,6 +312,42 @@ def test_no_edit_ship_reviews_existing_head_without_builder(monkeypatch, tmp_pat
     assert flow.agent_summaries(outputs)[1] == ("reviewer", "review complete")
 
 
+@pytest.mark.parametrize("title", [
+    "[ship] Rebase and merge PR #42",
+    "Rebase and merge PR #42",
+    "Merge PR #42 (spend.py cache-write pricing)",
+    "[ship] Merge PR #42 (spend.py cache-write pricing)",
+])
+def test_no_edit_ship_accepts_default_ship_merge_titles(monkeypatch, tmp_path, title):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
+    existing = dict(snapshot(armed=False), headRefName="existing-work")
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=existing))
+    monkeypatch.setattr(tools, "_run", Mock(return_value="[[]]"))
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
+    monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    target = tools.TaskPR("existing-work", 42, HEAD)
+
+    async def review(messages, *, session):
+        assert tools._review_context.get().target == target
+        assert f"PR #42 at head {HEAD}" in messages[-1].text
+        ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
+        return _text_response("review complete")
+
+    builder = Mock()
+    roles = {"planner": FakeAgent([_text_response("Files: []\nReview and ship the existing PR.")]),
+             "builder": builder, "reviewer": Mock(run=review), "merger": Mock()}
+    outputs = asyncio.run(flow.run_task(roles, title, config, review=attempt))
+    assert "GitHub confirmed PR #42 merged" in str(outputs[-1])
+    arm.assert_called_once_with(REPO, 42, HEAD)
+    watch.assert_awaited_once_with(config, 42, "PR_node", HEAD, review=attempt)
+    builder.create_session.assert_not_called()
+    builder.run.assert_not_called()
+    assert flow.builder_tool_calls(outputs) is None
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, interrupted):
     from crew import __main__ as main
@@ -360,6 +396,7 @@ def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, in
     "[ship] Implement changes for PR #42",
     "Prepare a PR\n\n[ship] Ship PR #42",
     "[ship] Merge PR #42 after editing README.md",
+    "Merge PR #42 and fix the ledger",
 ])
 def test_empty_plan_cannot_select_existing_pr(monkeypatch, task):
     monkeypatch.setattr(tools, "_pr_view", view := Mock())
