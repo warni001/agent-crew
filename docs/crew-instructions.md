@@ -60,6 +60,19 @@ without sign-off.
   batch never queues it at all — #1 carries no `crew-task` label,
   so no delivery can admit it. The ledger is an audit trail, not
   the work: never ask it whether work is done.
+- The planner posts each verified plan as a comment on the task
+  issue — the first plan, then each amended plan labeled with what
+  prompted it (audit, loop diagnosis, plan gate rejection, reviewer
+  plan fault, repair failure, PR check failure, grant-denied
+  diagnosis), with the builder attempt it belongs to. When the
+  auditor produces a prescription, it is posted as a comment too,
+  labeled with the failure it audited, before the amended plan
+  comment, so the issue reads prescription, then amended plan. A
+  comment never admits the issue: comments fire `issue_comment`,
+  which the webhook never admits, so posting cannot re-queue the
+  task. One-shot and DEFAULT_TASK runs have no task issue, so no
+  plan comment is posted for them. A failed comment post warns and
+  the run continues — the comment is a live record, not load-bearing.
 - The repo (GitHub issues) is the source of truth and the feedback
   channel. New questions surface there; the crew never waits on a
   reply.

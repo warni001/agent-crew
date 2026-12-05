@@ -387,7 +387,8 @@ async def _run_with_deadline(roles, task, config, review, lessons):
     try:
         async with timer:
             outputs = await run_task(roles, task, config, review=review, lessons=lessons,
-                                     diagnose=diagnose_stall, audit=audit_builder_failure)
+                                     diagnose=diagnose_stall, audit=audit_builder_failure,
+                                     comment=comment_on_task_issue)
             # A synchronous tool can return before the event loop gets to
             # deliver cancellation. Check the monotonic deadline too.
             remaining_task_seconds()

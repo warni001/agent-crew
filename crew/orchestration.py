@@ -669,6 +669,33 @@ def _format_audit_message(result: dict) -> str:
     )
 
 
+def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_text: str) -> str:
+    """The comment body for a planner plan (issue #295): which plan
+    it is, what prompted it, and the builder attempt it belongs to.
+    The label is "first plan" for the run's first verified plan, or
+    "amended plan after <cause>" for a re-plan. The attempt is the
+    builder attempt this plan precedes (None for a no-edit ship plan,
+    which has no builder attempt). The body carries the plan text
+    whole — the comment is the live record of the planner's thinking,
+    and the settlement body keeps carrying it too."""
+    header = f"## Plan {plan_number} — {label}"
+    if attempt is not None:
+        header += f" (builder attempt {attempt})"
+    return f"{header}\n\n{plan_text}"
+
+
+def prescription_comment_body(outcome: str, detail: str, signature: FailureSignature | None,
+                              audit_message: str) -> str:
+    """The comment body for an audit prescription (issue #295): the
+    failure it audited, then the audit's verdict plus prescription.
+    Posted before the amended plan comment, so the issue reads
+    prescription, then amended plan."""
+    failure = f"{outcome}: {detail}"
+    if signature is not None:
+        failure += f" [{signature}]"
+    return f"## Audit prescription — builder {outcome}\n\nFailure audited: {failure}\n\n{audit_message}"
+
+
 def _grant_prose(plan_text: str, tool: str) -> str:
     """The planner's prose for a grant with no reason code: the
     first plan line naming the tool (not the Grants: or
@@ -1231,7 +1258,16 @@ async def _preserve_builder_work(review: ReviewAttempt, *, checkpoint: bool = Fa
 async def run_task(
     roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None,
     lessons: list[dict] | None = None, diagnose: Any = None, audit: Any = None,
+    comment: Any = None,
 ) -> list[Any]:
+    """`comment` is the plan/prescription comment post, a callable
+    `(repo, issue_number, body) -> url` (issue #295) — the production
+    caller passes `feedback.comment_on_task_issue`. None means no
+    plan comment is posted (direct callers and tests that do not
+    wire one). Injected like `diagnose` and `audit` so the router
+    stays offline-testable: the comment post shells out to `gh`,
+    and a default-wired real post would break the offline suite
+    for any run with a task issue."""
     managed = review is not None
     if review is None:
         review = ReviewAttempt(tools.task_branch_name(None, task))
@@ -1245,7 +1281,8 @@ async def run_task(
         try:
             async with timer:
                 outputs = await _run_task(roles, task, config, stack, review=review, lessons=lessons,
-                                          managed=managed, diagnose=diagnose, audit=audit)
+                                          managed=managed, diagnose=diagnose, audit=audit,
+                                          comment=comment)
                 remaining_task_seconds()
                 check_task_cost()
                 return outputs
@@ -1262,7 +1299,7 @@ async def run_task(
 async def _run_task(
     roles: dict[str, Any], task: str, config: CrewConfig, stack: AsyncExitStack, *,
     review: ReviewAttempt, lessons: list[dict] | None, managed: bool, diagnose: Any = None,
-    audit: Any = None,
+    audit: Any = None, comment: Any = None,
 ) -> list[Any]:
     """The router: a small state machine over planner, builder,
     reviewer, merger. `roles` is the dict `build_roles` returns.
@@ -1363,6 +1400,11 @@ async def _run_task(
     pytest_failures: set[str] = set()
     pytest_decisions: dict[str, str] = {}
     plan_text: str | None = None
+    # Plan comments (issue #295): how many verified plans have been
+    # posted on the task issue this run, and what prompted the next
+    # one. None means the next verified plan is the run's first plan.
+    plan_count = 0
+    plan_label: str | None = None
     previous: Any = None
     node = "planner"
     planner_input: list[Any] | None = None
@@ -1383,12 +1425,34 @@ async def _run_task(
                 return detail
         return None
 
-    def route_to_planner(reason: str, evidence: str, audit_message: str | None = None) -> None:
+    def _post_comment(body: str) -> None:
+        """Post a plan/prescription comment on the task issue (issue
+        #295). Best-effort: a failed comment warns and the run
+        continues — the comment is a live record, not load-bearing.
+        No comment callable (direct callers and tests that do not
+        wire one) or no task issue (one-shot and DEFAULT_TASK runs,
+        issue_number is None) means nothing to post. Comments fire
+        `issue_comment`, which the webhook never admits, so posting
+        cannot re-queue the task."""
+        if comment is None or review.issue_number is None:
+            return
+        try:
+            comment(config.repo, review.issue_number, body)
+        except Exception as exc:  # noqa: BLE001 - a failed comment must not fail the run
+            log.warning("could not post plan comment on #%s: %s", review.issue_number, exc)
+
+    def route_to_planner(reason: str, evidence: str, audit_message: str | None = None,
+                         label: str | None = None) -> None:
         """The re-plan routing: the planner gets the task, the audit
         message when one ran, the failure evidence, and the previous
         plan. The planner re-plans; the builder does not re-run with
-        the same plan and no new information."""
-        nonlocal node, planner_input
+        the same plan and no new information. `label` names what
+        prompted the re-plan ("audit", "loop diagnosis", ...) so the
+        next verified plan's comment can say so; None leaves the
+        pending label untouched."""
+        nonlocal node, planner_input, plan_label
+        if label is not None:
+            plan_label = label
         route(node, "planner", reason)
         body = ""
         if audit_message:
@@ -1425,7 +1489,7 @@ async def _run_task(
         descriptive text of both occurrences, and the bounded
         failing excerpt. Raises TaskStalled unless the diagnosis
         rescues the run."""
-        nonlocal loop_diagnosed, node, planner_input
+        nonlocal loop_diagnosed, node, planner_input, plan_label
         trace = "\n".join(f"- {src} -> {dst} ({reason})" for src, dst, reason in transitions) or "- (no transitions)"
         detail = (
             f"Loop detected: the same failure repeated.\n"
@@ -1446,6 +1510,7 @@ async def _run_task(
                 proposal = None
             if proposal:
                 review.diagnosis = proposal
+                plan_label = "loop diagnosis"
                 route(node, "planner", "loop diagnosis: " + str(proposal.get("title", "")))
                 planner_input = [
                     _user_message(task),
@@ -1465,17 +1530,20 @@ async def _run_task(
     async def replan_after_repair(error: RuntimeError, findings: str, excerpt: str) -> None:
         await _preserve_builder_work(review, checkpoint=True)
         await replan(f"builder_failed: {error}", f"PR repair failed: {error}",
-                     classify_pr_failure(findings, review.branch), excerpt)
+                     classify_pr_failure(findings, review.branch), excerpt,
+                     label="repair failure")
 
     async def replan(reason: str, evidence: str, signature: FailureSignature | None = None,
-                     excerpt: str = "", audit_message: str | None = None) -> None:
+                     excerpt: str = "", audit_message: str | None = None,
+                     label: str | None = None) -> None:
         """Route to the planner with failure evidence as a new plan
         input. When the same (transition, failure) pair already
         fired, the run stalls as a loop (with a debugger rescue)
         instead of re-planning. Used for replans that are not
         builder retries (plan gate, reviewer plan fault, repair
         failures) — the builder retry goes through `retry_builder`,
-        which audits first."""
+        which audits first. `label` names what prompted the re-plan
+        for the next plan comment; None leaves it untouched."""
         if signature is not None:
             first = find_loop((node, "planner"), signature)
             if first is not None:
@@ -1483,7 +1551,7 @@ async def _run_task(
                 return
             if signature.code != UNCLASSIFIED:
                 failure_history.append(((node, "planner"), signature, evidence))
-        route_to_planner(reason, evidence, audit_message)
+        route_to_planner(reason, evidence, audit_message, label)
 
     async def retry_builder(outcome: str, detail: str, signature: FailureSignature | None,
                             response: Any) -> None:
@@ -1511,9 +1579,15 @@ async def _run_task(
             evidence=detail,
         )
         audit_message = _format_audit_message(audit_result) if audit_result else None
+        if audit_message is not None:
+            # The prescription is a comment on the task issue,
+            # posted before the amended plan comment, so the issue
+            # reads prescription, then amended plan (issue #295).
+            _post_comment(prescription_comment_body(outcome, detail, signature, audit_message))
         if signature is not None and signature.code != UNCLASSIFIED:
             failure_history.append(((node, "planner"), signature, detail))
-        route_to_planner(f"builder_{outcome}: {detail}", f"Builder {outcome}: {detail}", audit_message)
+        route_to_planner(f"builder_{outcome}: {detail}", f"Builder {outcome}: {detail}",
+                         audit_message, label="audit")
 
     def cap_stall(exc: TaskLimitExceeded) -> TaskStalled:
         # The crew stop is a hard stop, not a per-task cap stall.
@@ -1530,7 +1604,7 @@ async def _run_task(
         a question stall needs a human. At most once per run.
         Returns True when the run was re-routed to the planner.
         """
-        nonlocal diagnosed, node, planner_input
+        nonlocal diagnosed, node, planner_input, plan_label
         if diagnose is None or diagnosed:
             return False
         diagnosed = True
@@ -1546,6 +1620,7 @@ async def _run_task(
         if not proposal:
             return False
         review.diagnosis = proposal
+        plan_label = "grant-denied diagnosis"
         route(node, "planner", "stall diagnosis: " + str(proposal.get("title", "")))
         planner_input = [
             _user_message(task),
@@ -1596,6 +1671,7 @@ async def _run_task(
                     f"Plan gate rejected the plan: {problem}",
                     FailureSignature("plan", problem.target, problem.code),
                     str(response),
+                    label="plan gate rejection",
                 )
                 continue
             if (question := _question_section(plan_text)) is not None:
@@ -1659,6 +1735,18 @@ async def _run_task(
                             f"Could not apply grants to the builder sandbox: {reply.get('text')}",
                             outputs,
                         )
+            # The plan is verified and about to be executed: post it
+            # as a comment on the task issue (issue #295) — the live
+            # record of the planner's thinking. A plan that stalls
+            # on a question or a denied grant never reaches this
+            # point, so it is not posted; the first verified plan is
+            # "first plan", a re-plan is labeled with what prompted
+            # it. A no-edit ship plan has no builder attempt.
+            plan_count += 1
+            label = "first plan" if plan_label is None else f"amended plan after {plan_label}"
+            attempt = None if review.no_edit_ship else builder_attempts + 1
+            _post_comment(plan_comment_body(plan_count, label, attempt, plan_text))
+            plan_label = None
             route("planner", "reviewer" if review.no_edit_ship else "builder",
                   "plan verified" + (
                       "; grants: " + ", ".join(
@@ -1709,7 +1797,8 @@ async def _run_task(
                 except RuntimeError as exc:
                     await _preserve_builder_work(review, checkpoint=True)
                     await replan(f"builder_failed: {exc}", f"PR check failed: {exc}",
-                                 classify_pr_failure(str(exc), review.branch), str(response))
+                                 classify_pr_failure(str(exc), review.branch), str(response),
+                                 label="PR check failure")
                     continue
                 if findings:
                     if repair_rounds < _REPAIR_ROUNDS_MAX:
@@ -1774,6 +1863,7 @@ async def _run_task(
                         "Reviewer found the plan itself at fault:\n" + (notes or text),
                         FailureSignature("reviewer", _finding_target(notes or text), "review_plan_fault"),
                         notes or text,
+                        label="reviewer plan fault",
                     )
                     continue
                 # No-edit ship: no edits are authorized, so a
