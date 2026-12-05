@@ -33,11 +33,37 @@ from typing import Any
 
 from .config import CrewConfig
 from .credit import stop_threshold_usd
+from . import prices as _prices
 
 # Read the bundled data next to the trusted runtime module, not from the task checkout.
-_PRICE_TABLE = json.loads(Path(__file__).with_name("model_prices.json").read_text(encoding="utf-8"))
+_PRICE_TABLE_PATH = Path(__file__).with_name("model_prices.json")
+_PRICE_TABLE = json.loads(_PRICE_TABLE_PATH.read_text(encoding="utf-8"))
 _PRICES_USD_PER_MILLION = _PRICE_TABLE["usd_per_million_tokens"]
 _ALIASES = _PRICE_TABLE["aliases"]
+
+#: Deployments whose catalog lookup already failed in this process.
+#: A miss is cached so an unpriced deployment does not re-fetch the
+#: catalog (a ~1 minute paginated sweep) on every model call — the
+#: middleware checks the price before each call. A process restart
+#: retries the lookup. Cleared by reset_spend.
+_UNPRICED: set[str] = set()
+
+
+def _persist_prices() -> None:
+    """Best-effort write of the in-memory table back to the file.
+
+    A widened row is only useful to the next process if it lands in
+    the file. In the container the filesystem is ephemeral, so the
+    write may not survive a restart — the next process re-fetches
+    then, which is correct, just slower. A write failure is ignored:
+    the in-memory row is what the current run needs.
+    """
+    try:
+        _PRICE_TABLE_PATH.write_text(
+            json.dumps(_PRICE_TABLE, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 #: Ledger event carrying the cumulative total; restore reads the last one.
 SPEND_EVENT = "spend"
@@ -102,12 +128,35 @@ def check_task_cost() -> None:
 
 
 def deployment_prices(model: str | None) -> dict[str, float]:
-    """Return the bundled USD-per-million rate row for a configured deployment."""
+    """Return the bundled USD-per-million rate row for a configured deployment.
+
+    On a miss, the filter widens (issue #292): the deployment's rates
+    are fetched from the Retail Prices catalog and added to the table
+    (in memory, and persisted to model_prices.json best-effort), so
+    selecting a new model does not error on a missing price. The
+    fetch happens at most once per unknown deployment per process —
+    the catalog sweep takes ~1 minute — and a deployment the catalog
+    does not know still raises ValueError. An existing row is never
+    overwritten by a fetch: the bundled rates for the 4 models
+    already in the table are the authority for those deployments.
+    """
     key = _ALIASES.get(model, model)
     try:
         return _PRICES_USD_PER_MILLION[key]
     except KeyError:
+        pass
+    if not isinstance(key, str) or not key.strip() or key in _UNPRICED:
         raise ValueError(f"No price for deployment {model!r}") from None
+    row = _prices.fetch_deployment_rates(key)
+    if row is None:
+        _UNPRICED.add(key)
+        raise ValueError(
+            f"No price for deployment {model!r}: not in the bundled table "
+            "and not found in the Foundry Models catalog"
+        ) from None
+    _PRICES_USD_PER_MILLION[key] = row
+    _persist_prices()
+    return row
 
 
 def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
@@ -157,6 +206,14 @@ class SpendTracker:
         self._total_usd = 0.0
         self._last_milestone_usd = 0.0
         self._tokens: dict[str, dict[str, int]] = {}
+        # Per-role spend, alongside per-model: token counts plus the
+        # dollars for that role's calls (issue #293). A role switch
+        # to another model shows up here as a cost change in that
+        # role's bucket, which is the evidence a model switch needs.
+        # Like _tokens, this is per-process: reset() clears it and
+        # restore() does not rebuild it, so a snapshot's by_role is
+        # the current process's accumulation, not a lifetime total.
+        self._by_role: dict[str, dict[str, int | float]] = {}
 
     def reset(
         self,
@@ -168,13 +225,23 @@ class SpendTracker:
         self._total_usd = max(0.0, float(starting_usd))
         self._last_milestone_usd = self._total_usd
         self._tokens = {}
+        self._by_role = {}
         if limit_usd is not None:
             self.limit_usd = limit_usd
         if on_milestone is not None:
             self.on_milestone = on_milestone
 
-    def record(self, model: str | None, usage: Mapping[str, Any] | None) -> float:
-        """Add one response's cost; return the new cumulative total."""
+    def record(
+        self, model: str | None, usage: Mapping[str, Any] | None, role: str | None = None
+    ) -> float:
+        """Add one response's cost; return the new cumulative total.
+
+        ``role`` is the name of the role that made the call
+        (planner, builder, reviewer, merger, stall_diagnosis,
+        failure_audit). A call with no role is attributed to
+        "unknown" so every dollar is accounted for in by_role —
+        unattributed spend stays visible instead of vanishing.
+        """
         cost = price_usd(model, usage)
         if usage:
             key = _ALIASES.get(model or "", model or "unknown")
@@ -186,9 +253,18 @@ class SpendTracker:
                 max(int(usage.get("cache_read_input_token_count") or 0), 0),
                 total_in,
             )
+            output = int(usage.get("output_token_count") or 0)
             entry["input"] += total_in - cached
             entry["cached"] += cached
-            entry["output"] += int(usage.get("output_token_count") or 0)
+            entry["output"] += output
+            role_key = role.strip() if isinstance(role, str) and role.strip() else "unknown"
+            role_entry = self._by_role.setdefault(
+                role_key, {"input": 0, "cached": 0, "output": 0, "usd": 0.0}
+            )
+            role_entry["input"] += total_in - cached
+            role_entry["cached"] += cached
+            role_entry["output"] += output
+            role_entry["usd"] += cost
         self._total_usd += cost
         limits = _TASK_LIMITS.get()
         if limits is not None:
@@ -217,11 +293,20 @@ class SpendTracker:
         return self._total_usd >= self.stop_threshold_usd()
 
     def snapshot(self) -> dict[str, Any]:
-        """Ledger-friendly totals: dollars plus per-model token counts."""
+        """Ledger-friendly totals: dollars plus per-model and per-role counts.
+
+        by_role carries each role's token counts plus its dollars,
+        so a role's cost before and after a model switch is directly
+        comparable. Both breakdowns are per-process (see record).
+        """
         return {
             "usd": round(self._total_usd, 4),
             "by_model": {
                 model: dict(counts) for model, counts in self._tokens.items()
+            },
+            "by_role": {
+                role: {**counts, "usd": round(float(counts["usd"]), 4)}
+                for role, counts in self._by_role.items()
             },
         }
 
@@ -248,9 +333,11 @@ class SpendTracker:
 TRACKER = SpendTracker()
 
 
-def record_usage(model: str | None, usage: Mapping[str, Any] | None) -> float:
+def record_usage(
+    model: str | None, usage: Mapping[str, Any] | None, role: str | None = None
+) -> float:
     """Add one response's cost to the process total; return the new total."""
-    return TRACKER.record(model, usage)
+    return TRACKER.record(model, usage, role=role)
 
 
 def spent_usd() -> float:
@@ -264,6 +351,7 @@ def reset_spend(
     on_milestone: Callable[[float, dict[str, Any]], None] | None = None,
 ) -> None:
     """(Re)start tracking: seed from the manual offset, set the limit."""
+    _UNPRICED.clear()
     TRACKER.reset(starting_usd, limit_usd, on_milestone)
 
 

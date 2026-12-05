@@ -7,6 +7,7 @@ $0.09 cached / $4.95 out. All usage is faked; no network.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -145,12 +146,179 @@ def test_sol_test_deployment_name_maps(spend_mod):
 
 @pytest.mark.parametrize("model", ["gpt-9-2-mystery", None])
 @pytest.mark.parametrize("usage", [None, {"input_token_count": 1, "cache_creation_input_token_count": 1}])
-def test_unknown_deployment_has_no_price(spend_mod, model, usage):
+def test_unknown_deployment_has_no_price(spend_mod, model, usage, monkeypatch):
+    # The catalog fetch is faked: "not in the catalog" (None), so no
+    # network is touched and the lookup still fails loudly.
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates", lambda key: None)
     with pytest.raises(ValueError, match="No price for deployment"):
         spend_mod.price_usd(model, usage)
     with pytest.raises(ValueError, match="No price for deployment"):
         spend_mod.record_usage(model, usage)
-    assert spend_mod.TRACKER.snapshot() == {"usd": 0.0, "by_model": {}}
+    assert spend_mod.TRACKER.snapshot() == {"usd": 0.0, "by_model": {}, "by_role": {}}
+
+
+# --- pricing lookup widens on demand (issue #292) ---------------------
+
+def _catalog_items():
+    """Fake Retail Prices items for a model the table does not know."""
+    return [
+        {"meterName": "Llama 4 Maverick 17B Inp Dzone Tokens", "retailPrice": 0.00025, "unitOfMeasure": "1K"},
+        {"meterName": "Llama 4 Maverick 17B Outp Dzone Tokens", "retailPrice": 0.001, "unitOfMeasure": "1K"},
+    ]
+
+
+def test_missing_model_gets_added_on_demand(spend_mod, monkeypatch, tmp_path):
+    # A model not in the table is fetched from the catalog and added
+    # (in memory, and persisted to the table file) instead of
+    # erroring — no hand edit to a map. The persist goes to a tmp
+    # path so the test never touches the repo's table file, and the
+    # added row is removed afterwards so later tests still see the
+    # model as unknown.
+    monkeypatch.setattr(spend_mod, "_PRICE_TABLE_PATH", tmp_path / "model_prices.json")
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates",
+                        lambda key: spend_mod._prices.rates_for_deployment(_catalog_items(), key))
+    assert "llama-4-maverick-17b" not in spend_mod._PRICES_USD_PER_MILLION
+    try:
+        row = spend_mod.deployment_prices("llama-4-maverick-17b")
+        assert row == {"input": 0.25, "cached_input": 0.25, "cache_write_input": 0.25, "output": 1.0}
+        # Priced from the new row, and a second lookup hits the table.
+        assert spend_mod.price_usd("llama-4-maverick-17b", {"input_token_count": 1_000_000}) == pytest.approx(0.25)
+        # Persisted to the file (best-effort): the tmp table has it.
+        written = json.loads((tmp_path / "model_prices.json").read_text())
+        assert written["usd_per_million_tokens"]["llama-4-maverick-17b"] == row
+    finally:
+        spend_mod._PRICES_USD_PER_MILLION.pop("llama-4-maverick-17b", None)
+        spend_mod._UNPRICED.discard("llama-4-maverick-17b")
+
+
+def test_unselected_models_are_not_added(spend_mod, monkeypatch):
+    # The widening fetches only the selected deployment. Other
+    # catalog models (here, grok-4, which is in the same fake
+    # catalog) are not added — the table stays small.
+    items = _catalog_items() + [
+        {"meterName": "Grok-4 Inp DZone Tokens", "retailPrice": 0.003, "unitOfMeasure": "1K"},
+        {"meterName": "Grok-4 Outp DZone Tokens", "retailPrice": 0.0165, "unitOfMeasure": "1K"},
+    ]
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates",
+                        lambda key: spend_mod._prices.rates_for_deployment(items, key))
+    monkeypatch.setattr(spend_mod, "_persist_prices", lambda: None)
+    try:
+        spend_mod.deployment_prices("llama-4-maverick-17b")
+        assert "llama-4-maverick-17b" in spend_mod._PRICES_USD_PER_MILLION
+        assert "grok-4" not in spend_mod._PRICES_USD_PER_MILLION
+    finally:
+        spend_mod._PRICES_USD_PER_MILLION.pop("llama-4-maverick-17b", None)
+        spend_mod._UNPRICED.discard("llama-4-maverick-17b")
+
+
+def test_failed_lookup_is_cached_for_the_process(spend_mod, monkeypatch):
+    # A deployment the catalog does not know fetches once, then the
+    # miss is cached — the middleware checks the price before every
+    # call, and a re-fetch per call would re-run the ~1 minute
+    # catalog sweep each time.
+    calls: list = []
+    def fake_fetch(key):
+        calls.append(key)
+        return None
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates", fake_fetch)
+    for _ in range(3):
+        with pytest.raises(ValueError, match="No price for deployment"):
+            spend_mod.deployment_prices("gpt-9-2-mystery")
+    assert calls == ["gpt-9-2-mystery"]
+
+
+def test_existing_models_keep_their_rates(spend_mod, monkeypatch):
+    # The 4 bundled models are never overwritten by a fetch: the
+    # lookup hits the table first and never calls the catalog.
+    calls: list = []
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates",
+                        lambda key: calls.append(key) or {"input": 99.0, "cached_input": 99.0,
+                                                         "cache_write_input": 99.0, "output": 99.0})
+    assert spend_mod.deployment_prices("gpt-6-2-sol") == {
+        "input": 2.0, "cached_input": 0.1, "cache_write_input": 2.5, "output": 10.0,
+    }
+    assert spend_mod.deployment_prices("deepseek-v4") == {
+        "input": 1.925, "cached_input": 0.165, "cache_write_input": 1.925, "output": 3.828,
+    }
+    assert calls == []
+
+
+# --- per-role breakdown (issue #293) ----------------------------------
+
+def test_tracker_accumulates_per_role(spend_mod):
+    tracker = spend_mod.SpendTracker()
+    # Planner on Sol: 1M input tokens.
+    tracker.record("gpt-6-2-sol", SOL_IN, role="planner")
+    # Builder on Sol: 1M input (500k cached) + 100k output.
+    tracker.record(
+        "gpt-6-2-sol",
+        {"input_token_count": 1_000_000, "cache_read_input_token_count": 500_000,
+         "output_token_count": 100_000},
+        role="builder",
+    )
+    assert tracker.total_usd() == pytest.approx(2.0 + 1.05 + 1.0)
+    snap = tracker.snapshot()
+    # by_model still aggregates across roles, unchanged.
+    assert snap["by_model"]["gpt-6-2-sol"] == {
+        "input": 1_500_000, "cached": 500_000, "output": 100_000,
+    }
+    # by_role splits the same calls by role, with dollars per role.
+    assert snap["by_role"]["planner"] == {
+        "input": 1_000_000, "cached": 0, "output": 0, "usd": pytest.approx(2.0),
+    }
+    assert snap["by_role"]["builder"] == {
+        "input": 500_000, "cached": 500_000, "output": 100_000,
+        "usd": pytest.approx(2.05),
+    }
+
+
+def test_snapshot_carries_by_role_alongside_by_model(spend_mod):
+    tracker = spend_mod.SpendTracker()
+    tracker.record("gpt-5-4-mini", MINI_IN, role="reviewer")
+    snap = tracker.snapshot()
+    assert set(snap) == {"usd", "by_model", "by_role"}
+    assert snap["by_model"] == {"gpt-5-4-mini": {"input": 1_000_000, "cached": 0, "output": 0}}
+    assert snap["by_role"] == {
+        "reviewer": {"input": 1_000_000, "cached": 0, "output": 0, "usd": pytest.approx(0.83)}
+    }
+
+
+def test_role_switch_shows_as_cost_change_in_role_bucket(spend_mod):
+    # The reviewer switches from Sol to mini mid-process. The role
+    # bucket aggregates across both models, so the cheaper second
+    # call is visible as a smaller increment for the same tokens —
+    # the evidence a model switch needs. Two Sol calls would cost
+    # $20.00; Sol then mini costs $14.95.
+    tracker = spend_mod.SpendTracker()
+    tracker.record("gpt-6-2-sol", SOL_OUT, role="reviewer")  # $10.00
+    assert tracker.snapshot()["by_role"]["reviewer"]["usd"] == pytest.approx(10.0)
+    tracker.record("gpt-5-4-mini", MINI_OUT, role="reviewer")  # $4.95
+    snap = tracker.snapshot()
+    assert snap["by_role"]["reviewer"] == {
+        "input": 0, "cached": 0, "output": 2_000_000, "usd": pytest.approx(14.95),
+    }
+    # by_model still splits by model, unchanged.
+    assert snap["by_model"]["gpt-6-2-sol"]["output"] == 1_000_000
+    assert snap["by_model"]["gpt-5-4-mini"]["output"] == 1_000_000
+
+
+@pytest.mark.parametrize("role", [None, "", "   "])
+def test_untagged_calls_land_in_unknown_role(spend_mod, role):
+    # Every dollar is accounted for in by_role: a call with no role
+    # is attributed to "unknown" instead of vanishing.
+    tracker = spend_mod.SpendTracker()
+    tracker.record("gpt-5-4-mini", MINI_IN, role=role)
+    assert tracker.snapshot()["by_role"] == {
+        "unknown": {"input": 1_000_000, "cached": 0, "output": 0, "usd": pytest.approx(0.83)}
+    }
+
+
+def test_reset_clears_by_role(spend_mod):
+    tracker = spend_mod.SpendTracker()
+    tracker.record("gpt-6-2-sol", SOL_IN, role="planner")
+    tracker.reset()
+    assert tracker.snapshot() == {"usd": 0.0, "by_model": {}, "by_role": {}}
+    assert tracker.total_usd() == pytest.approx(0.0)
 
 
 # --- tracker -----------------------------------------------------------

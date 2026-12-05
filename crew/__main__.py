@@ -263,12 +263,14 @@ def _record_spend(ledger: Ledger) -> None:
     so these events — every $5 crossed plus each task boundary — are
     what keeps the total honest across restarts.
     """
+    snap = TRACKER.snapshot()
     _record(
         ledger,
         "spend",
         acknowledge=True,
         usd=round(spent_usd(), 4),
-        by_model=TRACKER.snapshot()["by_model"],
+        by_model=snap["by_model"],
+        by_role=snap["by_role"],
     )
 
 
@@ -737,7 +739,7 @@ def _init_spend(config, ledger) -> None:
     """
     reset_spend(config.budget_spent_usd, config.budget_limit_usd)
     TRACKER.on_milestone = lambda usd, snap: _record(
-        ledger, "spend", usd=usd, by_model=snap["by_model"]
+        ledger, "spend", usd=usd, by_model=snap["by_model"], by_role=snap["by_role"]
     )
     restore_spend(ledger.spend_entries())
     logging.getLogger("crew").info("tracked spend at startup: $%.2f", spent_usd())

@@ -132,8 +132,10 @@ Honest limit: the tracker prices calls from API-reported usage, so
 it sees spend in minutes, not hours — but it only runs while the
 crew runs. It prices usage by configured deployment using the bundled USD
 per million token rates in [`crew/model_prices.json`](crew/model_prices.json),
-not live Azure Retail Prices or your billing data. Unknown deployments are
-rejected before a model request. Use `scripts/crew-spend.sh` to read the most recent tracked
+not live Azure Retail Prices or your billing data. A deployment not in the
+table is fetched from the Retail Prices catalog on demand and added to it;
+only a deployment the catalog does not know is rejected before a model request.
+Use `scripts/crew-spend.sh` to read the most recent tracked
 spend from the ledger. The script does not read the deployed budget
 or deadline settings.
 

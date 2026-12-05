@@ -241,7 +241,10 @@ def test_litellm_call_drops_auto_tool_choice(clients_mod):
     assert "tool_choice" not in seen
 
 
-def test_litellm_unpriced_deployment_rejected_before_call(clients_mod):
+def test_litellm_unpriced_deployment_rejected_before_call(clients_mod, spend_mod, monkeypatch):
+    # The catalog fetch is faked ("not in the catalog") so the
+    # rejection is offline and immediate — no network sweep.
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates", lambda key: None)
     called: list = []
 
     async def fake_completion(**kwargs):
