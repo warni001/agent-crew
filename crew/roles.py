@@ -18,8 +18,7 @@ import inspect
 import json
 from pathlib import Path
 
-from agent_framework import Agent
-from agent_framework_openai import OpenAIChatClient
+from agent_framework import Agent, BaseChatClient
 
 from .clients import build_chat_client
 from .config import CrewConfig
@@ -89,19 +88,31 @@ def load_ponytail(repo_root: str | Path = ".") -> str:
     return PONYTAIL_CHECKLIST
 
 
-def make_chat_client(config: CrewConfig, model: str) -> OpenAIChatClient:
-    """Chat client for one model deployment, on the classic endpoint.
+def make_chat_client(config: CrewConfig, model: str) -> BaseChatClient:
+    """Chat client for one model, on the endpoint its provider needs.
 
-    Auth is Entra ID via DefaultAzureCredential (the container app's
-    managed identity at runtime). No key or token is handled here.
-    The endpoint is config.resolve_azure_openai_endpoint() — the
-    explicit AZURE_OPENAI_ENDPOINT, else derived from the Foundry
-    project/account endpoint bicep already sets. The client built is
-    a CountingChatClient: every call is priced from API-reported
-    usage into the process spend tracker (crew/spend.py), and it
-    refuses further calls once tracked spend reaches the stop threshold.
+    A bare deployment name (or ``azure/<deployment>``) builds a
+    CountingChatClient on the classic endpoint, authenticating with
+    Entra ID via DefaultAzureCredential (the container app's managed
+    identity at runtime) — no key or token is handled here. An
+    ``azure_ai/<deployment>`` model builds a LiteLLMChatClient on the
+    Foundry inference endpoint instead (LiteLLM routing, issue #270),
+    authenticated with the AZURE_AI_API_KEY account key. Either way
+    the client is a counting client: every call is priced from
+    API-reported usage into the process spend tracker (crew/spend.py),
+    and it refuses further calls once tracked spend reaches the stop
+    threshold. The endpoint is config.resolve_azure_openai_endpoint()
+    — the explicit AZURE_OPENAI_ENDPOINT, else derived from the
+    Foundry project/account endpoint bicep already sets; the
+    inference endpoint is config.resolve_models_endpoint(), derived
+    the same way (or AZURE_AI_API_BASE).
     """
-    return build_chat_client(config.resolve_azure_openai_endpoint(), model)
+    return build_chat_client(
+        config.resolve_azure_openai_endpoint(),
+        model,
+        litellm_api_base=config.resolve_models_endpoint(),
+        litellm_api_key=config.azure_ai_api_key,
+    )
 
 
 def _nonempty_line(value: object) -> bool:
