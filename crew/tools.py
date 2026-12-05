@@ -940,12 +940,13 @@ def _auto_merge(repo: str, pr_id: str, head: str | None = None) -> None:
             except ValueError:
                 response = None
             errors = response.get("errors") if isinstance(response, dict) else None
-            # shortcut: GitHub gives this rejection no dedicated code; update
-            # the exact message match if GitHub changes its GraphQL diagnostic.
             if (isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict)
-                    and errors[0].get("path") == [operation]
-                    and errors[0].get("message") == "Pull request is in clean status"):
-                raise AutoMergeAlreadyEligible(errors[0]["message"]) from exc
+                    and errors[0].get("path") == [operation]):
+                message = errors[0].get("message")
+                # shortcut: match the diagnostic suffix because GitHub can repeat
+                # the prefix; use a dedicated error code if one becomes available.
+                if isinstance(message, str) and message.endswith("is in clean status"):
+                    raise AutoMergeAlreadyEligible(message) from exc
         raise
 
 
