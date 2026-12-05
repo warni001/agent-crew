@@ -364,12 +364,13 @@ def _propose_stall_fix(config, ledger, task, issue_number, reason, evidence, *, 
         log.warning("could not propose a fix for issue #%s: %s", issue_number, exc)
 
 
-def _requeue_after_review(config, ledger, task, issue_number, latest) -> bool:
+def _requeue_after_review(config, ledger, task, issue_number, latest, **work_fields) -> bool:
     if issue_number is None or not latest or latest.get("verdict") != "changes_requested":
         return False
     log = logging.getLogger("crew")
     _record(ledger, "task_rework", task=task, issue_number=issue_number,
-            pr_number=latest["pr_number"], head_sha=latest["head_sha"], acknowledge=True)
+            pr_number=latest["pr_number"], head_sha=latest["head_sha"], acknowledge=True,
+            **work_fields)
     try:
         # Only workflow settlement updates the source issue.
         url = requeue_task_issue(config.repo, issue_number, latest)
@@ -456,13 +457,19 @@ def _run_one_task(
             failure = exc
 
     preservation = review.preservation if review else None
-    preservation_fields = {"preservation": preservation} if preservation else {}
     preservation_note = ""
+    checkpoints = review.checkpoints if review else []
+    preservation_fields = {"checkpoints": checkpoints} if checkpoints else {}
     if preservation:
-        preservation_note = (
-            f"\n\nBuilder work preservation: {preservation['outcome']} on "
-            f"`{preservation['branch']}` (local head: `{preservation['head_sha'] or 'unknown'}`). "
-            f"{preservation['detail']}"
+        preservation_fields["preservation"] = preservation
+    work_records = [(f"checkpoint {i}", result) for i, result in enumerate(checkpoints, 1)]
+    if preservation:
+        work_records.append(("preservation", preservation))
+    for label, result in work_records:
+        preservation_note += (
+            f"\n\nBuilder work {label}: {result['outcome']} on "
+            f"`{result['branch']}` (local head: `{result['head_sha'] or 'unknown'}`). "
+            f"{result['detail']}"
         )
 
     latest = None if stall is not None and stall.reason == "review_unavailable" else {}
@@ -485,7 +492,7 @@ def _run_one_task(
             "before requesting shipping again. No edits were authorized.",
             outputs,
         )
-    elif _requeue_after_review(config, ledger, task, issue_number, latest):
+    elif _requeue_after_review(config, ledger, task, issue_number, latest, **preservation_fields):
         if failure:
             log.warning("workflow stopped after changes were requested: %s", failure)
         return 1
@@ -533,7 +540,7 @@ def _run_one_task(
                                planner_declaration=declaration)
         return 1
     _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"], acknowledge=True,
-            head_sha=latest["head_sha"], outputs=[str(output) for output in outputs])
+            head_sha=latest["head_sha"], outputs=[str(output) for output in outputs], **preservation_fields)
     log.info("task finished:\n%s", summary)
     note = (
         f"{summary}\n\n"

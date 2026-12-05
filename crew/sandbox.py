@@ -149,8 +149,9 @@ class Sandbox:
             except (TaskLimitExceeded, asyncio.CancelledError):
                 raise
             except Exception:
-                self.failed = True  # The SDK may catch tool exceptions.
-                self.check()
+                if name != 'preserve':
+                    self.failed = True  # The SDK may catch tool exceptions.
+                raise SandboxUnavailable('builder sandbox transport failed') from None
             return reply
 
 

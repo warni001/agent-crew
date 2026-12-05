@@ -171,6 +171,13 @@ def _preserve_work(branch, initial, origin):
                 if staged:
                     git('commit', '--no-gpg-sign', '-m', 'WIP: preserve failed crew task', env=env)
                     head = git('rev-parse', 'HEAD').strip()
+                    # The sandbox may run another build on this HEAD. Update
+                    # only the snapshotted paths in its real index, not the
+                    # worktree or unrelated staged entries.
+                    detail = 'could not reconcile the index after making the WIP commit'
+                    pathspec.write_bytes(os.fsencode(staged))
+                    git('--literal-pathspecs', 'reset', '-q', head,
+                        f'--pathspec-from-file={pathspec}', '--pathspec-file-nul')
             if head == initial:
                 return dict(head_sha=head, outcome='unchanged', detail='no eligible changes to push')
             detail = 'push failed or was rejected; remote update not confirmed'

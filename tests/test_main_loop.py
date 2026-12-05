@@ -778,10 +778,12 @@ def test_preservation_report_keeps_original_failure(main_mod, config_mod, ledger
     ledger = make_ledger(ledger_mod, tmp_path)
     config = make_config(config_mod, CREW_LEDGER_PATH=str(ledger.path))
     result = dict(branch='crew/task-42', head_sha=HEAD, outcome='failed', detail='push rejected')
+    fallback = dict(result, outcome='pushed', detail='saved later work')
     error = 'original builder evidence'
 
     async def run(*args, review, **kwargs):
-        review.preservation = result
+        review.checkpoints.append(result)
+        review.preservation = fallback
         if stalled:
             raise main_mod.TaskStalled('builder_no_pr', error, [])
         raise main_mod.TaskLimitExceeded('task_time_limit', error)
@@ -792,7 +794,8 @@ def test_preservation_report_keeps_original_failure(main_mod, config_mod, ledger
     report, close, _ = _stall_mocks(main_mod, monkeypatch)
     assert main_mod.run_one_task(config, ledger, 'fix it', 42) == 1
     event = ledger.entries()[-2]
-    assert event['preservation'] == result
+    assert event['checkpoints'] == [result]
+    assert event['preservation'] == fallback
     assert event['reason'] == ('builder_no_pr' if stalled else 'task_time_limit')
     assert event['evidence' if stalled else 'error'] == error
     note = close.call_args.args[2]
