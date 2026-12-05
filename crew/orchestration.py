@@ -780,7 +780,8 @@ async def _wait_for_checks(config: CrewConfig, review: ReviewAttempt) -> list[st
         await asyncio.sleep(min(30, remaining) if remaining is not None else 30)
 
 
-async def _repair_pr(config, builder, session, review, outputs, findings):
+async def _repair_pr(config, builder, session, review, outputs, findings,
+                     failures: set[str] | None = None):
     target = review.target
     review.note_delivery("repair requested for:\n" + "\n".join(findings))
     logging.getLogger(__name__).warning("%s", review.delivery_status)
@@ -800,8 +801,16 @@ async def _repair_pr(config, builder, session, review, outputs, findings):
     # One builder turn for the repair — no retry. If the repair
     # does not deliver a new head, the caller (the router) routes
     # to the planner with the failure; the repair itself is not
-    # re-run blind.
-    response = await builder.run(messages=messages, session=session)
+    # re-run blind. The repair shares the run-level pytest failure
+    # set, so a failure it reports accumulates like any other
+    # builder invocation's.
+    if failures is None:
+        failures = set()
+    token = tools._pytest_failures.set(failures)
+    try:
+        response = await builder.run(messages=messages, session=session)
+    finally:
+        tools._pytest_failures.reset(token)
     await _capture_builder_head()
     outputs.append(response)
     _check_delivery_limits(config)
@@ -1261,7 +1270,8 @@ async def _run_task(
                         repair_rounds += 1
                         route("builder", "builder", f"repair: {'; '.join(findings)}")
                         try:
-                            previous = await _repair_pr(config, agent, session, review, outputs, findings)
+                            previous = await _repair_pr(config, agent, session, review, outputs, findings,
+                                                     pytest_failures)
                         except TaskLimitExceeded as exc:
                             raise cap_stall(exc) from exc
                         except RuntimeError as exc:
@@ -1326,6 +1336,7 @@ async def _run_task(
                     try:
                         previous = await _repair_pr(
                             config, roles["builder"], builder_session, review, outputs, [notes or text],
+                            pytest_failures,
                         )
                     except TaskLimitExceeded as exc:
                         raise cap_stall(exc) from exc
@@ -1369,6 +1380,7 @@ async def _run_task(
                     try:
                         previous = await _repair_pr(
                             config, roles["builder"], builder_session, review, outputs, detail,
+                            pytest_failures,
                         )
                     except TaskLimitExceeded as exc:
                         raise cap_stall(exc) from exc

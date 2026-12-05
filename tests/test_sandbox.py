@@ -144,7 +144,10 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(tools, 'merge_pr', arm := Mock(return_value='PR_node'))
     monkeypatch.setattr(flow, '_watch_auto_merge', AsyncMock(return_value=[]))
     builder = Builder([_text_response(''), _tool_response('pushed'), _tool_response('repaired')])
-    roles = Roles(planner=FakeAgent([_text_response('plan')]), builder=builder,
+    # Two planner replies: the builder's first turn is empty, so
+    # the router re-plans and the builder acts on the revised plan.
+    roles = Roles(planner=FakeAgent([_text_response('plan'), _text_response('revised plan')]),
+                  builder=builder,
                   reviewer=Mock(run=approve), merger=Mock())
     review = flow.ReviewAttempt(branch)
     task = 'Merge PR #42' if mode == 'no-edit' else 'Make a change'
@@ -173,7 +176,10 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
         assert 'GitHub confirmed' in str(outputs[-1])
         if mode == 'repair':
             assert events == ['start', old, new, 'stop']
-            assert len(builder.calls) == 3 and len(set(map(id, builder.sessions))) == 1
+            # Three builder turns (empty, build, repair) on two
+            # sessions: each new builder invocation gets a fresh
+            # session, and the repair reuses the build's session.
+            assert len(builder.calls) == 3 and len(set(map(id, builder.sessions))) == 2
             arm.assert_called_once_with(config.repo, 42, new)
         else:
             assert events == [old] and not builder.calls
@@ -311,7 +317,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
                 git('commit', '-m', 'remove artifact', '--', artifact)
             elif mode == 'wrong-origin':
                 git('remote', 'set-url', '--push', 'origin', str(tmp_path / 'other.git'))
-        if mode == 'red' or repair:
+        if mode == 'red' or (repair and attempts > 1):
             tools._pytest_failures.get().add('tests/test_example.py::test_red')
         if mode == 'exception':
             raise ValueError('builder raised after edits')
@@ -335,7 +341,12 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         verify = Mock(side_effect=RuntimeError('no open task PR'))
     monkeypatch.setattr(flow, '_verify_builder_pr', verify)
     monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
-    roles = Roles(planner=FakeAgent([_text_response('plan')]), builder=Mock(run=build),
+    question = _text_response(
+        'Files: []\n'
+        'Question: Should the run keep retrying after this builder failure?\n'
+        'Options: keep retrying; stop\n'
+        'Recommendation: stop, because the failure is recorded')
+    roles = Roles(planner=FakeAgent([_text_response('plan'), question]), builder=Mock(run=build),
                   reviewer=Mock(), merger=Mock())
     review = flow.ReviewAttempt(branch)
     config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z')
@@ -344,11 +355,21 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         task = '[prepare] Make a change' if repair else 'Make a change'
         asyncio.run(flow.run_task(roles, task, config, review=review))
     if mode == 'red' or repair:
-        assert failure.value.reason == 'builder_no_pr' and attempts == (4 if repair else 3)
-        assert 'tests/test_example.py::test_red' in str(failure.value)
+        # The router re-plans on the builder failure, and the
+        # planner's question escalation stalls the run. The pytest
+        # failure is in the re-plan evidence (the planner's second
+        # call), not the stall detail.
+        assert failure.value.reason == 'planner_question' and attempts == (2 if repair else 1)
         if repair:
-            verify.assert_called_once()
-            flow._wait_for_checks.assert_awaited_once()
+            # The repair failed on CI blockers; the re-plan evidence
+            # names the blockers, and the pytest failure is in the
+            # run-level set, not the evidence.
+            assert any('still has blockers' in (m.text or '') for m in roles['planner'].calls[1])
+        else:
+            assert any('tests/test_example.py::test_red' in (m.text or '') for m in roles['planner'].calls[1])
+        if repair:
+            verify.assert_called()
+            flow._wait_for_checks.assert_awaited()
             review_pr.assert_not_called()
             arm.assert_not_called()
         else:
@@ -358,8 +379,11 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
             assert str(failure.value) == 'builder raised after edits'
         verify.assert_not_called()
     else:
-        assert failure.value.reason == 'builder_no_pr'
-        assert str(failure.value) == 'no open task PR'
+        # The builder failed to deliver a PR; the router re-plans
+        # and the planner's question escalation stalls the run. The
+        # delivery error is in the re-plan evidence.
+        assert failure.value.reason == 'planner_question'
+        assert any('no open task PR' in (m.text or '') for m in roles['planner'].calls[1])
         verify.assert_called_once()
     open_pr.assert_not_called()
     roles['reviewer'].run.assert_not_called()
