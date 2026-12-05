@@ -114,8 +114,12 @@ def test_builder_no_action_replans_with_new_plan(monkeypatch):
     outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     assert len(roles["planner"].calls) == 2
     assert len(roles["builder"].calls) == 2
+    # The router records every role invocation, including the
+    # empty first builder turn and the re-plan.
     assert [str(o) for o in outputs] == [
         'Files: ["crew/roles.py"]\nplan is ready' + _BEHAVIOR,
+        "",
+        'Files: ["crew/roles.py"]\nrevised plan' + _BEHAVIOR,
         "implemented it", "ok", "done",
     ]
     # The re-plan input names the no-action failure; the second
@@ -263,11 +267,12 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
         # across the re-plan — the accumulation the targeted-pass
         # trap would have hidden.
         replan_input = roles["planner"].calls[2]
+        replan_text = "\n".join(m.text or "" for m in replan_input)
         if outcome == "partial_recovery":
-            assert first not in str(replan_input)
+            assert first not in replan_text
         else:
-            assert f"{first}: fix code — keep the regression assertion" in str(replan_input)
-        assert f"{second}: no decision recorded" in str(replan_input)
+            assert f"{first}: fix code — keep the regression assertion" in replan_text
+        assert f"{second}: no decision recorded" in replan_text
         verify.assert_not_called()
         assert not roles["reviewer"].calls
     assert full_runs == {"recovered": 2, "targeted_pass": 1, "partial_recovery": 2}[outcome]

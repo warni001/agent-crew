@@ -627,9 +627,10 @@ and a new review. The reviewer does not update the task issue directly.
 
 ## Orchestration (thin routing layer, part 1 — verified against agent-framework 1.26.0)
 
-- There is no `agent_framework.magentic` module, and the crew does
-  not build a `SequentialBuilder` workflow. `run_task` is a small
-  state machine over the four roles — planner, builder, reviewer,
+- Sequential lives in `agent_framework.orchestrations` — there is
+  no `agent_framework.magentic` module, and the crew does not build
+  a `SequentialBuilder` workflow. `run_task` is a small state
+  machine over the four roles — planner, builder, reviewer,
   merger — with explicit named transitions, each logged. A failure
   re-runs only the failed role instead of restarting the whole
   chain. Each agent runs on its own fresh session, each receiving

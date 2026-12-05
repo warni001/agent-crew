@@ -204,7 +204,10 @@ def test_vague_behavior_replans(monkeypatch, tmp_path):
     branch, head = "crew/task-278", "a" * 40
     target = tools.TaskPR(branch, 42, head)
     vague = 'Files: ["crew/tools.py"]\nHandles failures gracefully.'
-    planner = FakeAgent([_pair_response(vague), _pair_response(_plan())])
+    # _pair_response appends a valid Behavior section, so the
+    # vague text must go through _text_response to reach the
+    # gate without one.
+    planner = FakeAgent([_text_response(vague), _pair_response(_plan())])
     builder = FakeAgent([_tool_response("pushed PR #42")])
     ledger = Ledger(tmp_path / "ledger.jsonl")
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
