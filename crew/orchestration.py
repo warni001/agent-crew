@@ -180,6 +180,7 @@ class ReviewAttempt:
     no_edit_ship: bool = False
     original_title: str | None = None
     preservation: dict | None = None
+    builder_checkpoints: list[dict] = field(default_factory=list)
     # Routing trace: (from_role, to_role, reason) for every transition
     # the router fired. A cap-exceeded stall names the node it was in
     # and this trace, so the stall stays diagnostic and is the record
@@ -1212,6 +1213,25 @@ async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session:
     raise AssertionError("unreachable")
 
 
+async def _preserve_builder_work(review: ReviewAttempt, *, checkpoint: bool = False) -> None:
+    if (worker := _ACTIVE.get()) is None:
+        return
+    try:
+        result = await worker.preserve(review.branch)
+    except (Exception, asyncio.CancelledError) as exc:
+        if checkpoint and isinstance(exc, asyncio.CancelledError):
+            raise
+        # Don't expose transport diagnostics that may contain signed URLs.
+        result = dict(branch=review.branch, head_sha=None, outcome='failed',
+                      detail='no sandbox confirmation of preservation push')
+    if checkpoint:
+        review.builder_checkpoints.append(result)
+    else:
+        review.preservation = result
+    logging.getLogger(__name__).info('builder %s: %s',
+                                     'checkpoint' if checkpoint else 'preservation', result)
+
+
 async def run_task(
     roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None,
     lessons: list[dict] | None = None, diagnose: Any = None, audit: Any = None,
@@ -1236,17 +1256,8 @@ async def run_task(
         except (Exception, asyncio.CancelledError) as exc:
             # Once review starts, the workspace has already delivered a verified
             # head. In particular, do not recreate a branch after a merge.
-            if review.before is None and (worker := _ACTIVE.get()) is not None:
-                try:
-                    review.preservation = await worker.preserve(review.branch)
-                except (Exception, asyncio.CancelledError):
-                    # Cleanup must not replace the failure being settled, or
-                    # expose transport diagnostics that may contain signed URLs.
-                    review.preservation = dict(
-                        branch=review.branch, head_sha=None, outcome='failed',
-                        detail='no sandbox confirmation of preservation push',
-                    )
-                logging.getLogger(__name__).info('builder preservation: %s', review.preservation)
+            if review.before is None:
+                await _preserve_builder_work(review)
             if isinstance(exc, SandboxUnavailable):
                 raise TaskStalled('sandbox_unavailable', str(exc), review.outputs) from None
             raise
@@ -1454,6 +1465,11 @@ async def _run_task(
                 node = "planner"
                 return
         raise TaskStalled("task_loop_detected", detail, outputs)
+
+    async def replan_after_repair(error: RuntimeError, findings: str, excerpt: str) -> None:
+        await _preserve_builder_work(review, checkpoint=True)
+        await replan(f"builder_failed: {error}", f"PR repair failed: {error}",
+                     classify_pr_failure(findings, review.branch), excerpt)
 
     async def replan(reason: str, evidence: str, signature: FailureSignature | None = None,
                      excerpt: str = "", audit_message: str | None = None) -> None:
@@ -1677,6 +1693,7 @@ async def _run_task(
             previous = response
             log.info("builder response:\n%s", str(response) or "(no text)")
             if outcome != "ready":
+                await _preserve_builder_work(review, checkpoint=True)
                 # Builder attempt bound: at most 3 invocations per
                 # task. A failure on the last attempt stalls instead
                 # of retrying — the run cannot proceed on its own.
@@ -1694,6 +1711,7 @@ async def _run_task(
                 except TaskLimitExceeded as exc:
                     raise cap_stall(exc) from exc
                 except RuntimeError as exc:
+                    await _preserve_builder_work(review, checkpoint=True)
                     await replan(f"builder_failed: {exc}", f"PR check failed: {exc}",
                                  classify_pr_failure(str(exc), review.branch), str(response))
                     continue
@@ -1707,9 +1725,8 @@ async def _run_task(
                         except TaskLimitExceeded as exc:
                             raise cap_stall(exc) from exc
                         except RuntimeError as exc:
-                            await replan(f"builder_failed: {exc}", f"PR repair failed: {exc}",
-                                         classify_pr_failure("\n".join(findings), review.branch),
-                                         "\n".join(findings))
+                            evidence = "\n".join(findings)
+                            await replan_after_repair(exc, evidence, evidence)
                             continue
                         log.info("builder repair response:\n%s", str(previous) or "(no text)")
                         # Keep the final builder response at its pipeline
@@ -1785,8 +1802,7 @@ async def _run_task(
                     except TaskLimitExceeded as exc:
                         raise cap_stall(exc) from exc
                     except RuntimeError as exc:
-                        await replan(f"builder_failed: {exc}", f"PR repair failed: {exc}",
-                                     classify_pr_failure(str(exc), review.branch), notes or text)
+                        await replan_after_repair(exc, str(exc), notes or text)
                         continue
                     review.delivery_status = ""
                     log.info("builder repair response:\n%s", str(previous) or "(no text)")
@@ -1841,9 +1857,8 @@ async def _run_task(
                     except TaskLimitExceeded as exc:
                         raise cap_stall(exc) from exc
                     except RuntimeError as exc:
-                        await replan(f"builder_failed: {exc}", f"PR repair failed: {exc}",
-                                     classify_pr_failure("\n".join(detail), review.branch),
-                                     "\n".join(detail))
+                        evidence = "\n".join(detail)
+                        await replan_after_repair(exc, evidence, evidence)
                         continue
                     review.delivery_status = ""
                     log.info("builder repair response:\n%s", str(previous) or "(no text)")

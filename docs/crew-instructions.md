@@ -611,12 +611,15 @@ with a reason for each grant on a `GrantReasons:` line; the denylist
 floor (env/printenv, git apply, credential access, custom package
 indexes) wins over any grant, and a grant for a denylisted tool stalls
 the run as `grant_denied` instead of running it.
-Before tearing down a failed build or repair, the controller alone may
-checkpoint eligible work as WIP and push it without force to the same
-branch, even if tests are red. This does not authorize a PR, review, or
-merge. The ledger and issue note report the branch, local SHA (or unknown),
-and preservation outcome separately from the original failure.
-A dead sandbox or rejected push can still prevent recovery. The WIP
+Before auditing, re-planning, or stalling on a routed builder or repair
+failure, the controller alone checkpoints eligible work as WIP and pushes
+it without force to the same branch, even if tests are red. The teardown
+fallback still tries to save later work if the attempt raises. Neither
+push authorizes a PR, review, or merge. The run record lists ordered
+`builder_checkpoints` separately from `preservation` (the teardown fallback)
+and the original failure, including
+the branch, local SHA (or unknown), and outcome. A rejected push or a
+sandbox that dies before the push completes can still prevent recovery. The WIP
 commit snapshots the final worktree, not separate staged versions. If the
 index has unresolved conflicts or local history includes protected edits,
 you get a failure report rather than a rewritten or partial history.

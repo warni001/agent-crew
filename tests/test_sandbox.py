@@ -1,6 +1,7 @@
 """Builder tools must fail closed outside an active sandbox."""
 import asyncio
 import inspect
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -83,7 +84,15 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso='2099-01-01T00:00:00Z')
     events = []
     worker = sandbox.Sandbox(None, Mock(), Mock())
-    worker.receive = AsyncMock(side_effect=[dict(ok=True, text=old), dict(ok=True, text=new)])
+    async def receive(message_id, timeout):
+        request = json.loads(worker.request.upload_blob.call_args.args[0])
+        if request['operation'] == 'preserve':
+            raise OSError('checkpoint transport interrupted')
+        assert request['operation'] == 'status'
+        return dict(ok=True, text=next(heads))
+
+    heads = iter([old, new])
+    worker.receive = AsyncMock(side_effect=receive)
     if mode in ('repair-failed', 'repair-preserve-error'):
         async def preserve(task_branch):
             assert task_branch == branch
@@ -164,7 +173,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     elif mode in ('repair-failed', 'repair-preserve-error'):
         with pytest.raises(ValueError, match='repair failed after edits'):
             asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
-        assert events == ['start', old, 'preserve', 'stop']
+        assert events == ['start', 'preserve', old, 'preserve', 'stop']
         if mode == 'repair-preserve-error':
             assert review.preservation['head_sha'] is None
             assert review.preservation['outcome'] == 'failed'
@@ -187,14 +196,13 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
             arm.assert_called_once_with(config.repo, 42, old)
 
 
-@pytest.mark.parametrize('mode', ['red', 'no-pr', 'exception', 'timeout', 'rejected',
+@pytest.mark.parametrize('mode', ['red', 'retry-red', 'audit-interrupted', 'retry-exception',
+                                  'no-pr', 'exception', 'timeout', 'rejected',
                                   'protected-history', 'ignored-history', 'negated-history',
-                                  'wrong-origin', 'unchanged',
+                                  'wrong-origin', 'unchanged', 'pr-check-error',
                                   'repair-inherited-workflow', 'repair-restored-workflow',
                                   'repair-unverified-origin'])
 def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mode):
-    import json
-
     branch = 'crew/task-7'
     ref = f'refs/heads/{branch}'
     origin = str(tmp_path / 'origin.git')
@@ -213,6 +221,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     Path('.gitignore').write_text('ignored\n*.cache\n!keep.cache\n')
     Path('example.txt').write_text('original\n')
     repair = mode.startswith('repair-')
+    post_check = repair or mode == 'pr-check-error'
     workflow = Path('.github/workflows/ci.yml')
     if repair:
         workflow.parent.mkdir(parents=True)
@@ -269,7 +278,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     async def build(**kwargs):
         nonlocal attempts
         attempts += 1
-        if repair:
+        if post_check:
             if attempts == 1:
                 Path('example.txt').write_text('committed\n')
                 git('commit', '-am', 'initial task work')
@@ -318,7 +327,17 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
                 git('commit', '-m', 'remove artifact', '--', artifact)
             elif mode == 'wrong-origin':
                 git('remote', 'set-url', '--push', 'origin', str(tmp_path / 'other.git'))
-        if mode == 'red' or (repair and attempts > 1):
+        if mode in ('retry-red', 'retry-exception') and attempts == 2:
+            assert git('diff', '--cached', '--name-only').splitlines() == [
+                '.github/workflows/do-not-push.yml', 'ignored',
+            ]
+            assert Path('ignored').read_text() == 'not for Git\n'
+            Path('notes.txt').write_text('retry work\n')
+            git('commit', '-m', 'retry work', '--', 'notes.txt')
+            if mode == 'retry-exception':
+                Path('notes.txt').write_text('fallback work\n')
+                raise ValueError('retry raised after edits')
+        if mode in ('red', 'retry-red', 'audit-interrupted', 'retry-exception') or (repair and attempts > 1):
             tools._pytest_failures.get().add('tests/test_example.py::test_red')
         if mode == 'exception':
             raise ValueError('builder raised after edits')
@@ -328,18 +347,24 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
 
     review_pr = Mock()
     arm = Mock()
-    if repair:
+    if post_check:
         def verify_pr(repo, task_branch):
             assert task_branch == branch
             return tools.TaskPR(branch, 42, git('rev-parse', 'HEAD'))
 
         verify = Mock(side_effect=verify_pr)
         monkeypatch.setattr(tools.TaskPR, 'verify', Mock())
-        monkeypatch.setattr(flow, '_wait_for_checks', AsyncMock(return_value=['CI failure']))
+        async def check_error(*args):
+            Path('notes.txt').write_text('work at check failure\n')
+            raise RuntimeError('could not read PR checks')
+
+        checks = (AsyncMock(side_effect=check_error) if mode == 'pr-check-error'
+                  else AsyncMock(return_value=['CI failure']))
+        monkeypatch.setattr(flow, '_wait_for_checks', checks)
         monkeypatch.setattr(flow, '_run_reviewer', review_pr)
         monkeypatch.setattr(tools, 'merge_pr', arm)
     else:
-        verify = Mock(side_effect=RuntimeError('no open task PR'))
+        verify = Mock(side_effect=flow.BuilderPRNotReady('no open task PR'))
     monkeypatch.setattr(flow, '_verify_builder_pr', verify)
     monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
     question = _text_response(
@@ -347,14 +372,71 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         'Question: Should the run keep retrying after this builder failure?\n'
         'Options: keep retrying; stop\n'
         'Recommendation: stop, because the failure is recorded')
-    roles = Roles(planner=FakeAgent([_text_response('plan'), question]), builder=Mock(run=build),
+    class Planner(FakeAgent):
+        async def run(self, messages, *, session):
+            if mode in ('repair-inherited-workflow', 'pr-check-error') and self.calls:
+                remote = git('ls-remote', origin, ref).partition('\t')[0]
+                expected = ('uncommitted repair' if repair else 'work at check failure')
+                assert git(f'--git-dir={origin}', 'show', f'{remote}:notes.txt') == expected
+            return await super().run(messages, session=session)
+
+    roles = Roles(planner=Planner([_text_response('plan'), question]), builder=Mock(run=build),
                   reviewer=Mock(), merger=Mock())
     review = flow.ReviewAttempt(branch)
     config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z')
-    error = {'exception': ValueError, 'timeout': asyncio.CancelledError}.get(mode, flow.TaskStalled)
+    audit_heads = []
+
+    async def audit(*args, **kwargs):
+        if mode in ('red', 'retry-red', 'audit-interrupted', 'retry-exception'):
+            remote = git('ls-remote', origin, ref).partition('\t')[0]
+            assert remote == git('rev-parse', 'HEAD')
+            audit_heads.append(remote)
+        if mode == 'audit-interrupted':
+            # Bypass run_task's exception/cancellation preservation fallback.
+            raise BaseException('batch interrupted before settlement')
+
+    diagnosis_heads = []
+
+    async def diagnose(*args, **kwargs):
+        diagnosis_heads.append(git('ls-remote', origin, ref).partition('\t')[0])
+
+    if mode in ('retry-red', 'retry-exception'):
+        roles['planner'].replies[1] = _text_response('revised plan')
+    error = {'exception': ValueError, 'retry-exception': ValueError,
+             'audit-interrupted': BaseException, 'timeout': asyncio.CancelledError}.get(mode, flow.TaskStalled)
     with pytest.raises(error) as failure:
-        task = '[prepare] Make a change' if repair else 'Make a change'
-        asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
+        task = '[prepare] Make a change' if post_check else 'Make a change'
+        asyncio.run(flow.run_task(roles, task, config, review=review,
+                                  audit=None if mode == 'rejected' else audit, diagnose=diagnose))
+    if mode == 'pr-check-error':
+        assert failure.value.reason == 'planner_question' and attempts == 1
+        assert [row['outcome'] for row in review.builder_checkpoints] == ['pushed']
+        assert seen == [review.builder_checkpoints[0]['head_sha']]
+        review_pr.assert_not_called()
+        arm.assert_not_called()
+        return
+    if mode == 'audit-interrupted':
+        assert str(failure.value) == 'batch interrupted before settlement'
+        assert review.preservation is None
+        assert seen == audit_heads == [git('rev-parse', 'HEAD')]
+        return
+    if mode in ('retry-red', 'retry-exception'):
+        assert attempts == 2
+        assert len(audit_heads) == 1
+        if mode == 'retry-red':
+            assert failure.value.reason == 'task_loop_detected'
+            assert diagnosis_heads == seen
+            assert [row['head_sha'] for row in review.builder_checkpoints] == [audit_heads[0], seen[0]]
+        else:
+            assert str(failure.value) == 'retry raised after edits'
+            assert [row['head_sha'] for row in review.builder_checkpoints] == audit_heads
+        assert seen == [review.preservation['head_sha']]
+        assert seen[0] != audit_heads[0]
+        expected = 'retry work' if mode == 'retry-red' else 'fallback work'
+        assert git('show', f'{seen[0]}:notes.txt') == expected
+        roles['reviewer'].run.assert_not_called()
+        roles['merger'].run.assert_not_called()
+        return
     if mode == 'red' or repair:
         # The router re-plans on the builder failure, and the
         # planner's question escalation stalls the run. The pytest
@@ -379,6 +461,11 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         if mode == 'exception':
             assert str(failure.value) == 'builder raised after edits'
         verify.assert_not_called()
+    elif mode == 'rejected':
+        assert failure.value.reason == 'builder_no_pr'
+        assert 'no open task PR' in str(failure.value)
+        assert [row['outcome'] for row in review.builder_checkpoints] == ['failed']
+        verify.assert_called_once()
     else:
         # The builder failed to deliver a PR; the router re-plans
         # and the planner's question escalation stalls the run. The
