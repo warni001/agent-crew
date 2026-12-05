@@ -162,8 +162,10 @@ def _run(
     raw_stdout: bool = False,
     review_token: str = "",
     env: dict[str, str] | None = None,
+    stdin: str | None = None,
+    success_codes: tuple[int, ...] = (0,),
 ) -> str:
-    """Run a command (no shell), raise on failure.
+    """Run a command (no shell), raise unless its exit code is accepted.
 
     Never pass secrets in `cmd` and never log the environment: `gh`
     reads GH_TOKEN from the environment itself. By default return
@@ -185,8 +187,12 @@ def _run(
         for key in ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                     "GH_DEBUG", "DEBUG"):
             env.pop(key, None)
+    input_options = {} if stdin is None else {
+        "input": stdin.encode("utf-8", errors="surrogateescape") if raw_stdout else stdin,
+    }
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cmd, stdin=subprocess.PIPE if stdin is not None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=not raw_stdout, start_new_session=True, env=env,
     )
     try:
@@ -194,7 +200,7 @@ def _run(
         remaining = remaining_task_seconds()
         task_bounded = remaining is not None and remaining <= timeout
         try:
-            stdout, stderr = proc.communicate(timeout=remaining if task_bounded else timeout)
+            stdout, stderr = proc.communicate(timeout=remaining if task_bounded else timeout, **input_options)
         except subprocess.TimeoutExpired:
             if task_bounded:
                 raise TaskTimeLimitExceeded() from None
@@ -209,6 +215,8 @@ def _run(
         except ProcessLookupError:
             pass
         finally:
+            if stdin is not None:
+                proc.stdin.close()
             proc.stdout.close()
             proc.stderr.close()
             try:
@@ -220,7 +228,7 @@ def _run(
     if review_token:
         # Never log or return subprocess output from the credentialed review.
         stdout = stderr = ""
-    if proc.returncode != 0:
+    if proc.returncode not in success_codes:
         out = _decode(stdout + stderr).strip()
         # Log the failure here, with the command and its output: the
         # framework catches this exception and hands the model a

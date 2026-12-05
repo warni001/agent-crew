@@ -96,9 +96,9 @@ def _preserve_work(branch, initial, origin):
     head = None
     detail = 'could not verify the task checkout'
 
-    def git(*args, env=None):
+    def git(*args, **kwargs):
         return tools._run(['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', *args],
-                          raw_stdout=True, env=env)
+                          raw_stdout=True, **kwargs)
 
     try:
         # Leave time for the worker to report the result to the controller.
@@ -129,9 +129,23 @@ def _preserve_work(branch, initial, origin):
                                 for pattern in tools._RUNTIME_PATTERNS))
 
                 # Refuse protected changes in local history, even if later reverted.
-                committed = git('log', '--format=', '--name-only', '--no-renames', '-m', '-z',
-                                f'{initial}..{head}').split('\0')
-                if any(blocked(path) for path in committed if path):
+                committed = set(git('log', '--format=', '--name-only', '--no-renames', '-m', '-z',
+                                    f'{initial}..{head}').split('\0')) - {''}
+                history_ignored = set()
+                if committed:
+                    # shortcut: use current ignore rules; inspect per-commit rules
+                    # if checkpoints must also enforce rules removed during the task.
+                    matches = git('check-ignore', '--no-index', '--verbose', '-z', '--stdin',
+                                  env=env, stdin='\0'.join(sorted(committed)) + '\0',
+                                  success_codes=(0, 1)).split('\0')[:-1]
+                    # Git emits source, line, pattern, path; ! is a negation.
+                    history_ignored.update(path for pattern, path in zip(matches[2::4], matches[3::4])
+                                           if not pattern.startswith('!'))
+
+                def blocked_in_history(path):
+                    return path in history_ignored or blocked(path)
+
+                if any(blocked_in_history(path) for path in committed):
                     detail = 'could not verify upstream main for protected or ignored files'
                     if git('remote', 'get-url', '--all', 'origin').splitlines() != [origin]:
                         detail = 'origin fetch URL did not match the sandbox bootstrap'
@@ -140,7 +154,7 @@ def _preserve_work(branch, initial, origin):
                     main = git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').strip()
                     if not tools._valid_sha(main):
                         raise ValueError(detail)
-                    if _has_protected_task_edits(git, initial, head, main, blocked):
+                    if _has_protected_task_edits(git, initial, head, main, blocked_in_history):
                         detail = 'local commit history includes protected or ignored files'
                         raise ValueError(detail)
                 paths = git('ls-files', '-co', '--exclude-standard', '-z', env=env).split('\0')

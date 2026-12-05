@@ -181,7 +181,8 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
 
 
 @pytest.mark.parametrize('mode', ['red', 'no-pr', 'exception', 'timeout', 'rejected',
-                                  'protected-history', 'wrong-origin', 'unchanged',
+                                  'protected-history', 'ignored-history', 'negated-history',
+                                  'wrong-origin', 'unchanged',
                                   'repair-inherited-workflow', 'repair-restored-workflow',
                                   'repair-unverified-origin'])
 def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mode):
@@ -202,7 +203,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     git('config', 'user.name', 'Offline Test')
     git('config', 'user.email', 'test@example.com')
     git('remote', 'add', 'origin', origin)
-    Path('.gitignore').write_text('ignored\n')
+    Path('.gitignore').write_text('ignored\n*.cache\n!keep.cache\n')
     Path('example.txt').write_text('original\n')
     repair = mode.startswith('repair-')
     workflow = Path('.github/workflows/ci.yml')
@@ -275,7 +276,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
                 git('commit', '-am', 'upstream CI change')
                 git('push', origin, 'HEAD:refs/heads/main')
                 git('checkout', branch)
-                git('fetch', origin, 'refs/heads/main')
+                git('fetch', '--refmap=', 'origin', 'refs/heads/main')
                 git('merge', '--no-commit', 'FETCH_HEAD')
                 if mode == 'repair-restored-workflow':
                     git('restore', '--source=HEAD', '--staged', '--worktree', str(workflow))
@@ -297,6 +298,13 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
             if mode == 'protected-history':
                 git('commit', '-m', 'protected changes')
                 git('revert', '--no-edit', 'HEAD')
+            elif mode in ('ignored-history', 'negated-history'):
+                artifact = 'scratch\nartifact.cache' if mode == 'ignored-history' else 'keep.cache'
+                Path(artifact).write_text('temporary output\n')
+                git('add', '-f', '--', artifact)
+                git('commit', '-m', 'add artifact', '--', artifact)
+                git('rm', '--', artifact)
+                git('commit', '-m', 'remove artifact', '--', artifact)
             elif mode == 'wrong-origin':
                 git('remote', 'set-url', '--push', 'origin', str(tmp_path / 'other.git'))
         if mode == 'red' or repair:
@@ -370,10 +378,10 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
             assert review.preservation['outcome'] == 'failed'
             detail = 'protected' if mode == 'repair-restored-workflow' else 'origin fetch URL'
             assert detail in review.preservation['detail']
-    elif mode in ('protected-history', 'wrong-origin'):
+    elif mode in ('protected-history', 'ignored-history', 'wrong-origin'):
         assert seen == ['']
         assert review.preservation['outcome'] == 'failed'
-        assert ('protected' if mode == 'protected-history' else 'URL') in review.preservation['detail']
+        assert ('URL' if mode == 'wrong-origin' else 'protected') in review.preservation['detail']
     else:
         assert seen == [head] and head != initial
         assert review.preservation['outcome'] == 'pushed'
