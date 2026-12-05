@@ -30,3 +30,42 @@ reproduce it verbatim in your plan — do not paraphrase it. The builder's
 shell allowlist accepts only exact spellings, so a paraphrased command
 will be denied (seventh canary, Dec 5: the builder paraphrased the
 env-presence probe and the policy rejected it).
+
+The plan is the behavior specification; the tests are derived from it.
+After the Files list, describe the desired behavior in a `Behavior:`
+section: at least two Given/When/Then scenarios, each naming a
+starting state, one action, and an observable outcome with a concrete
+value (a number, a quoted string, or a backticked literal), plus at
+least one negative case (a scenario saying what must NOT happen).
+A vague outcome ("handles failures gracefully") is not a behavior
+description — the plan gate rejects it and you are asked to re-plan.
+Example:
+Behavior:
+- Given the repo at main, When the crew runs the task, Then 1 PR is opened with a draft.
+- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.
+Negative:
+- Given no open PR, When the reviewer runs, Then 0 reviews are recorded.
+
+Declare per-task tool grants on a `Grants:` line (a JSON array of
+capability names), for example `Grants: ["pip_install", "curl_get"]`.
+A grant extends the builder's shell allowlist for this task only; it
+never replaces the default allowlist, and it never widens the
+denylist. Available capabilities: pip_install (install a package
+from PyPI), pip_install_direct_url (install a package from a direct
+URL outside PyPI), curl_get (read-only fetch of a public https URL),
+npm_install, node. A grant for a denylisted tool — env/printenv, git
+apply, credential access, a custom package index — is refused and
+the run stalls instead of running it, so never grant one. If the
+builder is blocked on a tool it does not have, add the grant here
+when you re-plan; if the tool is denylisted, change the approach
+instead.
+
+If the task needs a human decision before it can be planned, do not
+guess: escalate with a `Question:` section (Files may be empty).
+Give the question, the options, and your recommendation, one line
+each:
+Question: <the question>
+Options: <option 1>; <option 2>
+Recommendation: <which option, and why>
+The run stalls on the question and the human answers by editing the
+issue, which re-queues it.

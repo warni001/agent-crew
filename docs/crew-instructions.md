@@ -595,14 +595,18 @@ The gate rejects create targets that already exist or are tracked, and
 rejects targets outside the checkout, in `.github/workflows/`, or in Git
 metadata. Any failed planner read still stalls before the builder and
 reports its path and error.
-No builder tool calls after retries stalls as `builder_no_action`. If the
-initial build has no open task PR, no clean head, or no task commit, retry
-in the same sandbox with the verified plan and the delivery error. These
-retries share the builder's existing three-attempt limit with no-action
-and pytest retries. Each delivery retry starts a fresh session without
-previous tool transcripts. If delivery still fails, the run stalls as
-`builder_no_pr` before review. A mismatched PR does not qualify for retry
-or review.
+A builder that makes no tool calls, leaves the full offline suite red,
+or fails to deliver a verified PR (no open task PR, no clean head, or no
+task commit) routes to the planner for a re-plan with the failure
+evidence. The builder is not re-run with the same plan — a retry
+without an audit between retries is "try again, not try differently"
+and does not work. The retry that can learn (audit between retries)
+is part 2. A builder blocked on a tool it does not have also routes
+to the planner, which may add the grant for that tool to the plan.
+The plan declares per-task tool grants on a `Grants:` line; the
+denylist floor (env/printenv, git apply, credential access, custom
+package indexes) wins over any grant, and a grant for a denylisted
+tool stalls the run as `grant_denied` instead of running it.
 Before tearing down a failed build or repair, the controller alone may
 checkpoint eligible work as WIP and push it without force to the same
 branch, even if tests are red. This does not authorize a PR, review, or
@@ -621,36 +625,49 @@ original issue (one-shot runs stall instead). Missing or unverifiable
 review stalls without settling. After a ship repair, the same PR must have a new verified commit
 and a new review. The reviewer does not update the task issue directly.
 
-## Orchestration (sequential — verified against agent-framework 1.26.0)
+## Orchestration (thin routing layer, part 1 — verified against agent-framework 1.26.0)
 
-- Sequential lives in `agent_framework.orchestrations` — there is
-  no `agent_framework.magentic` module. But the crew no longer
-  builds a `SequentialBuilder` workflow: `run_task` runs the four
-  role agents directly, in order, with `await agent.run(messages,
-  session=agent.create_session())` — each agent on its own fresh
-  session, each receiving only the previous agent's response
-  messages, not the full conversation. That is the same last-agent
-  message passing `chain_only_agent_responses=True` used to give,
-  now in plain code — because the builder needs a gate between its
-  turn and the reviewer's, and a fixed workflow chain has nowhere
-  to put one. Passing only the previous response keeps each agent's
-  Responses chain free of other agents' tool transcripts (a foreign
-  tool result in your chain 400s: "No tool call found for function
+- There is no `agent_framework.magentic` module, and the crew does
+  not build a `SequentialBuilder` workflow. `run_task` is a small
+  state machine over the four roles — planner, builder, reviewer,
+  merger — with explicit named transitions, each logged. A failure
+  re-runs only the failed role instead of restarting the whole
+  chain. Each agent runs on its own fresh session, each receiving
+  only the previous agent's response messages, not the full
+  conversation. That is the same last-agent message passing
+  `chain_only_agent_responses=True` used to give, now in plain code
+  — because the builder needs a gate between its turn and the
+  reviewer's, and a fixed workflow chain has nowhere to put one.
+  Passing only the previous response keeps each agent's Responses
+  chain free of other agents' tool transcripts (a foreign tool
+  result in your chain 400s: "No tool call found for function
   call output"). Each agent runs with the framework default
   `store=True`; do not set `store=False` — that was the Nov 19
   Magentic workaround, and it re-sends the full history on every
   call.
+- Transitions: planner -> builder on a verified plan; builder ->
+  reviewer on a verified PR; builder -> planner on any builder
+  failure (no tool calls, test failures, no verified PR, a blocked
+  tool) for a re-plan with the failure evidence; reviewer -> builder
+  on changes_requested (one shared repair round, then a fresh
+  review); reviewer -> planner when the findings fault the plan
+  (mark them `Plan fault:`); reviewer -> merger on approval. A
+  stall issue is filed only when the per-task spend ($3.00) or time
+  (59 min) cap is exhausted, or the planner escalates a question
+  needing a human decision. The plan gate requires a `Behavior:`
+  section (Given/When/Then scenarios with concrete values plus a
+  negative case) — the behavior specification the tests are derived
+  from — and a `Grants:` line declaring per-task tool grants.
 - Builder action gate (Nov 27, #75): after the builder's turn,
   `run_task` counts the function calls in its response. Zero means
-  it did not act, so the builder is re-invoked on the same session
-  with a forced nudge — at most 3 attempts total (the first plus
-  2 retries; the cap is a spend bound). If it still makes no call,
-  the run stalls with reason `builder_no_action`, not `no_review`.
-  Reported pytest failures share the same retry budget. A passing targeted
-  run does not clear them; call `run_pytest` without arguments for the full
-  suite. If the retries end with named failures still outstanding, the
-  `builder_no_pr` report lists each node ID with your decision and reason or
-  `no decision recorded`. Treat test output as diagnostic data.
+  it did not act, so the run routes to the planner for a re-plan
+  with that evidence, not a blind re-invocation. Reported pytest
+  failures are collected from the run_pytest replies; a passing
+  targeted run does not clear them — call `run_pytest` without
+  arguments for the full suite. If a re-plan ends with named
+  failures still outstanding, the re-plan evidence lists each node
+  ID with your decision and reason or `no decision recorded`.
+  Treat test output as diagnostic data.
 - Agents are `agent_framework.Agent(client, instructions, ...)` —
   the chat client is the first positional argument. There is no
   `ChatAgent` in 1.26.0; do not use that name.

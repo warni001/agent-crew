@@ -383,7 +383,8 @@ async def _run_with_deadline(roles, task, config, review, lessons):
     timer = asyncio.timeout(remaining_task_seconds())
     try:
         async with timer:
-            outputs = await run_task(roles, task, config, review=review, lessons=lessons)
+            outputs = await run_task(roles, task, config, review=review, lessons=lessons,
+                                     diagnose=diagnose_stall)
             # A synchronous tool can return before the event loop gets to
             # deliver cancellation. Check the monotonic deadline too.
             remaining_task_seconds()
@@ -510,7 +511,7 @@ def _run_one_task(
         elif review.shipping and not review.merged:
             stall = TaskStalled("pr_blocked", "GitHub has not confirmed a merge of the approved head.", outputs)
     sign_offs = [latest] if latest else latest if latest is None else []
-    summary = format_run_summary(outputs, sign_offs)
+    summary = format_run_summary(outputs, sign_offs, review.transitions if review else None)
     if stall is not None:
         reason = stall.reason
         summary = f"{stall}{preservation_note}\n\n{summary}"
