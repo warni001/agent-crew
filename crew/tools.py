@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1139,8 +1140,8 @@ def insert_file(path: str, line: int, content: str) -> str:
 # typed, single-purpose function in BUILD_FUNCTIONS; the worker builds
 # its operations dict from that tuple, so they ride the existing
 # blob-mailbox RPC with zero new processes. Each adds a schema to the
-# builder's prompt on every call — that is the cost, and why the list
-# is these six, not a bulk add. No tool here prints or returns a token.
+# builder's prompt on every call, so add only tools with a concrete use.
+# No tool here prints or returns a token.
 def search_files(pattern: str, path: str = ".", max_results: int = 50) -> str:
     """Search the checkout for lines matching a regex, `file:line: text`.
 
@@ -1276,6 +1277,38 @@ def delete_file(path: str) -> str:
         )
     target.unlink()
     return f"deleted {path}"
+
+
+def _file_transfer_paths(src: str, dst: str) -> tuple[Path, Path]:
+    for path in (src, dst):
+        _refuse_protected_path(path)
+        if (_repo_root() / path).is_symlink():
+            raise ValueError(f"refusing symlink {path!r}")
+    source, destination = _inside_repo(src), _inside_repo(dst)
+    if not source.is_file():
+        raise ValueError(f"source must be a regular file: {src!r}")
+    if destination.exists():
+        raise FileExistsError(f"destination already exists: {dst!r}")
+    if not destination.parent.is_dir():
+        raise ValueError(f"destination parent must be an existing directory: {dst!r}")
+    # shortcut: validation assumes no concurrent checkout writers, as in the
+    # worker's serial RPC loop; use directory handles and atomic no-replace
+    # operations if concurrent filesystem mutation is supported.
+    return source, destination
+
+
+def move_file(src: str, dst: str) -> str:
+    """Rename a regular file in the worktree without staging it or overwriting a path."""
+    source, destination = _file_transfer_paths(src, dst)
+    source.rename(destination)
+    return f"moved {src} to {dst}"
+
+
+def copy_file(src: str, dst: str) -> str:
+    """Copy a regular file's bytes and mode in the worktree without overwriting a path."""
+    source, destination = _file_transfer_paths(src, dst)
+    shutil.copy(source, destination)
+    return f"copied {src} to {dst}"
 
 
 def git_diff(ref: str | None = None, path: str | None = None, max_bytes: int = 20000) -> str:
@@ -1534,6 +1567,7 @@ READ_TOOLS = [tool(f) for f in (
 BUILD_FUNCTIONS = (
     read_repo_file, read_file, view_file, create_file, edit_file, insert_file,
     search_files, git_status, fetch_url, install_package, delete_file, git_diff,
+    move_file, copy_file,
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
 )
 BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]

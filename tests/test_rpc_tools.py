@@ -1,11 +1,4 @@
-"""Six RPC tools for common builder tasks (issue #301).
-
-search_files, git_status, fetch_url, install_package, delete_file,
-git_diff — each a small, typed, single-purpose function in
-BUILD_FUNCTIONS; the worker builds its operations dict from that
-tuple, so they ride the existing blob-mailbox RPC. Tests are offline:
-git repos are built in tmp_path, network and pip are stubbed.
-"""
+"""Builder RPC tests against disposable checkouts, with network and pip stubbed."""
 
 from __future__ import annotations
 
@@ -60,12 +53,12 @@ def git_repo(workdir):
     return workdir
 
 
-def test_six_rpc_tools_in_build_functions(tools_mod):
+def test_rpc_tools_in_build_functions(tools_mod):
     names = [f.__name__ for f in tools_mod.BUILD_FUNCTIONS]
     tool_names = [t.name for t in tools_mod.BUILD_TOOLS]
     for name in (
         "search_files", "git_status", "fetch_url",
-        "install_package", "delete_file", "git_diff",
+        "install_package", "delete_file", "git_diff", "move_file", "copy_file",
     ):
         assert name in names, name
         assert name in tool_names, name
@@ -382,6 +375,117 @@ def test_worker_allows_plain_delete(tools_mod, workdir):
     assert result["ok"] is True
     assert result["text"] == "deleted victim.txt"
     assert not (workdir / "victim.txt").exists()
+
+
+@pytest.fixture(params=["move_file", "copy_file"])
+def transfer(request, tools_mod, workdir, monkeypatch):
+    worker = require_crew("sandbox_worker")
+    operations = {func.__name__: func for func in tools_mod.BUILD_FUNCTIONS}
+
+    def forbid_process(*args, **kwargs):
+        pytest.fail("file transfers must not launch subprocesses")
+
+    monkeypatch.setattr(subprocess, "Popen", forbid_process)
+
+    def invoke(src, dst):
+        call = {"operation": request.param, "arguments": {"src": src, "dst": dst}}
+        return asyncio.run(worker.execute(call, operations, "crew/task-303"))
+
+    return request.param, invoke
+
+
+def test_worker_transfers_file(transfer, workdir):
+    operation, invoke = transfer
+    source = workdir / "src.txt"
+    source.write_bytes(b"\x00hello\n")
+    source.chmod(0o751)
+    (workdir / "sub").mkdir()
+    result = invoke("src.txt", "sub/dst.txt")
+    assert result["ok"], result["text"]
+    destination = workdir / "sub/dst.txt"
+    assert destination.read_bytes() == b"\x00hello\n"
+    assert destination.stat().st_mode & 0o777 == 0o751
+    if operation == "move_file":
+        assert not source.exists()
+    else:
+        assert source.read_bytes() == b"\x00hello\n"
+
+
+@pytest.mark.parametrize("argument", ["src", "dst"])
+@pytest.mark.parametrize("case, error", [
+    ("workflow", "protected path"),
+    ("git", "protected path"),
+    ("absolute", "protected path"),
+    ("dotdot", "protected path"),
+    ("outside", "outside the repo"),
+    ("protected_parent_link", "protected path"),
+    ("outside_parent_link", "outside the repo"),
+    ("leaf_link", "refusing symlink"),
+    ("dangling_leaf_link", "refusing symlink"),
+])
+def test_worker_transfer_refuses_unsafe_paths(transfer, workdir, monkeypatch, argument, case, error):
+    _, invoke = transfer
+    root = workdir / "checkout"
+    source = _write(root, "src.txt", "source")
+    protected = _write(root, ".github/workflows/ci.yml", "workflow")
+    config = _write(root, ".git/config", "git config")
+    outside = _write(workdir, "outside.txt", "outside")
+    (root / "sub").mkdir()
+    (root / "protected-link").symlink_to(protected.parent, target_is_directory=True)
+    (root / "outside-link").symlink_to(workdir, target_is_directory=True)
+    (root / "leaf-link").symlink_to("src.txt")
+    (root / "dangling").symlink_to("missing.txt")
+    monkeypatch.chdir(root)
+    unsafe = {
+        "workflow": ".github/workflows/ci.yml",
+        "git": ".git/config",
+        "absolute": str(source),
+        "dotdot": "sub/../src.txt",
+        "outside": "../outside.txt",
+        "protected_parent_link": "protected-link/ci.yml",
+        "outside_parent_link": "outside-link/outside.txt",
+        "leaf_link": "leaf-link",
+        "dangling_leaf_link": "dangling",
+    }[case]
+    args = {"src": "src.txt", "dst": "dst.txt"}
+    args[argument] = unsafe
+    result = invoke(**args)
+    assert not result["ok"] and error in result["text"], result
+    assert source.read_text() == "source"
+    assert protected.read_text() == "workflow"
+    assert config.read_text() == "git config"
+    assert outside.read_text() == "outside"
+    assert not (root / "dst.txt").exists()
+    assert not (root / "missing.txt").exists()
+    assert (root / "leaf-link").readlink() == Path("src.txt")
+    assert (root / "dangling").readlink() == Path("missing.txt")
+
+
+def test_worker_transfer_does_not_overwrite(transfer, workdir):
+    _, invoke = transfer
+    source = _write(workdir, "src.txt", "source")
+    destination = _write(workdir, "dst.txt", "keep me")
+    result = invoke("src.txt", "dst.txt")
+    assert not result["ok"] and "already exists" in result["text"], result
+    assert source.read_text() == "source"
+    assert destination.read_text() == "keep me"
+
+
+@pytest.mark.parametrize("src, dst, error", [
+    ("sub", "dst.txt", "regular file"),
+    ("missing.txt", "dst.txt", "regular file"),
+    ("src.txt", "missing/dst.txt", "existing directory"),
+    ("src.txt", "sub", "already exists"),
+])
+def test_worker_transfer_requires_regular_source_and_new_destination(transfer, workdir, src, dst, error):
+    _, invoke = transfer
+    source = _write(workdir, "src.txt", "source")
+    (workdir / "sub").mkdir()
+    result = invoke(src, dst)
+    assert not result["ok"] and error in result["text"], result
+    assert source.read_text() == "source"
+    assert {path.name for path in workdir.iterdir()} == {"src.txt", "sub"}
+    assert list((workdir / "sub").iterdir()) == []
 
 
 def test_git_diff_no_ref(tools_mod, monkeypatch):
