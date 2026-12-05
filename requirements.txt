@@ -20,6 +20,12 @@ azure-identity==1.27.0
 # agent-framework-openai requires openai>=2.25.0,<4, so this pin
 # stays inside its range.
 openai==3.55.1
+# Direct import in crew/clients.py (LiteLLMChatClient for the azure_ai/
+# Foundry inference route, issue #270). Version is the verified one:
+# the Dec 4 verify-first test proved azure_ai/deepseek-v4 against the
+# Foundry inference endpoint on 1.112.2. The classic path never imports
+# litellm (lazy import inside the LiteLLM client only).
+litellm==1.112.2
 # Durable run ledger in Azure Table Storage.
 azure-data-tables==12.5.0
 # Task mailbox and GitHub App signing (already transitive in the image).

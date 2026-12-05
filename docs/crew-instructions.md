@@ -282,8 +282,24 @@ any limit does not automatically delete a resource group.
   `CREW_MODEL_BUILDER`, `CREW_MODEL_REVIEWER`, or `CREW_MODEL_MERGER` variable.
   If you add a deployment, include its four USD-per-million-token rates in
   `crew/model_prices.json`. Only alias deployments with the same billing rates.
-  Unlisted deployments fail before submitting a request. The bundled rates
-  are not refreshed from Azure Retail Prices.
+  Unlisted deployments fail before submitting a request.
+- Model values take a provider prefix: `azure/<deployment>` (classic
+  Azure OpenAI, the default — a bare deployment name means `azure/`)
+  or `azure_ai/<deployment>` (LiteLLM to the Foundry models endpoint,
+  `https://foundry-gpt-wi3vr36i.services.ai.azure.com/models`).
+  `deepseek-v4` and `deepseek-v3.2` are listed and priced, but no role
+  uses them yet: switching a role is a config change only, and the
+  classic endpoint stays the default until the new route is proven.
+  The models endpoint needs `AZURE_AI_API_KEY` (`AZURE_AI_API_BASE`
+  overrides the derived base). It is Chat Completions only — the
+  Responses API 404s there — and it rejects `tool_choice`, so the
+  LiteLLM client drops exactly `tool_choice: "auto"` (the provider
+  default) before calling LiteLLM.
+- Prices in `crew/model_prices.json` are refreshed by hand with
+  `python3 scripts/refresh-model-prices.py` (queries the Azure Retail
+  Prices API, dedups by meter across regions, updates the table in
+  place). It is a separate operator step, never automatic and never
+  on the crew hot path.
 - Endpoint: `https://foundry-gpt-wi3vr36i.openai.azure.com` (classic
   Azure OpenAI; derived from the Foundry project endpoint
   `https://foundry-gpt-wi3vr36i.services.ai.azure.com/api/projects/crew`)
@@ -659,12 +675,19 @@ in the same PR.
   it reproduces the issue first and re-runs the reproduction plus the
   relevant tests before submit.
 - `crew.clients.build_chat_client(endpoint, model, api_version=None,
-  client_factory=None)` — factory injectable so tests stay offline.
-  The real client is `agent_framework_openai.OpenAIChatClient`,
+  client_factory=None, litellm_api_base=None, litellm_api_key=None,
+  litellm_completion_fn=None)` — factory injectable so tests stay
+  offline. `model` takes a provider prefix: `azure/<deployment>`
+  builds the real client, `agent_framework_openai.OpenAIChatClient`,
   keyword-only args `model=...` (deployment name, e.g.
   `gpt-6-2-sol`), `azure_endpoint=...` (the classic Azure OpenAI
   endpoint, `https://foundry-gpt-wi3vr36i.openai.azure.com`),
-  `credential=...`, `api_version="preview"`.
+  `credential=...`, `api_version="preview"`; `azure_ai/<deployment>`
+  builds `crew.clients.LiteLLMChatClient`, which subclasses the
+  framework's Chat Completions client and swaps only the transport
+  for `litellm.acompletion` (same middleware, same spend tracking,
+  same tool loop; streaming refused). The LiteLLM model string is
+  `azure_ai/<deployment>`, the pricing key is the bare deployment.
   Chat calls go to the classic endpoint, NOT the Foundry project
   endpoint: proven live Nov 19, the project endpoint returns HTTP
   200 with zero usage and no message output even for "Say hello",

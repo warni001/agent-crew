@@ -31,6 +31,32 @@ class ConfigError(ValueError):
 # the classic endpoint is derived from it when AZURE_OPENAI_ENDPOINT
 # is unset, so no bicep change is needed.
 _CLASSIC_ENDPOINT_SUFFIX = ".openai.azure.com"
+# Foundry inference (serverless) endpoint path: the OpenAI-compatible
+# Chat Completions surface for deployed Foundry models. LiteLLM's
+# azure_ai/ provider talks to it (proven Dec 4, 2026 against
+# deepseek-v4). The classic endpoint does NOT serve this path.
+_MODELS_ENDPOINT_SUFFIX = ".services.ai.azure.com"
+_MODELS_ENDPOINT_PATH = "/models"
+
+
+def derive_models_endpoint(value: str) -> str:
+    """Foundry inference endpoint for a Foundry account value.
+
+    ``https://<account>.services.ai.azure.com/api/projects/<project>``,
+    ``https://<account>.cognitiveservices.azure.com/``, and the classic
+    ``https://<account>.openai.azure.com`` all name the same account,
+    whose inference endpoint is ``https://<account>.services.ai.azure.com/models``.
+    An inference endpoint passes through unchanged. Anything else
+    returns "" (not derivable). Mirrors derive_classic_endpoint.
+    """
+    raw = (value or "").rstrip("/")
+    host = urlparse(raw).hostname or ""
+    if host.endswith(_MODELS_ENDPOINT_SUFFIX) and raw.endswith(_MODELS_ENDPOINT_PATH):
+        return raw
+    for suffix in (_MODELS_ENDPOINT_SUFFIX, ".cognitiveservices.azure.com", _CLASSIC_ENDPOINT_SUFFIX):
+        if host.endswith(suffix):
+            return f"https://{host[: -len(suffix)]}{_MODELS_ENDPOINT_SUFFIX}{_MODELS_ENDPOINT_PATH}"
+    return ""
 
 
 def derive_classic_endpoint(value: str) -> str:
@@ -82,6 +108,14 @@ class CrewConfig:
     ledger_path: str = "crew-ledger.jsonl"
     # Full Table URL; mandatory in Container Apps.
     ledger_table_url: str = ""
+    # Foundry inference (azure_ai/) API key (env AZURE_AI_API_KEY).
+    # Only the LiteLLM route needs it: the classic endpoint authenticates
+    # with Entra ID (DefaultAzureCredential), not a key. Empty means
+    # "no azure_ai/ route" — requesting one fails loudly at client build.
+    azure_ai_api_key: str = ""
+    # Explicit Foundry inference endpoint override (env AZURE_AI_API_BASE).
+    # Empty means "derive it from foundry_project_endpoint".
+    azure_ai_api_base: str = ""
     # GitHub webhook HMAC secret (env CREW_WEBHOOK_SECRET). Set at
     # runtime from the vault, like GITHUB_TOKEN; the receiver refuses
     # every delivery without it. Only the receiver mode needs it.
@@ -130,6 +164,14 @@ class CrewConfig:
             return self.azure_openai_endpoint.rstrip("/")
         return derive_classic_endpoint(self.foundry_project_endpoint)
 
+    def resolve_models_endpoint(self) -> str:
+        """Foundry inference endpoint for azure_ai/ chat calls: the
+        explicit AZURE_AI_API_BASE wins, else derive it from the Foundry
+        project/account endpoint. "" means nothing usable was set."""
+        if self.azure_ai_api_base:
+            return self.azure_ai_api_base.rstrip("/")
+        return derive_models_endpoint(self.foundry_project_endpoint)
+
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> CrewConfig:
         """Build config from the environment (or a supplied mapping)."""
@@ -150,6 +192,8 @@ class CrewConfig:
             repo=env.get("CREW_REPO", ALLOWED_REPO),
             foundry_project_endpoint=endpoint,
             azure_openai_endpoint=env.get("AZURE_OPENAI_ENDPOINT", ""),
+            azure_ai_api_key=env.get("AZURE_AI_API_KEY", ""),
+            azure_ai_api_base=env.get("AZURE_AI_API_BASE", ""),
             key_vault_url=env.get("KEY_VAULT_URL", ""),
             github_token=env.get("GITHUB_TOKEN", ""),
             webhook_secret=env.get("CREW_WEBHOOK_SECRET", ""),

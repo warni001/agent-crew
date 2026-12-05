@@ -8,9 +8,21 @@
     },
     "gpt-6-2-sol": {
       "input": 2.0,
-      "cached_input": 0.10,
-      "cache_write_input": 2.50,
+      "cached_input": 0.1,
+      "cache_write_input": 2.5,
       "output": 10.0
+    },
+    "deepseek-v3.2": {
+      "input": 0.62,
+      "cached_input": 0.31,
+      "cache_write_input": 0.62,
+      "output": 1.85
+    },
+    "deepseek-v4": {
+      "input": 1.925,
+      "cached_input": 0.165,
+      "cache_write_input": 1.925,
+      "output": 3.828
     }
   },
   "aliases": {
