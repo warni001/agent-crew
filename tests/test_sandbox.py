@@ -72,7 +72,7 @@ def test_missing_sandbox_configuration_stalls_before_service_calls(monkeypatch, 
         call.assert_not_called()
 
 
-@pytest.mark.parametrize('mode', ['repair', 'broken', 'no-edit'])
+@pytest.mark.parametrize('mode', ['repair', 'repair-failed', 'repair-preserve-error', 'broken', 'no-edit'])
 def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     from crew.ledger import Ledger
     from test_ship import snapshot
@@ -83,6 +83,14 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     events = []
     worker = sandbox.Sandbox(None, Mock(), Mock())
     worker.receive = AsyncMock(side_effect=[dict(ok=True, text=old), dict(ok=True, text=new)])
+    if mode in ('repair-failed', 'repair-preserve-error'):
+        async def preserve(task_branch):
+            assert task_branch == branch
+            events.append('preserve')
+            if mode == 'repair-preserve-error':
+                raise RuntimeError('checkpoint transport interrupted')
+            return dict(branch=branch, head_sha=new, outcome='pushed')
+        worker.preserve = preserve
     if mode == 'broken':
         worker.request.upload_blob.side_effect = OSError('fake transport failure')
 
@@ -107,6 +115,8 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
                 # The framework may swallow the tool's exception; the gate must not.
                 with pytest.raises(sandbox.SandboxUnavailable):
                     await worker.call('run_shell', {'command': 'pwd'})
+            if mode in ('repair-failed', 'repair-preserve-error') and len(self.calls) == 3:
+                raise ValueError('repair failed after edits')
             return response
 
     async def approve(**kwargs):
@@ -128,7 +138,9 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(tools, '_pr_view', view)
     monkeypatch.setattr(tools, '_run', gh)
     monkeypatch.setattr(tools, 'list_open_prs', Mock(return_value='[{"number":42}]'))
-    monkeypatch.setattr(tools, '_ship_findings', Mock(side_effect=[['CI failure'], []] if mode == 'repair' else [[]]))
+    monkeypatch.setattr(tools, '_ship_findings', Mock(
+        side_effect=[['CI failure'], []] if mode.startswith('repair') else [[]],
+    ))
     monkeypatch.setattr(tools, 'merge_pr', arm := Mock(return_value='PR_node'))
     monkeypatch.setattr(flow, '_watch_auto_merge', AsyncMock(return_value=[]))
     builder = Builder([_text_response(''), _tool_response('pushed'), _tool_response('repaired')])
@@ -141,7 +153,20 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
             asyncio.run(flow.run_task(roles, task, config, review=review))
         assert stalled.value.reason == 'sandbox_unavailable'
         assert events == ['start', 'stop']
+        assert review.preservation['head_sha'] is None
+        assert review.preservation['outcome'] == 'failed'
         assert len(builder.calls) == 1
+        arm.assert_not_called()
+    elif mode in ('repair-failed', 'repair-preserve-error'):
+        with pytest.raises(ValueError, match='repair failed after edits'):
+            asyncio.run(flow.run_task(roles, task, config, review=review))
+        assert events == ['start', old, 'preserve', 'stop']
+        if mode == 'repair-preserve-error':
+            assert review.preservation['head_sha'] is None
+            assert review.preservation['outcome'] == 'failed'
+        else:
+            assert review.preservation['head_sha'] == new
+            assert review.preservation['outcome'] == 'pushed'
         arm.assert_not_called()
     else:
         outputs = asyncio.run(flow.run_task(roles, task, config, review=review))
@@ -154,6 +179,221 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
             assert events == [old] and not builder.calls
             arm.assert_called_once_with(config.repo, 42, old)
 
+
+@pytest.mark.parametrize('mode', ['red', 'no-pr', 'exception', 'timeout', 'rejected',
+                                  'protected-history', 'ignored-history', 'negated-history',
+                                  'wrong-origin', 'unchanged',
+                                  'repair-inherited-workflow', 'repair-restored-workflow',
+                                  'repair-unverified-origin'])
+def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mode):
+    import json
+
+    branch = 'crew/task-7'
+    ref = f'refs/heads/{branch}'
+    origin = str(tmp_path / 'origin.git')
+    work = tmp_path / 'checkout'
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    def git(*args):
+        return tools._run(['git', *args])
+
+    git('init', '--bare', origin)
+    git('init', '-b', branch)
+    git('config', 'user.name', 'Offline Test')
+    git('config', 'user.email', 'test@example.com')
+    git('remote', 'add', 'origin', origin)
+    Path('.gitignore').write_text('ignored\n*.cache\n!keep.cache\n')
+    Path('example.txt').write_text('original\n')
+    repair = mode.startswith('repair-')
+    workflow = Path('.github/workflows/ci.yml')
+    if repair:
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text('name: original\n')
+    git('add', '.')
+    git('commit', '-m', 'start')
+    initial = git('rev-parse', 'HEAD')
+    git('push', 'origin', f'{initial}:refs/heads/main')
+    if repair:
+        git('fetch', 'origin', 'refs/heads/main:refs/remotes/origin/main')
+    if mode == 'rejected':
+        git('push', 'origin', f'{initial}:{ref}')
+        # Make the task branch diverge without changing the builder checkout.
+        tree = git('rev-parse', 'HEAD^{tree}')
+        other = git('commit-tree', tree, '-p', initial, '-m', 'parallel work')
+        git('push', 'origin', f'{other}:{ref}')
+
+    open_pr = Mock(side_effect=AssertionError('must not open a PR'))
+    operations = {
+        'open_pr': open_pr,
+        'preserve': lambda: sandbox_worker._preserve_work(branch, initial, origin),
+    }
+    worker = sandbox.Sandbox(None, Mock(), Mock())
+
+    async def receive(message_id, timeout):
+        request = json.loads(worker.request.upload_blob.call_args.args[0])
+        return await sandbox_worker.execute(request, operations, branch)
+
+    worker.receive = receive
+    seen = []
+
+    @asynccontextmanager
+    async def start(config, task_branch):
+        assert task_branch == branch
+        marker = sandbox._ACTIVE.set(worker)
+        try:
+            yield worker
+        finally:
+            sandbox._ACTIVE.reset(marker)
+            seen.append(git('ls-remote', origin, ref).partition('\t')[0])
+            if mode == 'repair-inherited-workflow':
+                assert review.preservation['outcome'] == 'pushed'
+                assert seen[-1] == review.preservation['head_sha']
+                assert tools._run(['git', f'--git-dir={origin}', 'show', f'{ref}:{workflow}'],
+                                  raw_stdout=True) == upstream_workflow
+                assert git(f'--git-dir={origin}', 'show', f'{ref}:notes.txt') == 'uncommitted repair'
+
+    class Roles(dict):
+        open_builder = staticmethod(start)
+
+    attempts = 0
+    upstream_workflow = 'name: on main\n'
+
+    async def build(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if repair:
+            if attempts == 1:
+                Path('example.txt').write_text('committed\n')
+                git('commit', '-am', 'initial task work')
+                git('push', 'origin', f'HEAD:{ref}')
+                return _tool_response('initial PR already open')
+            if attempts == 2:
+                # Advance main after the build, without updating the local
+                # origin/main tracking ref when the repair fetches the tip.
+                git('checkout', '--detach', initial)
+                workflow.write_text(upstream_workflow)
+                git('commit', '-am', 'upstream CI change')
+                git('push', origin, 'HEAD:refs/heads/main')
+                # The push updates the local origin/main tracking ref as a
+                # side effect; restore it so the test observes the
+                # repair's fetch, not the mock's push.
+                git('update-ref', 'refs/remotes/origin/main', initial)
+                git('checkout', branch)
+                git('fetch', '--refmap=', 'origin', 'refs/heads/main')
+                git('merge', '--no-commit', 'FETCH_HEAD')
+                if mode == 'repair-restored-workflow':
+                    git('restore', '--source=HEAD', '--staged', '--worktree', str(workflow))
+                git('commit', '-m', 'merge main during repair')
+                Path('notes.txt').write_text('uncommitted repair\n')
+                if mode == 'repair-unverified-origin':
+                    git('remote', 'set-url', '--push', 'origin', origin)
+                    git('remote', 'set-url', 'origin', str(tmp_path / 'other.git'))
+        elif attempts == 1 and mode != 'unchanged':
+            Path('example.txt').write_text('committed\n')
+            git('commit', '-am', 'partial work')
+            Path('notes.txt').write_text('uncommitted\n')
+            Path('ignored').write_text('not for Git\n')
+            git('add', '-f', 'ignored')
+            workflows = Path('.github/workflows')
+            workflows.mkdir(parents=True)
+            (workflows / 'do-not-push.yml').touch()
+            git('add', '.github')
+            if mode == 'protected-history':
+                git('commit', '-m', 'protected changes')
+                git('revert', '--no-edit', 'HEAD')
+            elif mode in ('ignored-history', 'negated-history'):
+                artifact = 'scratch\nartifact.cache' if mode == 'ignored-history' else 'keep.cache'
+                Path(artifact).write_text('temporary output\n')
+                git('add', '-f', '--', artifact)
+                git('commit', '-m', 'add artifact', '--', artifact)
+                git('rm', '--', artifact)
+                git('commit', '-m', 'remove artifact', '--', artifact)
+            elif mode == 'wrong-origin':
+                git('remote', 'set-url', '--push', 'origin', str(tmp_path / 'other.git'))
+        if mode == 'red' or repair:
+            tools._pytest_failures.get().add('tests/test_example.py::test_red')
+        if mode == 'exception':
+            raise ValueError('builder raised after edits')
+        if mode == 'timeout':
+            raise asyncio.CancelledError
+        return _tool_response('incomplete')
+
+    review_pr = Mock()
+    arm = Mock()
+    if repair:
+        def verify_pr(repo, task_branch):
+            assert task_branch == branch
+            return tools.TaskPR(branch, 42, git('rev-parse', 'HEAD'))
+
+        verify = Mock(side_effect=verify_pr)
+        monkeypatch.setattr(tools.TaskPR, 'verify', Mock())
+        monkeypatch.setattr(flow, '_wait_for_checks', AsyncMock(return_value=['CI failure']))
+        monkeypatch.setattr(flow, '_run_reviewer', review_pr)
+        monkeypatch.setattr(tools, 'merge_pr', arm)
+    else:
+        verify = Mock(side_effect=RuntimeError('no open task PR'))
+    monkeypatch.setattr(flow, '_verify_builder_pr', verify)
+    monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
+    roles = Roles(planner=FakeAgent([_text_response('plan')]), builder=Mock(run=build),
+                  reviewer=Mock(), merger=Mock())
+    review = flow.ReviewAttempt(branch)
+    config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z')
+    error = {'exception': ValueError, 'timeout': asyncio.CancelledError}.get(mode, flow.TaskStalled)
+    with pytest.raises(error) as failure:
+        task = '[prepare] Make a change' if repair else 'Make a change'
+        asyncio.run(flow.run_task(roles, task, config, review=review))
+    if mode == 'red' or repair:
+        assert failure.value.reason == 'builder_no_pr' and attempts == (4 if repair else 3)
+        assert 'tests/test_example.py::test_red' in str(failure.value)
+        if repair:
+            verify.assert_called_once()
+            flow._wait_for_checks.assert_awaited_once()
+            review_pr.assert_not_called()
+            arm.assert_not_called()
+        else:
+            verify.assert_not_called()
+    elif mode in ('exception', 'timeout'):
+        if mode == 'exception':
+            assert str(failure.value) == 'builder raised after edits'
+        verify.assert_not_called()
+    else:
+        assert failure.value.reason == 'builder_no_pr'
+        assert str(failure.value) == 'no open task PR'
+        verify.assert_called_once()
+    open_pr.assert_not_called()
+    roles['reviewer'].run.assert_not_called()
+    roles['merger'].run.assert_not_called()
+
+    head = git('rev-parse', 'HEAD')
+    assert review.preservation['branch'] == branch
+    assert review.preservation['head_sha'] == head
+    if mode == 'unchanged':
+        assert seen == ['']
+        assert review.preservation['outcome'] == 'unchanged'
+    elif mode == 'rejected':
+        assert seen == [other]
+        assert review.preservation['outcome'] == 'failed'
+        assert 'push' in review.preservation['detail']
+    elif repair:
+        assert git('rev-parse', 'refs/remotes/origin/main') == initial
+        if mode != 'repair-inherited-workflow':
+            assert seen == [git('rev-parse', 'HEAD^1')]
+            assert review.preservation['outcome'] == 'failed'
+            detail = 'protected' if mode == 'repair-restored-workflow' else 'origin fetch URL'
+            assert detail in review.preservation['detail']
+    elif mode in ('protected-history', 'ignored-history', 'wrong-origin'):
+        assert seen == ['']
+        assert review.preservation['outcome'] == 'failed'
+        assert ('URL' if mode == 'wrong-origin' else 'protected') in review.preservation['detail']
+    else:
+        assert seen == [head] and head != initial
+        assert review.preservation['outcome'] == 'pushed'
+        assert git('show', f'{head}:example.txt') == 'committed'
+        assert git('show', f'{head}:notes.txt') == 'uncommitted'
+        assert set(git('ls-tree', '-r', '--name-only', head).splitlines()) == {
+            '.gitignore', 'example.txt', 'notes.txt',
+        }
 
 def test_worker_bootstrap_uses_fresh_checkout(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)

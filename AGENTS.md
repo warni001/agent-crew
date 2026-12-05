@@ -64,7 +64,9 @@ Planner, Builder, Reviewer, Merger. Read this file first, then
 - **Pin:** `agent-framework==1.26.0` exactly. Versions 1.26.1/1.26.2
   were hijacked and removed — never install them.
 - **Tests:** offline only. Mock the chat clients and the `gh`
-  CLI. Run `pytest` before every push; failed tests do not push.
+  CLI. Run `pytest` before every builder push; failed tests do not
+  qualify for a PR or review. Only controller cleanup may push WIP from
+  a failed build to the task branch for debugging.
 - **Address the reader as "you".** Never refer to anyone in the
   third person in docs or code.
 

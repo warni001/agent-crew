@@ -772,6 +772,36 @@ def _stall_mocks(main_mod, monkeypatch):
     return stalled, close, tag
 
 
+@pytest.mark.parametrize('stalled', [True, False])
+def test_preservation_report_keeps_original_failure(main_mod, config_mod, ledger_mod, tmp_path,
+                                                     monkeypatch, stalled):
+    ledger = make_ledger(ledger_mod, tmp_path)
+    config = make_config(config_mod, CREW_LEDGER_PATH=str(ledger.path))
+    result = dict(branch='crew/task-42', head_sha=HEAD, outcome='failed', detail='push rejected')
+    error = 'original builder evidence'
+
+    async def run(*args, review, **kwargs):
+        review.preservation = result
+        if stalled:
+            raise main_mod.TaskStalled('builder_no_pr', error, [])
+        raise main_mod.TaskLimitExceeded('task_time_limit', error)
+
+    monkeypatch.setattr(main_mod, 'build_roles', mock.Mock())
+    monkeypatch.setattr(main_mod, 'run_task', run)
+    monkeypatch.setattr(main_mod, 'stall_fix_source', mock.Mock(return_value=None))
+    report, close, _ = _stall_mocks(main_mod, monkeypatch)
+    assert main_mod.run_one_task(config, ledger, 'fix it', 42) == 1
+    event = ledger.entries()[-2]
+    assert event['preservation'] == result
+    assert event['reason'] == ('builder_no_pr' if stalled else 'task_time_limit')
+    assert event['evidence' if stalled else 'error'] == error
+    note = close.call_args.args[2]
+    for text in (error, 'crew/task-42', HEAD, 'push rejected'):
+        assert text in note
+    if stalled:
+        assert 'push rejected' in report.call_args.args[2]
+
+
 def test_stalled_run_closes_and_tags_original_issue(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
     path = str(tmp_path / "ledger.jsonl")
     config = make_config(config_mod, CREW_LEDGER_PATH=path)

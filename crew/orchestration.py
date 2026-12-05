@@ -132,6 +132,7 @@ class ReviewAttempt:
     merged: bool = False
     no_edit_ship: bool = False
     original_title: str | None = None
+    preservation: dict | None = None
 
     def note_delivery(self, detail: str) -> None:
         self.delivery_status = f"PR #{self.target.number} at {self.target.head}: {detail}"
@@ -738,16 +739,35 @@ async def run_task(
     roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None,
     lessons: list[dict] | None = None,
 ) -> list[Any]:
+    managed = review is not None
+    if review is None:
+        review = ReviewAttempt(tools.task_branch_name(None, task))
     async with AsyncExitStack() as stack:
         try:
-            return await _run_task(roles, task, config, stack, review=review, lessons=lessons)
-        except SandboxUnavailable as exc:
-            raise TaskStalled('sandbox_unavailable', str(exc), review.outputs if review else []) from None
+            return await _run_task(roles, task, config, stack, review=review, lessons=lessons,
+                                   managed=managed)
+        except (Exception, asyncio.CancelledError) as exc:
+            # Once review starts, the workspace has already delivered a verified
+            # head. In particular, do not recreate a branch after a merge.
+            if review.before is None and (worker := _ACTIVE.get()) is not None:
+                try:
+                    review.preservation = await worker.preserve(review.branch)
+                except (Exception, asyncio.CancelledError):
+                    # Cleanup must not replace the failure being settled, or
+                    # expose transport diagnostics that may contain signed URLs.
+                    review.preservation = dict(
+                        branch=review.branch, head_sha=None, outcome='failed',
+                        detail='no sandbox confirmation of preservation push',
+                    )
+                logging.getLogger(__name__).info('builder preservation: %s', review.preservation)
+            if isinstance(exc, SandboxUnavailable):
+                raise TaskStalled('sandbox_unavailable', str(exc), review.outputs) from None
+            raise
 
 
 async def _run_task(
     roles: dict[str, Any], task: str, config: CrewConfig, stack: AsyncExitStack, *,
-    review: ReviewAttempt | None, lessons: list[dict] | None,
+    review: ReviewAttempt, lessons: list[dict] | None, managed: bool,
 ) -> list[Any]:
     """Run one task through the crew, planner -> builder -> reviewer
     -> merger, in that order. `roles` is the dict `build_roles`
@@ -787,9 +807,6 @@ async def _run_task(
     # Use only the original title/first line; model output and issue body
     # cannot convert a prepare-only run into a ship request.
     # Rewritten heartbeat text, issue bodies and agent replies cannot set the mode.
-    managed = review is not None
-    if review is None:
-        review = ReviewAttempt(tools.task_branch_name(None, task))
     title = review.original_title
     if title is None:
         title = task.partition("\n")[0]

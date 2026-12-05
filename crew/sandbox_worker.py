@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
 import tempfile
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import httpx
 
 from . import tools
 from .sandbox import encode, read_message
+from .spend import TaskLimitExceeded, task_limits
 
 
 # Token env vars that must never be visible inside the builder Job.
@@ -72,6 +75,113 @@ def checkout(root, bootstrap):
     return branch, token
 
 
+def _has_protected_task_edits(git, initial, head, main, blocked):
+    for line in git('rev-list', '--parents', f'{initial}..{head}', f'^{main}').splitlines():
+        commit, *parents = line.split()
+        if len(parents) > 1:
+            # A merge may inherit protected paths from main, but its result
+            # must not change them relative to a verified upstream parent.
+            upstream = [parent for parent in parents if not git('rev-list', '-1', parent, f'^{main}')]
+            parents = upstream or parents
+        for base in parents or ['--root']:
+            paths = git('diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z',
+                        base, commit).split('\0')
+            if any(blocked(path) for path in paths if path):
+                return True
+    return False
+
+
+def _preserve_work(branch, initial, origin):
+    """Snapshot the failed worktree on the task branch, without using its index."""
+    head = None
+    detail = 'could not verify the task checkout'
+
+    def git(*args, **kwargs):
+        return tools._run(['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', *args],
+                          raw_stdout=True, **kwargs)
+
+    try:
+        # Leave time for the worker to report the result to the controller.
+        with task_limits(float('inf'), 0.5):
+            if not tools._BRANCH_RE.fullmatch(branch) or git('branch', '--show-current').strip() != branch:
+                raise ValueError('not on the task branch')
+            head = git('rev-parse', 'HEAD').strip()
+            if not tools._valid_sha(head) or not tools._valid_sha(initial):
+                raise ValueError('invalid commit ID')
+            if git('remote', 'get-url', '--push', '--all', 'origin').splitlines() != [origin]:
+                detail = 'origin push URL did not match the sandbox bootstrap'
+                raise ValueError(detail)
+            git('merge-base', '--is-ancestor', initial, head)
+            detail = 'could not snapshot eligible files'
+            if git('ls-files', '--unmerged', '-z') or (Path('.git') / 'MERGE_HEAD').exists():
+                detail = 'cannot snapshot an unfinished merge or unmerged index'
+                raise ValueError(detail)
+            with tempfile.TemporaryDirectory(prefix='crew-wip-') as directory:
+                env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
+                git('read-tree', head, env=env)
+                ignored = set(git('ls-files', '-ci', '--exclude-standard', '-z', env=env).split('\0'))
+                ignored.update(git('ls-files', '-oi', '--exclude-standard', '-z', env=env).split('\0'))
+
+                def blocked(path):
+                    return (path in ignored or Path(path).is_relative_to('.github/workflows')
+                            or path == 'crew-ledger.jsonl' or any(
+                                part != '.env.example' and fnmatchcase(part, pattern) for part in Path(path).parts
+                                for pattern in tools._RUNTIME_PATTERNS))
+
+                # Refuse protected changes in local history, even if later reverted.
+                committed = set(git('log', '--format=', '--name-only', '--no-renames', '-m', '-z',
+                                    f'{initial}..{head}').split('\0')) - {''}
+                history_ignored = set()
+                if committed:
+                    # shortcut: use current ignore rules; inspect per-commit rules
+                    # if checkpoints must also enforce rules removed during the task.
+                    matches = git('check-ignore', '--no-index', '--verbose', '-z', '--stdin',
+                                  env=env, stdin='\0'.join(sorted(committed)) + '\0',
+                                  success_codes=(0, 1)).split('\0')[:-1]
+                    # Git emits source, line, pattern, path; ! is a negation.
+                    history_ignored.update(path for pattern, path in zip(matches[2::4], matches[3::4])
+                                           if not pattern.startswith('!'))
+
+                def blocked_in_history(path):
+                    return path in history_ignored or blocked(path)
+
+                if any(blocked_in_history(path) for path in committed):
+                    detail = 'could not verify upstream main for protected or ignored files'
+                    if git('remote', 'get-url', '--all', 'origin').splitlines() != [origin]:
+                        detail = 'origin fetch URL did not match the sandbox bootstrap'
+                        raise ValueError(detail)
+                    git('fetch', '--no-tags', '--refmap=', 'origin', 'refs/heads/main')
+                    main = git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').strip()
+                    if not tools._valid_sha(main):
+                        raise ValueError(detail)
+                    if _has_protected_task_edits(git, initial, head, main, blocked_in_history):
+                        detail = 'local commit history includes protected or ignored files'
+                        raise ValueError(detail)
+                paths = git('ls-files', '-co', '--exclude-standard', '-z', env=env).split('\0')
+                eligible = [path for path in paths if path and not blocked(path)]
+                if eligible:
+                    pathspec = Path(directory) / 'paths'
+                    pathspec.write_bytes(b'\0'.join(map(os.fsencode, eligible)) + b'\0')
+                    git('--literal-pathspecs', 'add', '-A', f'--pathspec-from-file={pathspec}',
+                        '--pathspec-file-nul', env=env)
+                staged = git('diff', '--cached', '--name-only', '--no-renames', '-z', env=env)
+                if any(blocked(path) for path in staged.split('\0') if path):
+                    detail = 'snapshot contains protected or ignored files'
+                    raise ValueError(detail)
+                if staged:
+                    git('commit', '--no-gpg-sign', '-m', 'WIP: preserve failed crew task', env=env)
+                    head = git('rev-parse', 'HEAD').strip()
+            if head == initial:
+                return dict(head_sha=head, outcome='unchanged', detail='no eligible changes to push')
+            detail = 'push failed or was rejected; remote update not confirmed'
+            git('-c', 'remote.origin.mirror=false', 'push', '--no-follow-tags',
+                '--recurse-submodules=no', 'origin', f'{head}:refs/heads/{branch}')
+    except (OSError, RuntimeError, ValueError, TaskLimitExceeded):
+        # Git diagnostics may contain credentials or checkout-controlled text.
+        return dict(head_sha=head if tools._valid_sha(head) else None, outcome='failed', detail=detail)
+    return dict(head_sha=head, outcome='pushed', detail='saved to the task branch')
+
+
 async def execute(request, operations, branch):
     failures = set()
     marker = tools._pytest_failures.set(failures)
@@ -94,6 +204,8 @@ async def execute(request, operations, branch):
                 ):
                     raise ValueError('refusing protected edit path')
             text = operations[name](**args)
+            if name == 'preserve':
+                text = json.dumps(text)
             if inspect.isawaitable(text):
                 text = await text
         return dict(ok=True, text=text, failures=sorted(failures))
@@ -129,6 +241,9 @@ async def serve(request_url, response_url):
             # the second layer in case something re-sets them later.
             _drop_token_env_vars()
             operations = {func.__name__: func for func in tools.BUILD_FUNCTIONS}
+            operations['preserve'] = lambda: _preserve_work(
+                branch, bootstrap['commit'], f"https://github.com/{bootstrap['repo']}.git",
+            )
             # Clean env: the builder's shell sees only the vars it needs
             # (PATH, HOME, GH_CONFIG_DIR, GH_HOST and the git/gh prompt
             # flags). The installation token reaches git/gh through the

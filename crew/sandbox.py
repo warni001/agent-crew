@@ -25,7 +25,7 @@ from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobServiceClient, BlobSasPermissions, generate_blob_sas
 
 from . import jobs, tools
-from .spend import TaskLimitExceeded, remaining_task_seconds
+from .spend import TaskLimitExceeded, remaining_task_seconds, task_limits
 
 MAX_MESSAGE = 512 * 1024
 JOB_SECONDS = 3600
@@ -115,14 +115,35 @@ class Sandbox:
             await asyncio.sleep(1)
         raise SandboxUnavailable('builder sandbox did not respond')
 
-    async def call(self, name, kwargs):
+    async def preserve(self, branch):
+        # Best-effort cleanup after even a task timeout. Allow the worker a
+        # short window to finish its checkpoint before revoking its token.
+        result = dict(branch=branch, head_sha=None, outcome='failed',
+                      detail='no sandbox confirmation of preservation push')
+        try:
+            with task_limits(float('inf'), 0.75):
+                async with asyncio.timeout(remaining_task_seconds()):
+                    reply = await self.call('preserve', {}, timeout=40)
+            data = json.loads(reply['text'])
+            head, outcome, detail = (data[k] for k in ('head_sha', 'outcome', 'detail'))
+            if (reply['ok'] and isinstance(detail, str) and detail.isprintable()
+                    and outcome in ('pushed', 'unchanged', 'failed')
+                    and (tools._valid_sha(head) or (head is None and outcome == 'failed'))):
+                result.update(head_sha=head, outcome=outcome, detail=detail)
+        except Exception:
+            # Transport errors can contain signed URLs; keep the generic result.
+            pass
+        return result
+
+    async def call(self, name, kwargs, *, timeout=320):
         async with self.lock:
-            self.check()
+            if name != 'preserve':
+                self.check()
             msg_id = uuid4().hex
             data = encode(dict(id=msg_id, operation=name, arguments=kwargs))
             try:
                 self.request.upload_blob(data, overwrite=True)
-                reply = await self.receive(msg_id, 320)
+                reply = await self.receive(msg_id, timeout)
                 if type(reply.get('ok')) is not bool or not isinstance(reply.get('text'), str):
                     raise ValueError('invalid tool response')
             except (TaskLimitExceeded, asyncio.CancelledError):
