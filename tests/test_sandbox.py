@@ -163,7 +163,7 @@ def test_worker_bootstrap_uses_fresh_checkout(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(tools, '_run', Mock(return_value=''))
     bootstrap = dict(repo=tools.ALLOWED_REPO, branch='crew/task-7', commit='a' * 40,
-                     token='fake_worker_token')
+                     token='ghs_' + 'a' * 100)
     checkouts = []
     for attempt in ('first', 'second'):
         root = tmp_path / attempt
@@ -175,6 +175,32 @@ def test_worker_bootstrap_uses_fresh_checkout(monkeypatch, tmp_path):
         Path('scratch').touch()
         assert (Path(os.environ['GH_CONFIG_DIR']) / 'hosts.yml').stat().st_mode & 0o777 == 0o600
     assert checkouts == [tmp_path / 'first/checkout', tmp_path / 'second/checkout']
+
+
+def _checkout_with_token(monkeypatch, tmp_path, token):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tools, '_run', Mock(return_value=''))
+    root = tmp_path / 'root'
+    root.mkdir()
+    bootstrap = dict(repo=tools.ALLOWED_REPO, branch='crew/task-7', commit='a' * 40,
+                     token=token)
+    return sandbox_worker.checkout(root, bootstrap), root
+
+
+def test_worker_checkout_accepts_ghs_token_with_dash_and_dot(monkeypatch, tmp_path):
+    # GitHub installation tokens are 390 chars, start with ghs_, and contain
+    # '-' and '.' — the old [A-Za-z0-9_]+ check rejected every real token,
+    # which is why the re-run canary's worker died in checkout().
+    token = 'ghs_' + 'a' * 200 + '-' + 'b' * 100 + '.' + 'c' * 84
+    assert len(token) == 390
+    (branch, returned), root = _checkout_with_token(monkeypatch, tmp_path, token)
+    assert (branch, returned) == ('crew/task-7', token)
+    assert (root / 'home' / 'gh' / 'hosts.yml').read_text().count(token) == 1
+
+
+def test_worker_checkout_rejects_non_ghs_token(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match='invalid installation token'):
+        _checkout_with_token(monkeypatch, tmp_path, 'abc123')
 
 
 def _mock_github_token_mint(monkeypatch, token):

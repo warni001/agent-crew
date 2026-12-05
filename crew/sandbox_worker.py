@@ -20,7 +20,9 @@ def checkout(root, bootstrap):
     tools.assert_repo_allowed(repo)
     if not tools._BRANCH_RE.fullmatch(branch) or not tools._valid_sha(commit):
         raise ValueError('invalid branch or starting commit')
-    if not re.fullmatch(r'[A-Za-z0-9_]+', token):
+    # GitHub installation tokens start with ghs_ and contain '-' and '.';
+    # do not pin the full character set — GitHub controls the format.
+    if not isinstance(token, str) or not token.startswith('ghs_'):
         raise ValueError('invalid installation token')
     home = root / 'home'
     home.mkdir(mode=0o700)
