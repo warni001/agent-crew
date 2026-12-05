@@ -13,12 +13,9 @@ Meter naming is irregular ("DeepSeek V3.2" vs "DeepSeek-V4-Pro" vs
 "DeepSeekV3.2", "Ch Inp" vs "Cache Inp" for cached input, "FW " vendor
 prefixes, zone markers in inconsistent positions), so matching is by
 normalized exact name only: lowercase, strip every non-alphanumeric
-character, and compare. A deployment whose catalog name does not
-normalize to the deployment name (e.g. Mistral's catalog name is
-just "Large 3", DeepSeek-V4-Pro vs deployment "deepseek-v4") is NOT
-guessed — rates_for_deployment returns None and the caller fails
-loudly naming the deployment. Guessing a price row for the wrong
-model would silently misprice every call on it.
+character, and compare. Use an explicit catalog name mapping when
+names differ (e.g. "6-luna" vs "gpt-6-luna"). Without a mapping,
+no match means no rate row; guessing could silently misprice calls.
 
 Stdlib only (urllib + json + re + time). No crew import: the refresh
 script (scripts/refresh-model-prices.py) loads this file directly,
@@ -32,6 +29,8 @@ import logging
 import re
 import time
 import urllib.request
+from decimal import Decimal
+from pathlib import Path
 from urllib.parse import quote
 
 log = logging.getLogger(__name__)
@@ -55,14 +54,15 @@ FETCH_TIMEOUT_SECONDS = 30
 
 _ZONE = r"(?:dz|gl|dzone|glbl|regnl)"
 _CACHED_MARKER = r"(?:ch|cache|cd|cchd|cached)"
-# A chat-token meter: <model> [cached] <inp|outp|opt> [zone] [1M] Tokens.
-# The model portion is everything before the rate kind. Fine-tune,
-# training, and batch meters are excluded (they are not chat pricing).
+_TOKEN_UNIT = r"([0-9]+)([kmbt]?)"
+_TOKEN_UNIT_RE = re.compile(_TOKEN_UNIT, re.IGNORECASE)
+# <model> [context] <kind> [service tier] [zone] [denomination] Tokens.
 _KIND_RE = re.compile(
-    r"^(?P<model>.*?)\s+"
-    rf"(?P<cached>{_CACHED_MARKER})?\s*"
-    r"(?P<kind>inp|outp|opt)\s*"
-    rf"(?P<zone>{_ZONE})?\s*(?P<onem>1m)?\s*tokens$",
+    r"(?P<model>.*?)\s+"
+    r"(?:(?P<context>shortco|shco|longco|loco)\s+)?"
+    rf"(?P<kind>cd\s+wr|(?:{_CACHED_MARKER}\s*)?inp|outp|opt)\s*"
+    r"(?:(?P<service>std|flex)\s+)?"
+    rf"(?P<zone>{_ZONE})?\s*(?:{_TOKEN_UNIT})?\s*tokens",
     re.IGNORECASE,
 )
 _EXCLUDE = re.compile(r"\b(ft|training|batch)\b", re.IGNORECASE)
@@ -83,69 +83,75 @@ def normalize_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def parse_meter(meter_name: str) -> tuple[str, str] | None:
-    """(normalized model, rate kind) for a chat-token meter, else None.
-
-    Kind is one of "input", "output", "cached_input". None means the
-    meter is not chat-token pricing (an image, fine-tune, training,
-    batch, provisioned, or reservation meter, or a name the pattern
-    cannot read) — it is skipped, never guessed.
-    """
-    if not isinstance(meter_name, str) or "tokens" not in meter_name.lower():
+def _parse_meter(meter_name: str) -> tuple[str, str, str, str, str] | None:
+    if not isinstance(meter_name, str) or _EXCLUDE.search(meter_name):
         return None
-    if _EXCLUDE.search(meter_name):
-        return None
-    match = _KIND_RE.match(meter_name)
+    match = _KIND_RE.fullmatch(meter_name.lower())
     if not match:
         return None
-    model = match.group("model").strip()
-    model = _LEADING_VENDOR.sub("", model)
-    model = _TRAILING_ZONE.sub("", model).strip()
+    model = _LEADING_VENDOR.sub("", match["model"].strip())
+    model = normalize_name(_TRAILING_ZONE.sub("", model))
     if not model:
         return None
-    kind = match.group("kind").lower()
-    kind = {"inp": "input", "outp": "output", "opt": "output"}[kind]
-    if match.group("cached"):
+    kind = match["kind"]
+    if kind == "inp":
+        kind = "input"
+    elif kind in ("outp", "opt"):
+        kind = "output"
+    elif kind.startswith("cd") and kind.endswith("wr"):
+        kind = "cache_write_input"
+    else:
         kind = "cached_input"
-    return normalize_name(model), kind
+    context = {"shortco": "short", "shco": "short", "longco": "long", "loco": "long"}
+    zone = match["zone"] or ""
+    zone = {"glbl": "gl", "dzone": "dz"}.get(zone, zone)
+    return model, kind, context.get(match["context"], ""), match["service"] or "", zone
+
+
+def parse_meter(meter_name: str) -> tuple[str, str] | None:
+    """(normalized model, rate kind) for a chat-token meter, else None."""
+    parsed = _parse_meter(meter_name)
+    return parsed[:2] if parsed is not None else None
 
 
 def dedup_meters(items: list[dict]) -> dict[str, float]:
-    """Lowest per-1K price per meterName (one row per region)."""
+    """Lowest USD-per-1M price per meterName across regions."""
     lowest: dict[str, float] = {}
+    scale = {"": 0, "k": 3, "m": 6, "b": 9, "t": 12}
     for item in items:
         name = item.get("meterName")
         price = item.get("retailPrice")
-        if not isinstance(name, str) or not isinstance(price, (int, float)):
+        unit = item.get("unitOfMeasure")
+        if not isinstance(name, str) or type(price) not in (int, float):
             continue
-        if item.get("unitOfMeasure") != "1K":
+        match = _TOKEN_UNIT_RE.fullmatch(unit.strip()) if isinstance(unit, str) else None
+        if not match:
             continue
-        if name not in lowest or price < lowest[name]:
-            lowest[name] = float(price)
+        count = Decimal(match[1])
+        amount = Decimal(str(price))
+        if not count or not amount.is_finite() or amount < 0:
+            continue
+        # Convert in decimal to avoid float noise without rounding tiny rates to zero.
+        rate = float(amount.scaleb(6 - scale[match[2].lower()]) / count)
+        if rate < lowest.get(name, float("inf")):
+            lowest[name] = rate
     return lowest
 
 
 def row_from_kinds(kinds: dict[str, float]) -> dict[str, float] | None:
     """USD-per-1M rate row from one model's deduped kind prices.
 
-    None when input or output is missing — not a usable price row.
-    No cached-input meter means cached_input falls back to the input
-    rate (over-prices cached tokens, so the stop fires early — safe
-    direction). No cache-write meter exists for these models, so
-    cache_write_input falls back to the input rate (same as the
-    refresh script always did).
+    None when input or output is missing. Missing cache rates fall
+    back to the input rate.
     """
     if "input" not in kinds or "output" not in kinds:
         return None
-    # round(..., 4) clears float noise from the x1000 conversion
-    # (0.001925 * 1000 must read 1.925, not 1.9249999999999998).
-    row = {
-        "input": round(kinds["input"] * 1000, 4),
-        "cached_input": round(kinds.get("cached_input", kinds["input"]) * 1000, 4),
-        "cache_write_input": round(kinds["input"] * 1000, 4),
-        "output": round(kinds["output"] * 1000, 4),
+    return {
+        "input": kinds["input"],
+        "cached_input": kinds.get("cached_input", kinds["input"]),
+        "cache_write_input": kinds.get("cache_write_input", kinds["input"]),
+        "output": kinds["output"],
     }
-    return row
 
 
 def rates_for_deployments(
@@ -153,7 +159,7 @@ def rates_for_deployments(
 ) -> tuple[dict[str, dict[str, float]], list[str]]:
     """USD-per-1M rate rows for the requested deployments.
 
-    ``meters`` is the deduped {meterName: price_per_1K} dict.
+    ``meters`` is the deduped {meterName: price_per_1M} dict.
     ``deployments`` maps each deployment to the catalog model name
     to match — usually the deployment itself; a different display
     name covers catalog names that do not normalize to the
@@ -163,28 +169,33 @@ def rates_for_deployments(
     deployments with input and output), skipped the meter names
     that are not recognizable chat-token meters.
     """
-    by_model: dict[str, dict[str, float]] = {}
+    by_model: dict[str, dict[str, dict[str, float]]] = {}
     skipped: list[str] = []
-    for meter_name, price_per_1k in meters.items():
-        parsed = parse_meter(meter_name)
+    for meter_name, price_per_1m in meters.items():
+        parsed = _parse_meter(meter_name)
         if parsed is None:
             skipped.append(meter_name)
             continue
-        model, kind = parsed
-        entry = by_model.setdefault(model, {})
-        # One meter per (model, kind) survives dedup; a duplicate
-        # kind means two meter names normalized to the same model
-        # and kind — keep the lowest price, same as the regional dedup.
-        if kind not in entry or price_per_1k < entry[kind]:
-            entry[kind] = price_per_1k
+        model, kind, context, service, zone = parsed
+        if context or service:
+            # shortcut: Luna LongCo applies above 272K input tokens and can
+            # cost up to 2×. Use ShortCo Std; add per-request pricing if you
+            # need to account for long-context usage.
+            if (context, service) != ("short", "std") or zone not in ("gl", "dz"):
+                continue
+        else:
+            zone = "legacy"  # Preserve un-tiered meters' cross-zone dedup.
+        entry = by_model.setdefault(model, {}).setdefault(zone, {})
+        if price_per_1m < entry.get(kind, float("inf")):
+            entry[kind] = price_per_1m
     rates: dict[str, dict[str, float]] = {}
     for deployment, display in deployments.items():
-        kinds = by_model.get(normalize_name(display))
-        if not kinds:
-            continue
-        row = row_from_kinds(kinds)
-        if row is not None:
-            rates[deployment] = row
+        zones = by_model.get(normalize_name(display), {})
+        for zone in ("gl", "dz", "legacy"):
+            row = row_from_kinds(zones.get(zone, {}))
+            if row is not None:
+                rates[deployment] = row
+                break
     return rates, sorted(skipped)
 
 
@@ -202,7 +213,9 @@ def rates_for_deployment(
     """
     if not isinstance(deployment, str) or not deployment.strip():
         return None
-    rates, _ = rates_for_deployments(dedup_meters(items), {deployment: deployment})
+    table = json.loads(Path(__file__).with_name("model_prices.json").read_text(encoding="utf-8"))
+    display = table.get("catalog_names", {}).get(deployment, deployment)
+    rates, _ = rates_for_deployments(dedup_meters(items), {deployment: display})
     return rates.get(deployment)
 
 

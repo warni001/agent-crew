@@ -23,10 +23,17 @@
       "cached_input": 0.165,
       "cache_write_input": 1.925,
       "output": 3.828
+    },
+    "gpt-6-luna": {
+      "input": 0.1,
+      "cached_input": 0.01,
+      "cache_write_input": 0.125,
+      "output": 0.5
     }
   },
   "catalog_names": {
-    "deepseek-v4": "DeepSeek-V4-Pro"
+    "deepseek-v4": "DeepSeek-V4-Pro",
+    "gpt-6-luna": "6-luna"
   },
   "aliases": {
     "gpt-5.4-mini": "gpt-5-4-mini",

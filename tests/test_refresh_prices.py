@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from test_prices import LUNA_METERS, LUNA_RATES
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "refresh-model-prices.py"
 
@@ -69,7 +71,7 @@ def test_dedup_meters_takes_lowest_regional_price(refresh_mod):
         _item("FW DeepSeek-V4-Pro Inp DZ Tokens", 0.00193, "eastus2"),
     ]
     assert refresh_mod.dedup_meters(items) == {
-        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 1.925
     }
 
 
@@ -80,15 +82,15 @@ def test_dedup_meters_skips_non_token_units_and_missing_prices(refresh_mod):
         _item("Some FineTune Job", 5.0, unit="1 Hour"),
     ]
     assert refresh_mod.dedup_meters(items) == {
-        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 1.925
     }
 
 
 def test_collect_rates_maps_meters_and_falls_back(refresh_mod):
     meters = {
-        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925,
-        "FW DeepSeek-V4-Pro Outp DZ Tokens": 0.003828,
-        "FW DeepSeek-V4-Pro Ch Inp DZ Tokens": 0.000165,
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 1.925,
+        "FW DeepSeek-V4-Pro Outp DZ Tokens": 3.828,
+        "FW DeepSeek-V4-Pro Ch Inp DZ Tokens": 0.165,
         # No cache-write meter exists for DeepSeek: it falls back to
         # the input rate.
     }
@@ -110,9 +112,9 @@ def test_collect_rates_reproduces_deepseek_v32_rates(refresh_mod):
     # row matches the bundled table — removing METER_MAP does not
     # change the two DeepSeek rows.
     meters = {
-        "FW DeepSeek V3.2 Inp DZ Tokens": 0.00062,
-        "FW DeepSeek V3.2 Outp DZ Tokens": 0.00185,
-        "FW DeepSeekV3.2 Cache Inp DZ Tokens": 0.00031,
+        "FW DeepSeek V3.2 Inp DZ Tokens": 0.62,
+        "FW DeepSeek V3.2 Outp DZ Tokens": 1.85,
+        "FW DeepSeekV3.2 Cache Inp DZ Tokens": 0.31,
     }
     rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v3.2": "deepseek-v3.2"})
     assert rates == {
@@ -128,8 +130,8 @@ def test_collect_rates_reproduces_deepseek_v32_rates(refresh_mod):
 
 def test_collect_rates_drops_incomplete_deployments(refresh_mod):
     # Input only, no output meter: not a usable price row.
-    meters = {"FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925}
-    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "deepseek-v4"})
+    meters = {"FW DeepSeek-V4-Pro Inp DZ Tokens": 1.925}
+    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "DeepSeek-V4-Pro"})
     assert rates == {}
     assert skipped == []
 
@@ -139,10 +141,10 @@ def test_collect_rates_ignores_unselected_deployments(refresh_mod):
     # is derived but not returned — only the requested deployment's
     # row comes back.
     meters = {
-        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925,
-        "FW DeepSeek-V4-Pro Outp DZ Tokens": 0.003828,
-        "Grok-4 Inp DZone Tokens": 0.003,
-        "Grok-4 Outp DZone Tokens": 0.0165,
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 1.925,
+        "FW DeepSeek-V4-Pro Outp DZ Tokens": 3.828,
+        "Grok-4 Inp DZone Tokens": 3.0,
+        "Grok-4 Outp DZone Tokens": 16.5,
     }
     rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "DeepSeek-V4-Pro"})
     assert set(rates) == {"deepseek-v4"}
@@ -154,9 +156,9 @@ def test_collect_rates_skips_non_chat_meters(refresh_mod):
     # Fine-tune, training, and image meters are not chat-token
     # pricing: they land in skipped, never in a rate row.
     meters = {
-        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925,
-        "FW DeepSeek-V4-Pro Outp DZ Tokens": 0.003828,
-        "Llama 4 Maverick 17B Inp FT DZ Tokens": 0.0001,
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 1.925,
+        "FW DeepSeek-V4-Pro Outp DZ Tokens": 3.828,
+        "Llama 4 Maverick 17B Inp FT DZ Tokens": 0.1,
         "Flux 1.1 Pro glbl Images": 0.05,
     }
     rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "DeepSeek-V4-Pro"})
@@ -172,8 +174,8 @@ def test_collect_rates_accepts_a_display_name(refresh_mod):
     # (Mistral's catalog name is just "Large 3") is matched by the
     # display name the operator supplies — never guessed.
     meters = {
-        "Large 3 Inp DZ Tokens": 0.002,
-        "Large 3 Outp DZ Tokens": 0.006,
+        "Large 3 Inp DZ Tokens": 2.0,
+        "Large 3 Outp DZ Tokens": 6.0,
     }
     rates, skipped = refresh_mod.collect_rates(
         meters, {"mistral-large-3": "Large 3"}
@@ -194,8 +196,8 @@ def test_collect_rates_does_not_guess_irregular_names(refresh_mod):
     # to the catalog model: no row, no guess. ("Large 3" is not
     # "mistral-large-3".)
     meters = {
-        "Large 3 Inp DZ Tokens": 0.002,
-        "Large 3 Outp DZ Tokens": 0.006,
+        "Large 3 Inp DZ Tokens": 2.0,
+        "Large 3 Outp DZ Tokens": 6.0,
     }
     rates, skipped = refresh_mod.collect_rates(meters, {"mistral-large-3": "mistral-large-3"})
     assert rates == {}
@@ -324,6 +326,41 @@ def test_refresh_records_display_name_in_catalog_names(refresh_mod, tmp_path):
     }
     data = json.loads(table.read_text())
     assert data["catalog_names"] == {"mistral-large-3": "Large 3"}
+
+
+@pytest.mark.parametrize("model_args", [[], ["--model", "gpt-6-luna"]])
+def test_refresh_luna_uses_bundled_mapping_and_preserves_other_rows(
+    refresh_mod, monkeypatch, tmp_path, model_args
+):
+    table = tmp_path / "model_prices.json"
+    bundled = json.loads((ROOT / "crew" / "model_prices.json").read_text())
+    starting = json.loads(json.dumps(bundled))
+    starting["usd_per_million_tokens"]["gpt-6-luna"]["output"] = 0.99
+    table.write_text(json.dumps(starting))
+    items = LUNA_METERS + [
+        _item("FW DeepSeek-V4-Pro Inp DZ Tokens", 0.001925),
+        _item("FW DeepSeek-V4-Pro Outp DZ Tokens", 0.003828),
+        _item("FW DeepSeek-V4-Pro Ch Inp DZ Tokens", 0.000165),
+        _item("FW DeepSeek V3.2 Inp DZ Tokens", 0.00062),
+        _item("FW DeepSeek V3.2 Outp DZ Tokens", 0.00185),
+        _item("FW DeepSeekV3.2 Cache Inp DZ Tokens", 0.00031),
+    ]
+    monkeypatch.setattr(refresh_mod, "fetch_prices", lambda: items)
+    assert refresh_mod.main(["--table", str(table), *model_args]) == 0
+    assert bundled["usd_per_million_tokens"]["gpt-6-luna"] == LUNA_RATES
+    assert json.loads(table.read_text()) == bundled
+
+
+def test_refresh_explicit_display_name_overrides_mapping(refresh_mod, monkeypatch, tmp_path):
+    table = _table(tmp_path)
+    data = json.loads(table.read_text())
+    data["catalog_names"] = {"gpt-6-luna": "wrong catalog name"}
+    table.write_text(json.dumps(data))
+    monkeypatch.setattr(refresh_mod, "fetch_prices", lambda: LUNA_METERS)
+    assert refresh_mod.main(["--table", str(table), "--model", "gpt-6-luna=6-luna"]) == 0
+    data = json.loads(table.read_text())
+    assert data["usd_per_million_tokens"]["gpt-6-luna"] == LUNA_RATES
+    assert data["catalog_names"]["gpt-6-luna"] == "6-luna"
 
 
 def test_parse_model_spec(refresh_mod):

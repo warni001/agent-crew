@@ -22,11 +22,10 @@ is needed to adopt a model. --model takes the deployment name, with
 an optional catalog display name after "=" for catalog names that
 do not normalize to the deployment (e.g. --model mistral-large-3="Large 3",
 --model deepseek-v4="DeepSeek-V4-Pro"). Without "=", the deployment
-name itself is matched against the catalog. A display name given
-this way is recorded in the table's "catalog_names" section, so
-later refreshes keep working without repeating it. The table
-already carries one such entry: deepseek-v4's catalog name is
-"DeepSeek-V4-Pro", which does not normalize to "deepseek-v4".
+name is resolved through the table's "catalog_names" section, or
+matched directly if no mapping is recorded. A display name given
+with "=" is recorded there for later refreshes. For example,
+"gpt-6-luna" maps to the catalog's "6-luna".
 
 Matching is by normalized exact name (crew/prices.py): lowercase,
 strip every non-alphanumeric character, compare. A deployment whose
@@ -38,8 +37,9 @@ Price rules:
   variance is a rounding artifact (e.g. V4-Pro input shows 0.001925
   in most regions and 0.00193 in some — the longer value is the true
   price and matches the Foundry pricing page).
-- No cache-write meter exists for these models, so cache_write_input
-  falls back to the input rate (same as spend.py used to do inline).
+- Meter prices are normalized to USD per 1M tokens before deduplication.
+- If the selected row has no cache-write meter, cache_write_input
+  falls back to the input rate.
 - No cached-input meter for a deployment means cached_input falls
   back to the input rate (over-prices cached tokens, so the stop
   fires early — safe direction).
@@ -87,7 +87,7 @@ def fetch_prices(url: str = RETAIL_PRICES_URL) -> list[dict]:
 
 
 def dedup_meters(items: list[dict]) -> dict[str, float]:
-    """Lowest per-1K price per meterName (one row per region)."""
+    """Lowest USD-per-1M price per meterName across regions."""
     return _prices.dedup_meters(items)
 
 
@@ -96,7 +96,7 @@ def collect_rates(
 ) -> tuple[dict[str, dict[str, float]], list[str]]:
     """Derive rate rows for the requested deployments from deduped meters.
 
-    ``meters`` is {meterName: price_per_1K}. ``deployments`` maps each
+    ``meters`` is {meterName: price_per_1M}. ``deployments`` maps each
     deployment to the catalog model name to match (usually the
     deployment itself). Only the requested deployments are returned,
     so the table stays small. Returns (rates, skipped): rates keyed
@@ -189,7 +189,9 @@ def main(argv: list[str] | None = None) -> int:
     requested: list[str] = []
     for spec in args.model:
         deployment, display = _parse_model_spec(spec)
-        deployments[deployment] = display
+        deployments[deployment] = (
+            display if "=" in spec else catalog_names.get(deployment, deployment)
+        )
         requested.append(deployment)
     items = fetch_prices()
     meters = dedup_meters(items)
