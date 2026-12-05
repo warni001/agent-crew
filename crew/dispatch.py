@@ -3,8 +3,8 @@
 Admission records the delivery first; the Job start runs after, and
 a failed start leaves the batch in Phase retry for the liveness run.
 GitHub does not redeliver a failed delivery, so admission must never
-depend on the start: a 202 means "recorded and due to run", not "a
-Job started". The caller binds start(token) to an asynchronous Job
+depend on the start: a 202 means "recorded", not "a Job started".
+The caller binds start(token) to an asynchronous Job
 start. A retry can launch another execution with the same token, but
 only one execution can claim it. Never treat elapsed time as evidence
 of worker death.
@@ -66,9 +66,10 @@ def _row(key, **fields):
 
 
 class Dispatcher:
-    def __init__(self, store, start):
+    def __init__(self, store, start, issue_is_open):
         self.store = store
         self.start = start
+        self.issue_is_open = issue_is_open
 
     def _state(self):
         state, etag = self.store.get("owner")
@@ -91,60 +92,89 @@ class Dispatcher:
             saved, _ = self.store.get(delivery)
             if saved and saved["Issue"] != issue:
                 raise ValueError("delivery identity already used for a different issue")
-            if saved and saved["Done"]:
+            if saved:
                 return True
-            create = None
-            if not saved:
-                state["Sequence"] += 1
-                create = _row(delivery, Issue=issue, Done=False, Sequence=state["Sequence"])
-            phase = state["Phase"]
-            if saved and (phase == "accepted" and state.get("Trigger") == delivery
-                          or phase == "running" and delivery in state["Batch"].split(",")):
-                return True
-            starting = phase in {"idle", "retry"}
-            if starting:
-                state.update(Phase="starting", Token=state["Token"] if phase == "retry" else uuid4().hex,
-                             Trigger=state["Trigger"] if phase == "retry" else delivery)
-            if create is None and not starting:
-                # Already recorded; the running batch hands off to it.
-                return True
+            duplicate = any(row["Issue"] == issue for row in self.store.pending()) or any(
+                row["Issue"] == issue for row in self._batch_rows(state)
+            )
+            state["Sequence"] += 1
+            create = _row(delivery, Issue=issue, Done=duplicate, Sequence=state["Sequence"])
+            if duplicate:
+                create["Reason"] = "duplicate_issue"
+            elif state["Phase"] == "idle":
+                state.update(Phase="starting", Token=uuid4().hex, Trigger=delivery)
             if self.store.commit(state, etag, create=create):
                 return True
 
-    def start_current(self):
-        """Start the Job for the current starting batch, if any.
+    def _batch_rows(self, state):
+        return [self.store.get(key)[0] for key in filter(None, state.get("Batch", "").split(","))]
 
-        Call only after admit. Returns True only when a Job start
-        was confirmed. A failed start leaves the owner in Phase
-        retry for the liveness run and raises out of here — the
-        caller admits first, so the failure must not turn the
-        admission into a rejection.
-        """
+    def _pending(self, state):
+        """Return canonical rows and the first legacy duplicate to retire under CAS."""
+        claimed = self._batch_rows(state)
+        seen = {row["Issue"] for row in claimed if row["Done"] and row.get("Reason") != "duplicate_issue"}
+        priority = {row["RowKey"] for row in claimed}
+        rows = sorted(self.store.pending(), key=lambda row: (
+            row["RowKey"] not in priority, row["RowKey"] != state.get("Trigger"), row["Sequence"],
+        ))
+        for row in rows:
+            if row["Issue"] in seen:
+                return None, dict(row, Done=True, Reason="duplicate_issue")
+            seen.add(row["Issue"])
+        return rows, None
+
+    def start_current(self, delivery):
+        """Only the pending triggering delivery can request a normal start."""
         state, _ = self._state()
-        if state.get("Phase") != "starting":
+        if state.get("Trigger") != delivery:
             return False
-        return self._start(state["Token"])
+        return self._launch(state["Token"], {"starting", "retry"}, delivery=delivery)
 
-    def _start(self, token):
-        accepted = False
+    def _launch(self, token, phases, *, reservation=None, delivery=None):
+        while True:
+            state, etag = self._state()
+            if state.get("Token") != token or state["Phase"] not in phases:
+                return False
+            if state["Phase"] == "launching" and state.get("Reservation") != reservation:
+                return False
+            if delivery is not None:
+                row, _ = self.store.get(delivery)
+                if state.get("Trigger") != delivery or not row or row["Done"]:
+                    return False
+            rows, duplicate = self._pending(state)
+            if duplicate:
+                self.store.commit(state, etag, complete=duplicate)
+                continue
+            if not rows:
+                if self.store.commit(_row("owner", Phase="idle", Sequence=state["Sequence"]), etag):
+                    return False
+                continue
+            trigger = rows[0]
+            if not self.issue_is_open(trigger["Issue"]):
+                if self.store.commit(state, etag, complete=dict(trigger, Done=True, Reason="closed_issue")):
+                    delivery = None  # This caller may check the next candidate in the same batch.
+                continue
+            attempt = uuid4().hex
+            state.update(Phase="launching", Trigger=trigger["RowKey"], Reservation=attempt)
+            state.pop("ExecutionName", None)
+            if self.store.commit(state, etag):
+                return self._start(token, attempt)
+
+    def _start(self, token, attempt):
         execution = None
         try:
-            # start returns the ARM execution name on a confirmed
-            # start, and raises on an unconfirmed one (the owner is
-            # left in Phase retry for the liveness run).
             execution = self.start(token)
-            accepted = True
-            return accepted
+            return True
         finally:
             while True:
                 state, etag = self._state()
-                if state.get("Token") != token or state["Phase"] != "starting":
-                    break  # The execution claimed while ARM was answering.
-                state["Phase"] = "accepted" if accepted else "retry"
-                if isinstance(execution, str) and execution:
-                    # The ARM name, not the claim identity: the Job
-                    # reads it back to claim, and the liveness run
-                    # reads it to check the execution status.
+                if state.get("Token") != token or state.get("Reservation") != attempt:
+                    break
+                if state["Phase"] == "launching":
+                    state["Phase"] = "accepted" if execution else "retry"
+                else:
+                    break  # The Job claimed before the ARM response.
+                if execution:
                     state["ExecutionName"] = execution
                 if self.store.commit(state, etag):
                     break
@@ -161,53 +191,48 @@ class Dispatcher:
         token = state.get("Token")
         return token if isinstance(token, str) and token else None
 
-    def recover(self, execution_status):
-        """Say whether a batch needs a Job start, resetting it first if it died.
+    def recover(self, execution_status, *, retry_unconfirmed=False):
+        """Recover through the same launch CAS used by admission and handoff.
 
-        Returns True when the liveness run should start a Job. A batch
-        needs one when its execution status is terminal (it is reset
-        to Phase retry first), when it is already in Phase retry, or
-        when it is in Phase starting with no confirmed execution — the
-        start never completed. That last case needs no reset and no
-        clock: a confirmed start always writes an execution name, so
-        a starting batch without one has no execution, and a Job start
-        is safe either way — only one execution can claim the token.
-        A live or unreadable execution is never reset, and elapsed
-        time is never evidence of death.
+        Only scheduled liveness can retry an unconfirmed launch reservation.
+        The original ARM call may still succeed, but only one Job can claim
+        the token. A running claim is never reset without a terminal status.
         """
         while True:
             state, etag = self._state()
-            phase = state.get("Phase")
-            if phase == "retry":
-                return True
-            if phase not in {"running", "starting"}:
+            phase = state["Phase"]
+            if phase in {"starting", "retry"}:
+                return self._launch(state["Token"], {phase})
+            if phase == "launching" and retry_unconfirmed:
+                # shortcut: ARM has no idempotency key here; retry an ambiguous
+                # reservation with the same token. Bind execution identity at
+                # start if duplicate executions become an operational problem.
+                return self._launch(state["Token"], {phase}, reservation=state["Reservation"])
+            if phase not in {"running", "accepted"}:
                 return False
             name = state.get("ExecutionName")
-            if not isinstance(name, str) or not name:
-                # Phase starting with no confirmed execution: the
-                # start never completed, so no execution exists and a
-                # Job start is safe — only one execution can claim
-                # the token. Phase running without one means a Job
-                # claimed it with its own identity, so that Job owns
-                # the batch and liveness leaves it alone.
-                return phase == "starting"
-            if execution_status(name) not in {"Succeeded", "Failed"}:
+            if not name or execution_status(name) not in {"Succeeded", "Failed"}:
                 return False
             state["Phase"] = "retry"
+            state.pop("ExecutionName", None)
             if self.store.commit(state, etag):
-                return True
+                return self._launch(state["Token"], {"retry"})
 
     def claim(self, token, execution, limit):
         if not token or not execution or type(limit) is not int or limit < 1:
             raise ValueError("expected a token, execution identity and positive batch size")
         while True:
             state, etag = self._state()
-            if state.get("Token") != token or state["Phase"] not in {"starting", "accepted", "retry"}:
+            if state.get("Token") != token or state["Phase"] not in {"starting", "launching", "accepted", "retry"}:
                 return None
-            rows = sorted(self.store.pending(), key=lambda row: row["Sequence"])
-            # The accepted triggering delivery must be covered even if older
-            # pending work exists. Remaining work stays eligible for handoff.
-            rows.sort(key=lambda row: row["RowKey"] != state.get("Trigger"))
+            rows, duplicate = self._pending(state)
+            if duplicate:
+                self.store.commit(state, etag, complete=duplicate)
+                continue
+            if not rows:
+                if self.store.commit(_row("owner", Phase="idle", Sequence=state["Sequence"]), etag):
+                    return None
+                continue
             batch = rows[:limit]
             state.update(Phase="running", Execution=execution,
                          Batch=",".join(row["RowKey"] for row in batch))
@@ -235,9 +260,14 @@ class Dispatcher:
             state, etag = self._state()
             if not self._owned(state, token, execution):
                 raise RuntimeError("execution no longer owns this batch")
-            pending = min(self.store.pending(), key=lambda row: row["Sequence"], default=None)
+            rows, duplicate = self._pending(state)
+            if duplicate:
+                self.store.commit(state, etag, complete=duplicate)
+                continue
             state = _row("owner", Phase="idle", Sequence=state["Sequence"])
-            if pending:
-                state.update(Phase="starting", Token=uuid4().hex, Trigger=pending["RowKey"])
+            if rows:
+                state.update(Phase="starting", Token=uuid4().hex, Trigger=rows[0]["RowKey"])
             if self.store.commit(state, etag):
-                return self._start(state["Token"]) if pending else True
+                if rows:
+                    self._launch(state["Token"], {"starting"})
+                return True

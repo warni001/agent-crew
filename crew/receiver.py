@@ -6,10 +6,9 @@ admit and start_current bound, and returns the status it gets — 202
 on admission, whether or not the Job start that follows succeeds.
 GitHub does not redeliver a failed delivery, so the ack means the
 delivery is recorded, not that a Job started; a failed start leaves
-the batch in Phase retry for the liveness run. The Job starts
-asynchronously (the ARM call returns on acceptance, not completion),
-so the ack lands inside GitHub's 10-second window. Nothing about
-the delivery — body, signature, or secret — is ever logged.
+the batch for the liveness run. The ARM call returns on acceptance,
+not completion. Nothing about the delivery — body, signature, or
+secret — is ever logged.
 
 The receiver pulls on startup (`python -m crew --receiver` runs the
 startup-pull first): a delivery to a cold receiver is lost — GitHub
@@ -26,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import jobs
 from .dispatch import Dispatcher, TableStore
+from .feedback import task_issue_is_open
 from .ledger import TableError, table_client
 from .webhook import handle_delivery
 
@@ -45,7 +45,14 @@ def build_dispatcher(config) -> Dispatcher:
         next(iter(client.list_entities(results_per_page=1, select=["RowKey"])), None)
     except Exception as exc:
         raise TableError(f"dispatch Table startup probe failed ({type(exc).__name__}): {exc}") from exc
-    return Dispatcher(TableStore(client), lambda token: jobs.start_job(config))
+
+    def issue_is_open(number):
+        try:
+            return task_issue_is_open(config.repo, number)
+        except Exception as exc:
+            raise jobs.JobError(f"could not verify whether issue #{number} is open") from exc
+
+    return Dispatcher(TableStore(client), lambda token: jobs.start_job(config), issue_is_open)
 
 
 def _handler(dispatcher: Dispatcher, secret: str):
@@ -69,14 +76,15 @@ def _handler(dispatcher: Dispatcher, secret: str):
                 self._send(HTTPStatus.LENGTH_REQUIRED)
                 return
             body = self.rfile.read(length) if length > 0 else b""
+            delivery = self.headers.get("X-GitHub-Delivery") or ""
             status = handle_delivery(
                 body,
                 signature=self.headers.get("X-Hub-Signature-256") or "",
                 event=self.headers.get("X-GitHub-Event") or "",
-                delivery=self.headers.get("X-GitHub-Delivery") or "",
+                delivery=delivery,
                 secret=secret,
                 admit=dispatcher.admit,
-                start=dispatcher.start_current,
+                start=lambda: dispatcher.start_current(delivery),
             )
             self._send(status)
 
