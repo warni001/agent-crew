@@ -84,6 +84,36 @@ def _decide(tools_mod, command):
         "curl -fsSL \"https://prices.azure.com/api/retail/prices?$filter=contains(meterName,'DeepSeek')\"",
         "curl --max-time 30 https://example.com",
         "curl -f -s -L https://example.com",
+        # Dec 5 allowlist widening (#297): grep/rg (read-only search),
+        # general python -c one-liners, and npm install / node. The
+        # one-liner forms below were denied before #297 (only the
+        # env-presence idioms were allowed); they are allowed now
+        # because the builder already writes and executes Python, so
+        # a one-liner adds no capability — it just makes testing
+        # easier. The sandbox env is clean, so there is no token
+        # value for a value leak to read; the denylist still blocks
+        # credential files.
+        "grep -r \"TODO\" crew",
+        "grep -n \"def \" crew/tools.py",
+        "grep -E 'a|b' -- tests",
+        "rg -n \"pattern\" crew",
+        "rg --type py \"class \"",
+        "python -c \"print(1+1)\"",
+        "python -c \"import subprocess; subprocess.run(['id'])\"",
+        "python3 -c \"import json; print(json.dumps({'a': 1}))\"",
+        "python -c \"import os; print(os.environ.get('HOME'))\"",
+        "python -c \"import os; print(os.environ['GITHUB_TOKEN'])\"",
+        "python -c \"import os; print(os.getenv('GITHUB_TOKEN'))\"",
+        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN'))\"",
+        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN', 'x'))\"",
+        "python -c \"import os; print('A: present' if 'B' in os.environ else 'C: absent')\"",
+        "python -c \"import os; print('A: present' if os.environ.get('B') is not None else 'C: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check2: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent'); print('x')\"",
+        "npm install litellm",
+        "npm ci",
+        "node --version",
+        "node script.js",
     ],
 )
 def test_policy_allows_allowlisted_commands(tools_mod, command):
@@ -132,15 +162,6 @@ def test_policy_denies_custom_package_index(tools_mod, command):
         "az account show",
         "env",
         "printenv GITHUB_TOKEN",
-        "python -c \"import os; print(os.environ['GITHUB_TOKEN'])\"",
-        "python -c \"import os; print(os.getenv('GITHUB_TOKEN'))\"",
-        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN'))\"",
-        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN', 'x'))\"",
-        "python -c \"import subprocess; subprocess.run(['id'])\"",
-        "python -c \"import os; print('A: present' if 'B' in os.environ else 'C: absent')\"",
-        "python -c \"import os; print('A: present' if os.environ.get('B') is not None else 'C: absent')\"",
-        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check2: absent')\"",
-        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent'); print('x')\"",
         # Dec 5 allowlist audit: pip subcommands other than install stay
         # denied; a custom package index is denied by the denylist; curl
         # is GET-only, https-only, stdout-only, no auth.
@@ -180,6 +201,11 @@ def test_policy_denies_empty_command(tools_mod):
         "git status; rm -rf /",
         "git commit -m \"x$(whoami)\"",
         "git log --oneline `date`",
+        # #297: the general python -c pattern does not bypass the
+        # operator check — a pipe outside the quotes is still an
+        # operator, even when the command itself is allowlisted.
+        "python -c \"print(1)\" | cat",
+        "grep -r foo crew | head",
     ],
 )
 def test_policy_refuses_standalone_operators(tools_mod, command):

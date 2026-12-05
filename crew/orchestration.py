@@ -65,6 +65,7 @@ the sign-offs recorded during the run.
 from __future__ import annotations
 
 import asyncio
+import ast
 import json
 import logging
 import re
@@ -567,6 +568,60 @@ def _tool_calls_by_id(response: Any) -> dict[str, tuple[str, str]]:
     return calls
 
 
+def _shell_command(args: str) -> str | None:
+    """The `command` field of a run_shell call's arguments, or None.
+
+    The arguments are recorded as a string: JSON in a real run
+    (`{"command": "..."}`), a Python-literal dict in some test
+    mocks. Either parses to a dict with a `command` string; anything
+    else returns None and the caller falls back to the raw arguments.
+    """
+    parsed: Any = None
+    try:
+        parsed = json.loads(args)
+    except (ValueError, TypeError):
+        try:
+            parsed = ast.literal_eval(args)
+        except (ValueError, SyntaxError):
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    command = parsed.get("command")
+    return command if isinstance(command, str) and command else None
+
+
+def _denial_detail(name: str, args: str, reason: str, result: str) -> str:
+    """The stall detail for a shell-policy denial (issue #298).
+
+    `reason` is the policy reason — generic, it never names the
+    command ("command does not match allowlist"). The detail names
+    the exact command that was denied: for a `run_shell` denial the
+    command is extracted from the call's arguments and put first.
+    For any other tool the call_id lookup is noted as a mismatch: a
+    shell-policy error on a non-shell tool means the recorded tool
+    is not the thing that was denied (the #289 pattern, where the
+    denial was recorded against `read_file` — an RPC tool that
+    cannot produce a shell-policy error — because the builder had
+    made several tool calls in one turn). The raw result rides along
+    bounded at 4 KB and secrets-redacted, so the evidence is
+    self-contained and the next denial needs no log dig. The caller
+    bounds and redacts the whole detail, so a secret in the reason
+    itself (a policy reason can quote the denied command) cannot
+    leak through the header.
+    """
+    excerpt = bound_excerpt(result)
+    if name == "run_shell":
+        command = _shell_command(args)
+        if command is not None:
+            return (f"run_shell blocked: denied command: {command} "
+                    f"— Command rejected by policy: {reason}\n{excerpt}")
+        return (f"run_shell blocked: {args} "
+                f"— Command rejected by policy: {reason}\n{excerpt}")
+    return (f"{name} blocked: {args} — Command rejected by policy: {reason} "
+            f"(mismatch: a shell-policy error on a non-shell tool — the "
+            f"recorded tool may not be the one that was denied)\n{excerpt}")
+
+
 def _tool_blocked(response: Any) -> tuple[str, str] | None:
     """A shell policy denial in the builder's response, if any.
 
@@ -576,7 +631,8 @@ def _tool_blocked(response: Any) -> tuple[str, str] | None:
     router routes to the planner (which may add a grant), instead
     of letting the builder keep hitting the policy. Returns (tool
     name, denial detail), or None when the response carries no
-    denial. The tool name is the signature's target.
+    denial. The tool name is the signature's target; the detail
+    names the denied command (see `_denial_detail`).
     """
     calls = _tool_calls_by_id(response)
     for message in getattr(response, "messages", None) or []:
@@ -588,7 +644,11 @@ def _tool_blocked(response: Any) -> tuple[str, str] | None:
                 continue
             name, args = calls.get(getattr(content, "call_id", ""), ("unknown tool", ""))
             reason = result.partition("Command rejected by policy:")[2].strip().splitlines()[0]
-            return name, f"{name} blocked: {args} — Command rejected by policy: {reason}"
+            # Bound and redact the whole detail: the reason is raw
+            # text from the result and can quote the denied command,
+            # so a secret in it would leak through the header if only
+            # the excerpt were redacted.
+            return name, bound_excerpt(_denial_detail(name, args, reason, result))
     return None
 
 
