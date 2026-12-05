@@ -25,6 +25,7 @@ from .spend import (
     TRACKER,
     SpendLimitExceeded,
     check_task_cost,
+    deployment_prices,
     record_usage,
     remaining_task_seconds,
     spent_usd,
@@ -60,12 +61,10 @@ class _SpendMiddleware(ChatMiddleware):
         remaining_task_seconds()
         check_task_cost()
         _check_global_spend()
+        deployment = context.client.model
+        deployment_prices(deployment)
         await call_next()
-        response = context.result
-        record_usage(
-            getattr(response, "model", None) or context.client.model,
-            getattr(response, "usage_details", None),
-        )
+        record_usage(deployment, getattr(context.result, "usage_details", None))
         # Stop before the SDK executes any tools requested by this response.
         check_task_cost()
         remaining_task_seconds()

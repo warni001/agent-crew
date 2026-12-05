@@ -1,19 +1,10 @@
 """Real spend tracking from API-reported token usage.
 
-This replaces the old env-var stub (crew/credit.py docstring said it:
-spent came from CREW_BUDGET_SPENT_USD, default 0, and nothing ever
-updated it, so the spend half of the stop rule never fired). Spend is
-now counted from the usage the Responses API reports on every model
-call — see crew/clients.py CountingChatClient — priced per deployment,
-and accumulated in one process-wide tracker.
+CountingChatClient records the usage reported by the Responses API
+against the configured deployment in one process-wide tracker.
 
-Prices are $ per 1M tokens, as billed on this subscription:
-  gpt-5.4-mini (Data Zone Standard): $0.83 input, $0.09 cached input,
-  $4.95 output
-  gpt-6.2-sol (Global Standard): $2.00 input, $0.10 cached input,
-  $2.50 30-minute cache writes, $10.00 output
-Cache reads and writes are subsets of input tokens. Writes use the
-regular input rate for models without a separate write rate. Reasoning
+Rates in model_prices.json are USD per million tokens, not live catalog
+quotes. Cache reads and writes are subsets of input tokens. Reasoning
 tokens are a subset of output tokens — they are NOT added twice.
 
 The tracker is deliberately small and dependency-free: it reads plain
@@ -31,43 +22,22 @@ guard existed; restore takes the larger of the two.
 
 from __future__ import annotations
 
-import logging
+import json
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from .config import CrewConfig
 from .credit import stop_threshold_usd
 
-log = logging.getLogger(__name__)
-
-# $ per 1M tokens. Keyed by deployment name; the Responses API reports
-# the model name with dots (gpt-5.4-mini, gpt-6.2-sol), so both spellings
-# map here.
-_PRICES_USD_PER_MILLION: dict[str, dict[str, float]] = {
-    "gpt-5-4-mini": {"input": 0.83, "cached_input": 0.09, "output": 4.95},
-    "gpt-6-2-sol": {
-        "input": 2.0, "cached_input": 0.10, "cache_write_input": 2.50, "output": 10.0,
-    },
-}
-_ALIASES = {
-    "gpt-5.4-mini": "gpt-5-4-mini",
-    # The Responses API reports the versioned deployment name.
-    "gpt-5.4-mini-2026-03-17": "gpt-5-4-mini",
-    "gpt-6.2-sol": "gpt-6-2-sol",
-    "gpt-6.2-sol-2026-11-17": "gpt-6-2-sol",
-    # Trial deployment name (Nov 27: gpt-6-2-sol-test provisioned and
-    # answered on this sub, then deleted; the alias prices any future
-    # deployment under that name at Sol rates).
-    "gpt-6-2-sol-test": "gpt-6-2-sol",
-}
-# Unknown deployment: price at the old Astra rates ($8 in / $0.40
-# cached / $40 out) and say so, so a new model can only stop the crew
-# early, never overshoot.
-_FALLBACK_PRICES = {"input": 8.0, "cached_input": 0.40, "output": 40.0}
+# Read the bundled data next to the trusted runtime module, not from the task checkout.
+_PRICE_TABLE = json.loads(Path(__file__).with_name("model_prices.json").read_text(encoding="utf-8"))
+_PRICES_USD_PER_MILLION = _PRICE_TABLE["usd_per_million_tokens"]
+_ALIASES = _PRICE_TABLE["aliases"]
 
 #: Ledger event carrying the cumulative total; restore reads the last one.
 SPEND_EVENT = "spend"
@@ -131,14 +101,13 @@ def check_task_cost() -> None:
         )
 
 
-def _prices_for(model: str | None) -> dict[str, float]:
-    """Price table for a deployment name; old Astra rates for anything unknown."""
-    key = _ALIASES.get(model or "", model or "")
-    prices = _PRICES_USD_PER_MILLION.get(key)
-    if prices is None:
-        log.warning("unknown model %r for spend pricing; using Astra rates", model)
-        return _FALLBACK_PRICES
-    return prices
+def deployment_prices(model: str | None) -> dict[str, float]:
+    """Return the bundled USD-per-million rate row for a configured deployment."""
+    key = _ALIASES.get(model, model)
+    try:
+        return _PRICES_USD_PER_MILLION[key]
+    except KeyError:
+        raise ValueError(f"No price for deployment {model!r}") from None
 
 
 def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
@@ -149,9 +118,9 @@ def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
     output_token_count. Missing counts are zero; reads are capped at
     total input, and writes at the input remaining after reads.
     """
+    prices = deployment_prices(model)
     if not usage:
         return 0.0
-    prices = _prices_for(model)
     total_in = int(usage.get("input_token_count") or 0)
     cached = int(usage.get("cache_read_input_token_count") or 0)
     cached = min(max(cached, 0), total_in)
@@ -163,7 +132,7 @@ def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
     return (
         (uncached - cache_writes) * prices["input"]
         + cached * prices["cached_input"]
-        + cache_writes * prices.get("cache_write_input", prices["input"])
+        + cache_writes * prices["cache_write_input"]
         + output * prices["output"]
     ) / 1_000_000
 
