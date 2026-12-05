@@ -36,6 +36,9 @@ COPY . .
 
 # Role procedures must not change when the crew checks out a task branch.
 COPY --chown=0:0 --chmod=755 skills/ /opt/crew/skills/
+RUN mkdir -p /opt/crew/runtime \
+    && cp -r crew /opt/crew/runtime/ \
+    && git rev-parse HEAD > /opt/crew/image-sha
 
 # /app was built as root; the crew runs as appuser and must be able to
 # write here (the ledger, and any file the builder writes). Without

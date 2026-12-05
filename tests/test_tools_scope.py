@@ -49,6 +49,20 @@ def test_no_agent_toolset_has_check_credit(tools_mod):
     assert not hasattr(tools_mod, "check_credit")
 
 
+def test_planner_cannot_read_from_remote_ref(tools_mod):
+    """The planner reads files to change ONLY from the local checkout
+    with read_file. The third canary attempt failed because the planner
+    read docs/architecture.md from a stale branch (hand/ci-wait-headsha-filter,
+    which predates the file) via read_repo_file and got a 404. The planner
+    has no legitimate need for read_repo_file — it never reads from a
+    remote ref — so the tool is not in its toolset at all."""
+    assert "read_repo_file" not in [t.name for t in tools_mod.READ_TOOLS]
+    assert "read_file" in [t.name for t in tools_mod.READ_TOOLS]
+    # The builder and reviewer still need it (they read from remote refs).
+    assert "read_repo_file" in [t.name for t in tools_mod.BUILD_TOOLS]
+    assert "read_repo_file" in [t.name for t in tools_mod.REVIEW_TOOLS]
+
+
 def test_builder_can_open_prs(tools_mod):
     """The builder must be able to open PRs for the branches it pushes:
     the Round 4 run pushed three branches but opened no PRs because

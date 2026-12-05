@@ -10,6 +10,8 @@ refused quoting-aware, and pytest runs only through run_pytest
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 import logging
 
 import pytest
@@ -48,6 +50,27 @@ def _decide(tools_mod, command):
         "pwd",
         "python -m compileall crew",
         "python -m pip list",
+        "id",
+        "id -u",
+        "whoami",
+        "uname -a",
+        "which python",
+        "head ponytail.md",
+        "tail ponytail.md",
+        "wc -l ponytail.md",
+        "python -c \"import os; print('GITHUB_TOKEN: present' if 'GITHUB_TOKEN' in os.environ else 'GITHUB_TOKEN: absent')\"",
+        "python -c \"import os; print('CREW_GITHUB_APP_ID: present' if 'CREW_GITHUB_APP_ID' in os.environ else 'CREW_GITHUB_APP_ID: absent')\"",
+        # Equivalent presence-only idioms (seventh canary, Dec 5): the
+        # builder paraphrases between `in`, `.get() is not None` and
+        # `os.getenv() is not None`, and the code-word label form
+        # (`checkN: present`) for the three token vars, whose names
+        # would otherwise be redacted by the display layer.
+        "python -c \"import os; print('GITHUB_TOKEN: present' if os.environ.get('GITHUB_TOKEN') is not None else 'GITHUB_TOKEN: absent')\"",
+        "python -c \"import os; print('GITHUB_TOKEN: present' if os.getenv('GITHUB_TOKEN') is not None else 'GITHUB_TOKEN: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent')\"",
+        "python -c \"import os; print('check1: present' if os.environ.get('GITHUB_TOKEN') is not None else 'check1: absent')\"",
+        "python -c \"import os; print('check1: present' if os.getenv('GITHUB_TOKEN') is not None else 'check1: absent')\"",
+        "python3 -c \"import os; print('GITHUB_TOKEN: present' if 'GITHUB_TOKEN' in os.environ else 'GITHUB_TOKEN: absent')\"",
     ],
 )
 def test_policy_allows_allowlisted_commands(tools_mod, command):
@@ -77,6 +100,17 @@ def test_policy_denies_git_apply_anywhere(tools_mod, command):
         "rm -rf /",
         "gh pr list",
         "az account show",
+        "env",
+        "printenv GITHUB_TOKEN",
+        "python -c \"import os; print(os.environ['GITHUB_TOKEN'])\"",
+        "python -c \"import os; print(os.getenv('GITHUB_TOKEN'))\"",
+        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN'))\"",
+        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN', 'x'))\"",
+        "python -c \"import subprocess; subprocess.run(['id'])\"",
+        "python -c \"import os; print('A: present' if 'B' in os.environ else 'C: absent')\"",
+        "python -c \"import os; print('A: present' if os.environ.get('B') is not None else 'C: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check2: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent'); print('x')\"",
     ],
 )
 def test_policy_denies_outside_allowlist(tools_mod, command):
@@ -141,9 +175,7 @@ def test_shell_tool_runs_allowed_command_and_returns_denial_as_text(
 
 
 def test_builder_agent_receives_run_shell_tool():
-    # build_roles wires one framework shell tool per builder attempt
-    # (build_roles runs once per task); the builder edits with the edit
-    # tool, never a whole-file write back.
+    # The agent receives an RPC tool; only the worker installs LocalShellTool.
     roles = require_crew("roles")
     config_mod = require_crew("config")
     env = {
@@ -157,10 +189,89 @@ def test_builder_agent_receives_run_shell_tool():
     names = [t.name for t in tools]
     assert "run_shell" in names
     shell = next(t for t in tools if t.name == "run_shell")
-    assert shell.approval_mode == "never_require"
+    with pytest.raises(RuntimeError, match="no active builder sandbox"):
+        asyncio.run(shell.func(command="pwd"))
     for name in ("view_file", "create_file", "edit_file", "insert_file"):
         assert name in names
     assert "write_file" not in names
     instructions = builder.default_options["instructions"]
     assert "reproduce first" in instructions.lower()
     assert "never run git apply" in instructions.lower()
+
+
+def _probe(tools_mod, var):
+    return (
+        f'python -c "import os; print(\'{var}: present\' '
+        f"if '{var}' in os.environ else '{var}: absent')\""
+    )
+
+
+def _shell_path():
+    # The probe needs `python` on PATH; in the test runner that is the
+    # venv's bin dir, which is not on the inherited PATH.
+    return os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+
+
+def test_clean_env_shell_hides_token_vars_even_when_set(
+    tools_mod, tmp_path, monkeypatch
+):
+    # Regression test for the fifth canary (PR #249 gate): the builder's
+    # shell read GITHUB_TOKEN, GH_TOKEN and REVIEWER_GITHUB_TOKEN as
+    # "<redacted>" (the installation token) instead of "absent". No crew
+    # code sets them and the worker container starts with only the two
+    # mailbox URLs, so the source is outside the crew code — but the
+    # sandbox worker now builds the shell with clean_env=True and an
+    # explicit minimal env, so the shell must not see them even when
+    # they are present in os.environ.
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        monkeypatch.setenv(var, "ghs_" + "x" * 100)
+    shell = tools_mod.build_builder_shell(
+        workdir=str(tmp_path),
+        clean_env=True,
+        # PATH must include the test runner's python; the point of the
+        # test is the token vars, not a minimal PATH.
+        env={"PATH": _shell_path(), "HOME": str(tmp_path)},
+    )
+    func = shell.as_function()
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        assert asyncio.run(func.func(_probe(tools_mod, var))).strip().startswith(
+            f"{var}: absent"
+        )
+
+
+def test_inheriting_shell_sees_token_vars_when_set(
+    tools_mod, tmp_path, monkeypatch
+):
+    # The control: without clean_env the shell inherits os.environ, so
+    # the same probe reads "present". This proves the test above is
+    # meaningful — it fails on the old (inheriting) construction.
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        monkeypatch.setenv(var, "ghs_" + "x" * 100)
+    monkeypatch.setenv("PATH", _shell_path())
+    shell = tools_mod.build_builder_shell(workdir=str(tmp_path))
+    func = shell.as_function()
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        assert asyncio.run(func.func(_probe(tools_mod, var))).strip().startswith(
+            f"{var}: present"
+        )
+
+
+def test_code_word_probe_returns_absent_without_redaction(
+    tools_mod, tmp_path
+):
+    # The code-word form (seventh canary, Dec 5): for the three token
+    # vars the probe prints `checkN: present/absent` instead of the var
+    # name, so the display layer's name-based redaction (which turns
+    # `GITHUB_TOKEN: absent` into `GITHUB_TOKEN: <redacted>`) cannot
+    # trigger. The reading survives intact.
+    shell = tools_mod.build_builder_shell(
+        workdir=str(tmp_path),
+        clean_env=True,
+        env={"PATH": _shell_path(), "HOME": str(tmp_path)},
+    )
+    func = shell.as_function()
+    cmd = (
+        'python -c "import os; print(\'check1: present\' '
+        "if 'GITHUB_TOKEN' in os.environ else 'check1: absent')\""
+    )
+    assert asyncio.run(func.func(cmd)).strip().startswith("check1: absent")

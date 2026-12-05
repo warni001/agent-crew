@@ -31,6 +31,9 @@ if [ "$1" = "python" ] && [ "$2" = "-m" ] && [ "$3" = "crew" ]; then
     fi
     git config --global user.name "foundry-agent-crew"
     git config --global user.email "363192561+foundry-agent-crew@users.noreply.github.com"
+    # Do not import runtime modules from a task checkout, even lazily.
+    shift 3
+    set -- python -I -c "import sys, runpy; sys.path.insert(0, '/opt/crew/runtime'); runpy.run_module('crew', run_name='__main__', alter_sys=True)" "$@"
 fi
 
 exec "$@"

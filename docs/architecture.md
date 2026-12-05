@@ -77,6 +77,59 @@ Notes:
 - The ledger table is shared: the dispatch store writes `dispatch`-partition rows into the same table as the ledger events. `entries()` skips rows with no `Payload` key (#241) — before that, 13 dispatch rows broke every deploy watch.
 - Infra deploys by hand via `deploy.sh`, run as Katie (Owner). The workflow never applies bicep.
 
+### Builder Job rollout
+
+The batch retains model sessions, spend, review, and shipping. Only builder
+operations run in a separate manual Job. The batch starts one execution after
+planning, reuses its checkout for retries and repair, and independently verifies
+the reported clean head against GitHub. No-edit shipping starts no worker.
+Missing sandbox configuration or a failed transport stalls builds without a
+local fallback.
+
+1. Install a dedicated GitHub App on `warni001/agent-crew` only. Grant Contents
+   and Pull Requests write; do not grant Workflows permission. Protect `main`
+   with required reviews and CI and do not let the App bypass those rules. An
+   installation token is repo-scoped, not branch-scoped.
+2. Store the App's PEM in Key Vault as `agent-crew-gh-private-app-key` and export
+   `CREW_GITHUB_APP_ID` and `CREW_GITHUB_APP_INSTALLATION_ID` before applying
+   `infra/main.bicep` as the Azure operator. The batch alone receives the
+   signing key in its environment. The sandbox has no identity, secrets,
+   ingress, or shared volumes; its image is selected from the batch image SHA.
+3. Restrict access to ARM execution details: they contain short-lived bearer
+   SAS URLs to two mailbox blobs in an account separate from the ledger. The
+   worker reads requests and writes replies; it cannot list the container.
+   The batch revokes the installation token, stops the worker, and deletes its
+   mailbox on exit. Failed cleanup is bounded by credential expiry and the
+   one-hour Job timeout; remove orphaned mailbox objects as an operator.
+
+**Pre-merge gate for PR #249:** Keep auto-merge off until you've applied the
+candidate Bicep with both App IDs and the Key Vault PEM in place, retaining the
+currently deployed SHA image in production, and completed the canary checks
+below. The main-push workflow updates images but does not apply Bicep. If you
+skip this gate, edit issues can be closed as `sandbox_unavailable` on an
+unconfigured deployment.
+
+Before merging, deploy the candidate SHA image in an isolated canary with
+equivalent Job and mailbox grants:
+
+- From inside a real builder run, check for the crew PAT, reviewer token, App
+  signing key, ledger credentials and settings, and a harmless marker file you
+  placed in the batch checkout. Record only present/absent for each probe and
+  require all to be absent.
+- Confirm the worker is non-root, starts with a fresh checkout, and stops on
+  cleanup rather than reaching its Job timeout. Verify retries and repair reuse
+  the same execution.
+- Ship a routine task and record the execution name, PR, and merged SHA.
+  Confirm that no-edit shipping starts no sandbox.
+
+Never dump the environment, ARM override, Git config, or mailbox contents in
+acceptance output. The deploy smoke Job does not verify builder isolation.
+
+Container Apps Jobs do not expose capability-drop or custom seccomp controls.
+The boundary relies on the non-root container, no shared mounts or managed
+identity, and no parent credentials. The worker can still use or disclose
+its own token and is not a network sandbox.
+
 ## 3. Deploy chain
 
 What happens on every push to main.

@@ -110,6 +110,14 @@ var containerAppName = 'ca-${baseName}'
 var crewJobName = 'ca-${baseName}-job'
 var livenessJobName = 'ca-${baseName}-liveness'
 var smokeJobName = 'ca-${baseName}-smoke'
+var sandboxJobName = 'ca-${baseName}-sandbox'
+var mailboxName = 'sandbox'
+
+@description('GitHub App ID, or empty to leave sandbox credentials unconfigured.')
+param githubAppId string = ''
+@description('GitHub App installation ID for this repo.')
+param githubAppInstallationId string = ''
+var configureSandbox = !empty(githubAppId) && !empty(githubAppInstallationId)
 var storageAccountName = 'st${replace(baseName, '-', '')}${take(suffix, 8)}'
 var ledgerBlobUrl = 'https://${storageAccountName}.blob.${environment().suffixes.storage}/ledger/crew-ledger.jsonl'
 var ledgerTableName = 'CrewLedgerEvents'
@@ -618,6 +626,13 @@ resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
           keyVaultUrl: '${vault.properties.vaultUri}secrets/ReviewerGitHubToken'
           identity: 'system'
         }
+        ... (configureSandbox ? [
+          {
+            name: 'agent-crew-gh-private-app-key'
+            keyVaultUrl: '${vault.properties.vaultUri}secrets/agent-crew-gh-private-app-key'
+            identity: 'system'
+          }
+        ] : [])
       ]
     }
     template: {
@@ -668,6 +683,13 @@ resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
               name: 'REVIEWER_GITHUB_TOKEN'
               secretRef: 'reviewergithubtoken'
             }
+            ... (configureSandbox ? [
+              { name: 'CREW_SANDBOX_JOB_NAME', value: sandboxJobName }
+              { name: 'CREW_SANDBOX_MAILBOX_URL', value: '${mailboxStorage.properties.primaryEndpoints.blob}${mailboxName}' }
+              { name: 'CREW_GITHUB_APP_ID', value: githubAppId }
+              { name: 'CREW_GITHUB_APP_INSTALLATION_ID', value: githubAppInstallationId }
+              { name: 'CREW_GITHUB_APP_PRIVATE_KEY', secretRef: 'agent-crew-gh-private-app-key' }
+            ] : [])
             {
               name: 'CREW_JOB_NAME'
               value: crewJobName
@@ -684,6 +706,81 @@ resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
         }
       ]
     }
+  }
+}
+
+// Manual only: no identity, shared mounts, secrets or ingress. The batch
+// supplies a SHA-pinned image and two per-execution Blob capabilities.
+resource sandboxJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: sandboxJobName
+  location: location
+  properties: {
+    environmentId: containerEnv.id
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      replicaRetryLimit: 0
+      replicaTimeout: 3600
+    }
+    template: {
+      containers: [
+        {
+          name: 'sandbox'
+          image: containerImage
+          command: [ 'false' ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+        }
+      ]
+    }
+  }
+}
+
+resource sandboxJobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(sandboxJob.id, crewJob.id, contributorRoleId)
+  scope: sandboxJob
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: crewJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource mailboxStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'sb${take(suffix, 13)}'
+  location: location
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
+  properties: {
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource mailbox 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  name: '${mailboxStorage.name}/default/${mailboxName}'
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
+// Account scope is required for user delegation; this account has no ledger.
+resource mailboxAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(mailboxStorage.id, crewJob.id, storageBlobDataContributorRoleId)
+  scope: mailboxStorage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
+    principalId: crewJob.identity.principalId
+    principalType: 'ServicePrincipal'
   }
 }
 

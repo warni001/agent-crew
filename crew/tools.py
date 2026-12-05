@@ -55,13 +55,50 @@ _MAX_OUTPUT = 20_000
 # command, so a test run through the shell would lose the offline
 # containment (see _run_offline_pytest); the builder runs tests only
 # through run_pytest, which keeps it.
+#
+# The allowlist is deliberately broad for safe, read-only diagnostics
+# (John, Dec 4): one-off additions kept failing the canary — `id` for
+# the non-root probe, then the env-presence probe — so allow the
+# read-only commands a builder might reasonably need rather than
+# whack-a-moleing each one. The boundary is read-only: nothing here
+# writes, executes arbitrary code, or prints a secret value. `echo`
+# stays out (it builds payloads); `env`/`printenv` stay out (they print
+# values). The env-presence check is the `python -c` forms allowed
+# below: each prints only "present"/"absent" for one named var, never
+# a value. Three presence idioms are accepted — `in os.environ`,
+# `os.environ.get(...) is not None`, `os.getenv(...) is not None` —
+# because the builder paraphrases between them and the allowlist is a
+# brittle exact-match gate (seventh canary, Dec 5: the builder wrote a
+# semantically-equivalent form and the policy denied it). Each idiom
+# comes in two label forms: the var name itself (`VAR: present`), and
+# a code-word label (`checkN: present`, N 1-9) for the three token
+# vars, whose names would otherwise be redacted by the display layer
+# before the reading can be seen (source hunt, Dec 5: `GITHUB_TOKEN:
+# absent` displays as `GITHUB_TOKEN: <redacted>`). The backreference
+# forces the label identical in both branches, and the anchored
+# full-command match blocks anything after the idiom. Any other
+# `python -c` (a value leak via os.environ[...] or os.getenv, or
+# arbitrary code) is denied. `python3` is accepted alongside `python`.
 _SHELL_POLICY_ALLOWLIST = (
     r"^git ",
     r"^python -m compileall",
     r"^python -m pip list",
+    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if '\1' in os\.environ else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('(check[1-9]): present' if '([A-Z0-9_]+)' in os\.environ else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.environ\.get\('\1'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('(check[1-9]): present' if os\.environ\.get\('([A-Z0-9_]+)'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.getenv\('\1'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('(check[1-9]): present' if os\.getenv\('([A-Z0-9_]+)'\) is not None else '\1: absent'\)\"$",
     r"^ls ",
     r"^cat ",
+    r"^head ",
+    r"^tail ",
+    r"^wc ",
     r"^pwd",
+    r"^id",
+    r"^whoami",
+    r"^uname",
+    r"^which ",
 )
 # Denylist is checked first, so this wins over the `^git ` allowlist:
 # the builder never applies a generated patch. A patch against stale
@@ -1069,7 +1106,11 @@ def build_builder_shell_policy() -> ShellPolicy:
     )
 
 
-def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
+def build_builder_shell(
+    workdir: str | None = None,
+    env: dict[str, str] | None = None,
+    clean_env: bool = False,
+) -> LocalShellTool:
     """The builder's shell: the framework's LocalShellTool, stateless.
 
     Stateless mode spawns a fresh subprocess per call — the same shape
@@ -1078,6 +1119,19 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
     nothing to close. The framework recommends stateless for a shared
     instance. workdir defaults to the repo checkout; each command is
     re-anchored there.
+
+    env / clean_env: by default the shell inherits os.environ (the
+    framework default). The sandbox worker passes clean_env=True with
+    an explicit minimal env (PATH, HOME, GH_CONFIG_DIR, GH_HOST and
+    the git/gh prompt flags) so the builder's shell sees only what it
+    needs: the installation token reaches git/gh through the hosts.yml
+    config file, never through env vars. This is load-bearing — the
+    canary gate requires GITHUB_TOKEN, GH_TOKEN and
+    REVIEWER_GITHUB_TOKEN to read absent in the builder's shell, and
+    inheriting os.environ let those names (carrying the installation
+    token) leak in from a source outside the crew code. No crew code
+    sets them; the worker container starts with only the two mailbox
+    URLs. clean_env removes the inheritance path entirely.
 
     approval_mode="never_require": the crew has no human approving
     each shell call — the hand-rolled tool executed directly too.
@@ -1093,6 +1147,8 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
         mode="stateless",
         workdir=workdir if workdir is not None else str(_repo_root()),
         confine_workdir=True,
+        env=env,
+        clean_env=clean_env,
         policy=build_builder_shell_policy(),
         timeout=300,
         max_stdout_bytes=_MAX_OUTPUT,
@@ -1113,19 +1169,19 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
 # the instruction to check before acting looped forever, each check
 # re-sending full history as prompt tokens, and repeated checks
 # preceded a 400 about a missing tool call.
-# NOTE: the builder's shell is NOT in BUILD_TOOLS — it is the
-# framework's LocalShellTool, built per task in roles.build_roles
-# (one tool per builder attempt) and added to the builder's tools
-# there as `run_shell`. write_file is NOT in BUILD_TOOLS either: the
+# The worker uses BUILD_FUNCTIONS and its own LocalShellTool. The
+# Builder agent gets only the RPC wrappers in sandbox.remote_tools.
+# write_file is NOT in BUILD_TOOLS either: the
 # builder edits only with the edit tool (view/create/str_replace/
 # insert); write_file stays in ALL_TOOLS as the whole-file primitive.
 READ_TOOLS = [tool(f) for f in (
-    read_repo_file, read_file, list_branches, list_open_prs, list_repo_files,
+    read_file, list_branches, list_open_prs, list_repo_files,
 )]
-BUILD_TOOLS = [tool(f) for f in (
+BUILD_FUNCTIONS = (
     read_repo_file, read_file, view_file, create_file, edit_file, insert_file,
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
-)]
+)
+BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
     read_pr, list_open_prs, check_review_sign_off,

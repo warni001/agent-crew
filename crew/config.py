@@ -90,6 +90,10 @@ class CrewConfig:
     # (env CREW_JOB_NAME). The bicep names the Job this; override
     # only if the Job was renamed there.
     job_name: str = "ca-agent-crew-job"
+    sandbox_job_name: str = ""
+    sandbox_mailbox_url: str = ""
+    github_app_id: str = ""
+    github_app_installation_id: str = ""
     # Azure placement of that Job (env CREW_AZURE_SUBSCRIPTION_ID,
     # CREW_AZURE_RESOURCE_GROUP). Bicep sets both from its own
     # subscription() and resourceGroup(); the Job runner needs them
@@ -150,6 +154,10 @@ class CrewConfig:
             github_token=env.get("GITHUB_TOKEN", ""),
             webhook_secret=env.get("CREW_WEBHOOK_SECRET", ""),
             job_name=env.get("CREW_JOB_NAME", cls.job_name),
+            sandbox_job_name=env.get("CREW_SANDBOX_JOB_NAME", ""),
+            sandbox_mailbox_url=env.get("CREW_SANDBOX_MAILBOX_URL", ""),
+            github_app_id=env.get("CREW_GITHUB_APP_ID", ""),
+            github_app_installation_id=env.get("CREW_GITHUB_APP_INSTALLATION_ID", ""),
             azure_subscription_id=env.get("CREW_AZURE_SUBSCRIPTION_ID", ""),
             azure_resource_group=env.get("CREW_AZURE_RESOURCE_GROUP", ""),
             receiver_port=receiver_port,

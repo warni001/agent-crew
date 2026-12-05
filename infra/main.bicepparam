@@ -23,6 +23,8 @@ param claudeModelVersion = '1'
 // Without these inputs the placeholder image and no custom suffix apply.
 param containerImage = readEnvironmentVariable('CREW_CONTAINER_IMAGE', 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest')
 param containerRevisionSuffix = readEnvironmentVariable('CREW_CONTAINER_REVISION_SUFFIX', '')
+param githubAppId = readEnvironmentVariable('CREW_GITHUB_APP_ID', '')
+param githubAppInstallationId = readEnvironmentVariable('CREW_GITHUB_APP_INSTALLATION_ID', '')
 
 // Empty means the Claude deployment is skipped (warn-and-skip). The
 // attestation has to name the real organization — set
