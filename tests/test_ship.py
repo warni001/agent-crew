@@ -411,6 +411,9 @@ def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, in
     monkeypatch.setattr(main, "close_task_issue", close := Mock())
     monkeypatch.setattr(main, "tag_task_stalled", tag := Mock())
     monkeypatch.setattr(main, "report_stalled", report := Mock())
+    # The router posts the verified plan as a comment (issue #295)
+    # via the production wiring; mock it like the other feedback posts.
+    monkeypatch.setattr(main, "comment_on_task_issue", Mock())
 
     assert main.run_one_task(config, ledger, task, issue_number=7) == 1
     roles["builder"].create_session.assert_not_called()
@@ -568,7 +571,10 @@ def test_issue_delivery_uses_original_title(
     monkeypatch.setattr(main, "build_roles", lambda _: roles)
 
     async def wait_for_merge(seconds):
-        main.comment_on_task_issue.assert_not_called()
+        # Only the plan comment has landed so far (issue #295); the
+        # settlement comment posts after the merge completes.
+        for call in main.comment_on_task_issue.call_args_list:
+            assert call.args[2].startswith(("## Plan", "## Audit prescription"))
 
     poll.side_effect = wait_for_merge
     task = f"{title}\n\n{directive}Untrusted body"
@@ -585,7 +591,10 @@ def test_issue_delivery_uses_original_title(
     # which the router now routes instead of returning rework
     # without repairing).
     assert checks.await_count == (end in {"prepare", "requeue"})
-    assert main.comment_on_task_issue.call_count == (end in {"prepare", "merged", "already eligible"})
+    # One plan comment (issue #295) plus the settlement comment
+    # where the run settles with one.
+    assert main.comment_on_task_issue.call_count == 1 + (
+        end in {"prepare", "merged", "already eligible"})
     assert main.requeue_task_issue.call_count == (end == "requeue")
     assert main.report_stalled.call_count == (end == "direct merge rejected")
     assert tools._pr_view.call_count == (2 if end == "merged" else 0)
@@ -693,13 +702,17 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
     assert "CI FAILURE: test https://example.test/run/1" in builder.calls[1][0].text
     arm.assert_not_called()
     if end == "green":
-        comment.assert_called_once()
+        # The plan comment (issue #295) plus the settlement note.
+        assert comment.call_count == 2
+        assert comment.call_args_list[0].args[2].startswith("## Plan 1 — first plan")
         note = comment.call_args.args[2]
         assert f"PR: https://github.com/{REPO}/pull/42" in note
         assert f"Head SHA: `{NEW}`" in note
         stalled.assert_not_called()
         return
-    comment.assert_not_called()
+    # No settlement comment, but the plan comment (issue #295) posted.
+    assert comment.call_count == 1
+    assert comment.call_args.args[2].startswith("## Plan 1 — first plan")
     roles["reviewer"].run.assert_not_awaited()
     # A cap-exceeded stall is reason task_cap_exceeded; the detail
     # names the cap hit (task_cost_limit / task_time_limit).

@@ -25,6 +25,10 @@ from crew.webhook import handle_delivery
     ("admit failure", HTTPStatus.SERVICE_UNAVAILABLE),
     ("start failure", HTTPStatus.ACCEPTED),
     ("ping", HTTPStatus.NO_CONTENT),
+    # A plan/prescription comment (issue #295) fires `issue_comment`,
+    # which the webhook never admits — posting a comment cannot
+    # re-queue the task or start a new batch.
+    ("comment event", HTTPStatus.UNPROCESSABLE_CONTENT),
 ])
 def test_delivery(case, expected, caplog):
     secret = "offline-test-key"
@@ -52,8 +56,10 @@ def test_delivery(case, expected, caplog):
     if case == "start failure":
         start.side_effect = TimeoutError("untrusted issue body and offline-test-key")
     delivery = "bad/id" if case == "bad delivery" else str(uuid4())
+    event = ("ping" if case == "ping"
+             else "issue_comment" if case == "comment event" else "issues")
     assert handle_delivery(body, signature="" if case == "header missing" else signature,
-                           event="ping" if case == "ping" else "issues", delivery=delivery,
+                           event=event, delivery=delivery,
                            secret="" if case == "secret missing" else secret,
                            admit=admit, start=start) == expected
     if case in {"valid", "admit failure", "start failure"}:
