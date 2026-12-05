@@ -84,7 +84,7 @@ What happens on every push to main.
 ```mermaid
 flowchart TD
     PUSH["Push to main"]
-    CI["CI: test<br/>offline pytest, 608 tests"]
+    CI["CI: test<br/>offline pytest, 652 tests"]
     BP["build-and-push<br/>build image, push :sha-tag to GHCR<br/>smoke-test the image"]
     DEP["deploy job"]
     WAIT["Wait for CI on this commit"]
