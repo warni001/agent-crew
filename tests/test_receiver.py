@@ -63,7 +63,7 @@ def test_valid_delivery_admits_and_acks(live_receiver, caplog):
     delivery = str(uuid4())
     assert _post(port, _payload(), delivery=delivery) == HTTPStatus.ACCEPTED
     dispatcher.admit.assert_called_once_with(delivery, 42)
-    dispatcher.start_current.assert_called_once_with()
+    dispatcher.start_current.assert_called_once_with(delivery)
     assert SECRET not in caplog.text and "untrusted issue body" not in caplog.text
 
 
@@ -86,9 +86,10 @@ def test_admission_failure_is_service_unavailable(live_receiver):
 def test_start_failure_still_acks(live_receiver):
     port, dispatcher = live_receiver
     dispatcher.start_current.side_effect = TimeoutError("Job start unconfirmed")
-    assert _post(port, _payload()) == HTTPStatus.ACCEPTED
+    delivery = str(uuid4())
+    assert _post(port, _payload(), delivery=delivery) == HTTPStatus.ACCEPTED
     dispatcher.admit.assert_called_once()
-    dispatcher.start_current.assert_called_once_with()
+    dispatcher.start_current.assert_called_once_with(delivery)
 
 
 def test_ping_is_no_content(live_receiver):

@@ -848,19 +848,12 @@ def _run_liveness(config) -> int:
     log = logging.getLogger("crew")
     dispatcher = build_dispatcher(config)
     try:
-        stuck = dispatcher.recover(lambda name: jobs.execution_status(config, name))
+        restarted = dispatcher.recover(lambda name: jobs.execution_status(config, name),
+                                       retry_unconfirmed=True)
     except JobError as exc:
-        log.error("liveness: could not check execution status: %s", exc)
+        log.error("liveness: could not recover batch: %s", exc)
         return 1
-    if not stuck:
-        log.info("liveness: no stuck batch")
-        return 0
-    try:
-        jobs.start_job(config)
-    except JobError as exc:
-        log.error("liveness: could not start the Job: %s", exc)
-        return 1
-    log.info("liveness: restarted the stuck batch")
+    log.info("liveness: restarted the stuck batch" if restarted else "liveness: no batch restarted")
     return 0
 
 
@@ -892,9 +885,9 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
     GitHub state selects the work, not audit history (see
     _poll_tasks): a closed issue is done, an on-hold issue is
     excluded by list_task_issues, and issue #1 carries no
-    crew-task label. A row already Done is left alone — the task
-    ran; a still-open issue there means its close failed, and
-    re-running a finished task is not the repair. A failed Job
+    crew-task label. A recorded synthetic UUID is left alone:
+    the same snapshot must not enqueue work again on each wake.
+    A failed Job
     start leaves the row for the liveness run (admit-first), and
     the run exits 1 so the failure is visible. Before admitting
     anything new, the run also clears stuck work: a batch already
@@ -910,19 +903,11 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
     dispatcher = dispatcher or build_dispatcher(config)
     # Clear stuck work before admitting new work.
     try:
-        stuck = dispatcher.recover(lambda name: jobs.execution_status(config, name))
-    except JobError as exc:
-        log.error("startup reconcile: could not check for stuck batch: %s", exc)
-        stuck = None
-    if stuck:
-        try:
-            jobs.start_job(config)
-        except JobError as exc:
-            # Best effort: the batch stays stuck for liveness, and
-            # the run still admits new work.
-            log.error("startup reconcile: could not restart stuck batch: %s", exc)
-        else:
+        if dispatcher.recover(lambda name: jobs.execution_status(config, name)):
             log.info("startup reconcile: restarted stuck batch")
+    except JobError as exc:
+        # Best effort: keep admitting new issues if recovery fails.
+        log.error("startup reconcile: could not recover batch: %s", exc)
     try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
@@ -945,7 +930,7 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
         log.info("reconciled task #%s (delivery %s)", number, delivery)
         admitted += 1
         try:
-            dispatcher.start_current()
+            dispatcher.start_current(delivery)
         except JobError as exc:
             # Admit-first: the row is safe, and the liveness run
             # starts the batch. The run still exits 1 so the

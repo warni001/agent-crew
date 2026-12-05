@@ -1,7 +1,7 @@
 """Offline regression for admitting work while a batch hands off."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -9,7 +9,11 @@ import pytest
 from azure.core import MatchConditions
 from azure.core.exceptions import HttpResponseError
 
-from crew.dispatch import Dispatcher, TableStore
+from crew.dispatch import Dispatcher as _Dispatcher, TableStore
+
+
+def Dispatcher(store, start, issue_is_open=lambda _: True):
+    return _Dispatcher(store, start, issue_is_open)
 
 
 class MemoryStore:
@@ -39,6 +43,92 @@ class MemoryStore:
             return [deepcopy(row) for row in self.rows.values() if row.get("Done") is False]
 
 
+def test_duplicate_until_finish_but_fresh_delivery_after_release():
+    store = MemoryStore()
+    start = Mock(return_value="execution-1")
+    dispatch = Dispatcher(store, start)
+    first, duplicate, late, fresh = (str(uuid4()) for _ in range(4))
+    assert dispatch.admit(first, 270)
+    assert dispatch.admit(duplicate, 270)
+    assert [row["RowKey"] for row in store.pending()] == [first]
+    assert dispatch.start_current(first)
+    token = dispatch.token()
+    assert dispatch.claim(token, "execution-1", 10) == [(first, 270)]
+    dispatch.complete(token, "execution-1", first)
+    assert dispatch.admit(late, 270)
+    for delivery in (duplicate, late):
+        row, _ = store.get(delivery)
+        assert row["Done"] and row["Reason"] == "duplicate_issue"
+        assert not dispatch.start_current(delivery)
+    assert dispatch.finish(token, "execution-1")
+    start.assert_called_once()
+    assert dispatch.admit(fresh, 270)
+    assert dispatch.start_current(fresh)
+    assert start.call_count == 2
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_legacy_copies_do_not_resurface_at_handoff(completed):
+    store = MemoryStore()
+    dispatch = Dispatcher(store, Mock(return_value="execution-1"))
+    first, legacy, other = (str(uuid4()) for _ in range(3))
+    assert dispatch.admit(first, 41)
+    assert dispatch.start_current(first)
+    token = dispatch.token()
+    assert dispatch.claim(token, "execution-1", 1) == [(first, 41)]
+    assert dispatch.admit(other, 42)
+    store.rows[legacy] = dict(store.rows[first], RowKey=legacy, Sequence=0)
+    if completed:
+        dispatch.complete(token, "execution-1", first)
+    assert dispatch.finish(token, "execution-1")
+    assert store.rows[legacy]["Reason"] == "duplicate_issue"
+    expected = [(other, 42)] if completed else [(first, 41), (other, 42)]
+    assert dispatch.claim(dispatch.token(), "execution-2", 10) == expected
+
+
+def test_handoff_skips_closed_trigger_and_starts_next_open_issue():
+    is_open = Mock(side_effect=lambda issue: issue != 42)
+    dispatch = Dispatcher(MemoryStore(), Mock(return_value="execution-1"), is_open)
+    first, closed, last = (str(uuid4()) for _ in range(3))
+    assert dispatch.admit(first, 41)
+    assert dispatch.start_current(first)
+    token = dispatch.token()
+    assert dispatch.claim(token, "execution-1", 1) == [(first, 41)]
+    assert dispatch.admit(closed, 42)
+    assert dispatch.admit(last, 43)
+    dispatch.complete(token, "execution-1", first)
+    assert dispatch.finish(token, "execution-1")
+    assert is_open.call_args_list == [((41,), {}), ((42,), {}), ((43,), {})]
+    assert dispatch.store.get(closed)[0]["Reason"] == "closed_issue"
+    assert dispatch.claim(dispatch.token(), "execution-2", 1) == [(last, 43)]
+
+
+def test_delayed_delivery_for_closed_issue_never_starts():
+    start = Mock()
+    dispatch = Dispatcher(MemoryStore(), start, Mock(return_value=False))
+    delivery = str(uuid4())
+    assert dispatch.admit(delivery, 41)
+    assert not dispatch.start_current(delivery)
+    start.assert_not_called()
+    row, _ = dispatch.store.get(delivery)
+    assert row["Done"] and row["Reason"] == "closed_issue"
+    assert dispatch.token() is None
+
+
+def test_unreadable_trigger_stays_pending_for_recovery():
+    is_open = Mock(side_effect=[RuntimeError("GitHub unavailable"), True])
+    start = Mock(return_value="execution-1")
+    dispatch = Dispatcher(MemoryStore(), start, is_open)
+    delivery = str(uuid4())
+    assert dispatch.admit(delivery, 41)
+    with pytest.raises(RuntimeError, match="GitHub unavailable"):
+        dispatch.start_current(delivery)
+    assert dispatch.store.get(delivery)[0]["Done"] is False
+    start.assert_not_called()
+    assert dispatch.recover(Mock())
+    start.assert_called_once()
+
+
 def test_admission_during_finish_is_covered():
     store = MemoryStore()
     start = Mock(return_value="execution-1")
@@ -46,7 +136,7 @@ def test_admission_during_finish_is_covered():
     first, second = str(uuid4()), str(uuid4())
     assert dispatch.admit(first, 41)
     assert start.call_count == 0  # Admission never starts the Job.
-    assert dispatch.start_current()
+    assert dispatch.start_current(first)
     assert dispatch.execution_name() == "execution-1"
     token = start.call_args.args[0]
     assert dispatch.claim(token, "execution-1", 1) == [(first, 41)]
@@ -76,10 +166,10 @@ def test_failed_start_retries_with_same_token():
     assert dispatch.admit(delivery, 41)
     assert start.call_count == 0  # Admission never starts the Job.
     with pytest.raises(TimeoutError):
-        dispatch.start_current()
+        dispatch.start_current(delivery)
     # A retry keeps the token: the next Job claims the same batch.
     assert dispatch.admit(delivery, 41)
-    assert dispatch.start_current()
+    assert dispatch.start_current(delivery)
     assert dispatch.admit(delivery, 41)
     [(first, _), (second, _)] = start.call_args_list
     assert first == second
@@ -92,7 +182,8 @@ def test_failed_start_retries_with_same_token():
     assert start.call_count == 2
 
 
-def test_concurrent_admissions_start_once():
+@pytest.mark.parametrize("second_issue", [41, 42])
+def test_concurrent_admissions_start_once(second_issue):
     store = MemoryStore()
     barrier = Barrier(2, timeout=5)
     commit = store.commit
@@ -103,17 +194,33 @@ def test_concurrent_admissions_start_once():
         return commit(state, etag, **kwargs)
 
     store.commit = race
-    start = Mock(return_value="execution-1")
+    entered, release = Event(), Event()
+
+    def arm(_token):
+        entered.set()
+        assert release.wait(5)
+        return "execution-1"
+
+    start = Mock(side_effect=arm)
     dispatch = Dispatcher(store, start)
+    first, second = str(uuid4()), str(uuid4())
     with ThreadPoolExecutor(max_workers=2) as pool:
-        one = pool.submit(dispatch.admit, str(uuid4()), 41)
-        two = pool.submit(dispatch.admit, str(uuid4()), 42)
-        assert sorted([one.result(), two.result()]) == [True, True]
-    assert start.call_count == 0  # Admission never starts the Job.
-    assert dispatch.start_current()
+        one = pool.submit(dispatch.admit, first, 41)
+        two = pool.submit(dispatch.admit, second, second_issue)
+        assert one.result() and two.result()
+        owner, _ = store.get("owner")
+        trigger = owner["Trigger"]
+        launch = pool.submit(dispatch.start_current, trigger)
+        try:
+            assert entered.wait(5)
+            assert not dispatch.start_current(first)
+            assert not dispatch.start_current(second)
+            assert not dispatch.recover(Mock())  # Startup overlaps the ARM call.
+        finally:
+            release.set()
+        assert launch.result()
     start.assert_called_once()
-    assert not dispatch.start_current()
-    assert {row["Issue"] for row in store.pending()} == {41, 42}
+    assert sorted(row["Issue"] for row in store.pending()) == sorted({41, second_issue})
 
 
 def test_recover_resets_terminal_batch_only():
@@ -122,7 +229,7 @@ def test_recover_resets_terminal_batch_only():
     dispatch = Dispatcher(store, start)
     delivery = str(uuid4())
     assert dispatch.admit(delivery, 41)
-    assert dispatch.start_current()
+    assert dispatch.start_current(delivery)
     assert not dispatch.recover(lambda name: "Running")
     token = start.call_args.args[0]
     assert dispatch.token() == token
@@ -136,15 +243,16 @@ def test_recover_resets_terminal_batch_only():
 
 def test_recover_starts_unconfirmed_and_retry_batches():
     store = MemoryStore()
-    dispatch = Dispatcher(store, Mock(side_effect=TimeoutError))
+    start = Mock(side_effect=[TimeoutError, "execution-1"])
+    dispatch = Dispatcher(store, start)
     delivery = str(uuid4())
     assert dispatch.admit(delivery, 41)
-    # No execution was ever confirmed: the start never completed.
-    assert dispatch.recover(lambda name: "Failed")
-    # A failed start leaves the batch in Phase retry, still startable.
+    status = Mock()
     with pytest.raises(TimeoutError):
-        dispatch.start_current()
-    assert dispatch.recover(lambda name: "Failed")
+        dispatch.recover(status)
+    assert dispatch.recover(status)
+    status.assert_not_called()
+    assert start.call_args_list[0] == start.call_args_list[1]
     # Nothing to recover once the owner is idle.
     assert not Dispatcher(MemoryStore(), Mock()).recover(lambda name: "Failed")
 

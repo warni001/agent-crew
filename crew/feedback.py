@@ -362,6 +362,17 @@ def _issue_api(repo: str, path: str, *args: str, paginate: bool = False):
     ], raw_stdout=True))
 
 
+def task_issue_is_open(repo: str, number: int) -> bool:
+    """Verify the trigger directly, without relying on a search snapshot."""
+    if type(number) is not int or number < 1:
+        raise ValueError("issue number must be a positive integer")
+    issue = _issue_api(repo, f"/{number}")
+    if (type(issue["number"]) is not int or issue["number"] != number
+            or "pull_request" in issue or issue["state"] not in {"open", "closed"}):
+        raise ValueError("could not verify trigger issue state")
+    return issue["state"] == "open"
+
+
 def _matching_reports(repo: str, tasks: tuple[str, ...], marker: str, issue_number: int | None):
     # A marker is not proof of authorship. Never mutate unverified issues.
     crew_id = _crew_user_id()
