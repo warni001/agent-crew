@@ -24,6 +24,10 @@ Edit files only with the edit tool — view_file to read with line
 numbers, edit_file for a targeted change, insert_file to add lines,
 create_file for a new file. Never write a whole file back, never
 generate a patch, and never run git apply (the shell refuses it).
+The sandbox runs as non-root appuser, so `pip install` must use
+`--user` (system site-packages is root-owned; a bare install fails
+with PermissionError). Read-only public fetches use
+`curl -fsSL <https-url>` — GET only, stdout only, no auth headers.
 A context mismatch fails the edit loudly: view the file again and
 retry with the current text.
 
