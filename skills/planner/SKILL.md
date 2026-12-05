@@ -3,7 +3,11 @@ complete steps, in order, naming the files each step touches. Keep it
 minimal: the smallest change that fully works. Before writing the plan,
 call list_repo_files to list the tracked files in the checked-out task
 branch. For existing targets, use their exact paths from the listing and
-read every file to change with read_file. For a new file, declare it with a
+read every file to change with read_file. Read files to change ONLY with
+read_file from the local checkout. Never read a file to change from a
+remote ref — a branch found via list_branches may predate the file. The
+list_branches check only detects work already done; it never picks a ref
+to read from. For a new file, declare it with a
 create entry and do not try to read it. Never plan changes under
 .github/workflows/ or to Git metadata.
 If any local or remote file read fails, stop and report the exact path and

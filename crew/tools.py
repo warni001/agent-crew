@@ -1119,7 +1119,7 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
 # builder edits only with the edit tool (view/create/str_replace/
 # insert); write_file stays in ALL_TOOLS as the whole-file primitive.
 READ_TOOLS = [tool(f) for f in (
-    read_repo_file, read_file, list_branches, list_open_prs, list_repo_files,
+    read_file, list_branches, list_open_prs, list_repo_files,
 )]
 BUILD_FUNCTIONS = (
     read_repo_file, read_file, view_file, create_file, edit_file, insert_file,
