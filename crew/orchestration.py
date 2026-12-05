@@ -180,7 +180,7 @@ class ReviewAttempt:
     no_edit_ship: bool = False
     original_title: str | None = None
     preservation: dict | None = None
-    checkpoints: list[dict] = field(default_factory=list)
+    builder_checkpoints: list[dict] = field(default_factory=list)
     # Routing trace: (from_role, to_role, reason) for every transition
     # the router fired. A cap-exceeded stall names the node it was in
     # and this trace, so the stall stays diagnostic and is the record
@@ -1225,7 +1225,7 @@ async def _preserve_builder_work(review: ReviewAttempt, *, checkpoint: bool = Fa
         result = dict(branch=review.branch, head_sha=None, outcome='failed',
                       detail='no sandbox confirmation of preservation push')
     if checkpoint:
-        review.checkpoints.append(result)
+        review.builder_checkpoints.append(result)
     else:
         review.preservation = result
     logging.getLogger(__name__).info('builder %s: %s',
@@ -1711,6 +1711,7 @@ async def _run_task(
                 except TaskLimitExceeded as exc:
                     raise cap_stall(exc) from exc
                 except RuntimeError as exc:
+                    await _preserve_builder_work(review, checkpoint=True)
                     await replan(f"builder_failed: {exc}", f"PR check failed: {exc}",
                                  classify_pr_failure(str(exc), review.branch), str(response))
                     continue

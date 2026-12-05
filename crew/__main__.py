@@ -458,8 +458,8 @@ def _run_one_task(
 
     preservation = review.preservation if review else None
     preservation_note = ""
-    checkpoints = review.checkpoints if review else []
-    preservation_fields = {"checkpoints": checkpoints} if checkpoints else {}
+    checkpoints = review.builder_checkpoints if review else []
+    preservation_fields = {"builder_checkpoints": checkpoints} if checkpoints else {}
     if preservation:
         preservation_fields["preservation"] = preservation
     work_records = [(f"checkpoint {i}", result) for i, result in enumerate(checkpoints, 1)]
@@ -543,7 +543,7 @@ def _run_one_task(
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs], **preservation_fields)
     log.info("task finished:\n%s", summary)
     note = (
-        f"{summary}\n\n"
+        f"{summary}{preservation_note}\n\n"
         f"PR: https://github.com/{config.repo}/pull/{latest['pr_number']}\n"
         f"Head SHA: `{latest['head_sha']}`"
     )

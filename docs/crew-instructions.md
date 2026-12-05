@@ -615,8 +615,9 @@ Before auditing, re-planning, or stalling on a routed builder or repair
 failure, the controller alone checkpoints eligible work as WIP and pushes
 it without force to the same branch, even if tests are red. The teardown
 fallback still tries to save later work if the attempt raises. Neither
-push authorizes a PR, review, or merge. The run record reports checkpoint
-results separately from the fallback and the original failure, including
+push authorizes a PR, review, or merge. The run record lists ordered
+`builder_checkpoints` separately from `preservation` (the teardown fallback)
+and the original failure, including
 the branch, local SHA (or unknown), and outcome. A rejected push or a
 sandbox that dies before the push completes can still prevent recovery. The WIP
 commit snapshots the final worktree, not separate staged versions. If the

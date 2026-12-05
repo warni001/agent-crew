@@ -782,7 +782,7 @@ def test_preservation_report_keeps_original_failure(main_mod, config_mod, ledger
     error = 'original builder evidence'
 
     async def run(*args, review, **kwargs):
-        review.checkpoints.append(result)
+        review.builder_checkpoints.append(result)
         review.preservation = fallback
         if stalled:
             raise main_mod.TaskStalled('builder_no_pr', error, [])
@@ -794,12 +794,13 @@ def test_preservation_report_keeps_original_failure(main_mod, config_mod, ledger
     report, close, _ = _stall_mocks(main_mod, monkeypatch)
     assert main_mod.run_one_task(config, ledger, 'fix it', 42) == 1
     event = ledger.entries()[-2]
-    assert event['checkpoints'] == [result]
+    assert event['builder_checkpoints'] == [result]
     assert event['preservation'] == fallback
     assert event['reason'] == ('builder_no_pr' if stalled else 'task_time_limit')
     assert event['evidence' if stalled else 'error'] == error
     note = close.call_args.args[2]
-    for text in (error, 'crew/task-42', HEAD, 'push rejected'):
+    for text in (error, 'crew/task-42', HEAD, 'checkpoint 1: failed', 'push rejected',
+                 'preservation: pushed', 'saved later work'):
         assert text in note
     if stalled:
         assert 'push rejected' in report.call_args.args[2]
