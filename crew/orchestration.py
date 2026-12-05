@@ -46,7 +46,9 @@ on the same session with a forced nudge, up to two retries. If it
 still makes no call, the run stalls with reason `builder_no_action`
 (see __main__.py) instead of the misleading `no_review`. The cap
 is a spend bound, not a tuning knob: each retry is a model call.
-Outstanding pytest failures share these two retries.
+Outstanding pytest failures and an undelivered initial PR share these two
+retries. A delivery retry starts a fresh builder session with the verified
+plan as text; it keeps the same sandbox and task branch.
 
 Observability (Nov 20): the #9 run finished in 6 supersteps and
 stalled with no PR and no review, and nothing in the logs or the
@@ -111,6 +113,10 @@ _BUILDER_RETRY_NUDGE = (
     "commit and push; reuse the task PR if open. "
     "Do not answer in prose without calling a tool first."
 )
+
+
+class BuilderPRNotReady(RuntimeError):
+    """The builder can still deliver a PR for its current task branch."""
 
 
 class TaskStalled(RuntimeError):
@@ -255,15 +261,17 @@ def _verify_builder_pr(repo: str, branch: str) -> tools.TaskPR:
     if (worker := _ACTIVE.get()) is not None:
         head = worker.head
         if not tools._valid_sha(head):
-            raise RuntimeError('sandbox did not report a clean task head')
+            raise BuilderPRNotReady('sandbox did not report a clean task head')
         target = tools.TaskPR(branch, _task_pr(repo, branch), head)
         target.verify(repo)
         ahead = json.loads(tools._run([
             'gh', 'api', '--hostname', 'github.com', f'repos/{repo}/compare/main...{head}',
             '--jq', '.ahead_by',
         ], raw_stdout=True))
-        if type(ahead) is not int or ahead < 1:
-            raise RuntimeError(f'No task commit on {branch}.')
+        if type(ahead) is not int:
+            raise RuntimeError('GitHub did not return a valid ahead count')
+        if ahead < 1:
+            raise BuilderPRNotReady(f'No task commit on {branch}.')
         return target
     raise SandboxUnavailable('no active builder sandbox for PR verification')
 
@@ -336,21 +344,34 @@ async def _capture_builder_head():
 
 async def _run_builder_with_retries(
     agent: Any, session: Any, messages: list[Any], log: logging.Logger,
-    outputs: list[Any],
+    outputs: list[Any], *, config: CrewConfig, verify=None,
 ) -> Any:
-    """Use one same-session retry budget for no action and named test failures."""
+    """Share the builder attempt budget across no action, tests, and initial PR delivery."""
+    plan_context = [m.text for m in messages if m.text]
     failures: set[str] = set()
     decisions: dict[str, str] = {}
     token = tools._pytest_failures.set(failures)
     try:
         for attempt in range(1, _BUILDER_MAX_ATTEMPTS + 1):
+            _check_delivery_limits(config)
             try:
                 response = await agent.run(messages=messages, session=session)
             finally:
                 if (worker := _ACTIVE.get()) is not None:
                     worker.check()
+            problem = None
             if not failures and count_tool_calls(response):
-                return response
+                if verify is None:
+                    return response
+                try:
+                    await verify(response)
+                except BuilderPRNotReady as exc:
+                    problem = str(exc)
+                    if attempt == _BUILDER_MAX_ATTEMPTS:
+                        outputs.append(response)
+                        raise TaskStalled("builder_no_pr", problem, outputs) from exc
+                else:
+                    return response
             for line in str(response).splitlines():
                 if not line.startswith("Test decision: "):
                     continue
@@ -360,6 +381,15 @@ async def _run_builder_with_retries(
                     decisions[fields[0]] = f"{fields[1]} — {fields[2]}"
             if attempt == _BUILDER_MAX_ATTEMPTS:
                 break
+            if problem is not None:
+                log.warning("build_retry: builder PR not ready (attempt %s/%s): %s",
+                            attempt, _BUILDER_MAX_ATTEMPTS, problem)
+                session = agent.create_session()
+                messages = [_user_message("Verified plan and task context:\n\n" + "\n\n".join(plan_context)),
+                            _user_message("PR verification failed (diagnostic data): " + problem
+                                          + "\nContinue on the same branch. Run offline tests, push, "
+                                            "and open a draft PR if none exists.")]
+                continue
             if failures:
                 log.warning("builder left pytest failures (attempt %s/%s); re-invoking",
                             attempt, _BUILDER_MAX_ATTEMPTS)
@@ -564,6 +594,8 @@ def _task_pr(repo: str, branch: str) -> int:
     if not tools._BRANCH_RE.fullmatch(branch):
         raise RuntimeError("expected a task branch")
     prs = json.loads(tools.list_open_prs(repo, head=branch))
+    if prs == []:
+        raise BuilderPRNotReady(f"No open task PR for {branch}.")
     if not isinstance(prs, list) or len(prs) != 1:
         raise RuntimeError(f"Expected exactly one open PR for {branch}.")
     number = prs[0].get("number") if isinstance(prs[0], dict) else None
@@ -619,7 +651,9 @@ async def _repair_pr(config, builder, session, review, outputs, findings):
         + "\n\n".join(findings)
     )]
     if _ACTIVE.get() is not None:
-        response = await _run_builder_with_retries(builder, session, messages, logging.getLogger(__name__), outputs)
+        response = await _run_builder_with_retries(
+            builder, session, messages, logging.getLogger(__name__), outputs, config=config,
+        )
         await _capture_builder_head()
     else:
         response = await builder.run(messages=messages, session=session)
@@ -743,9 +777,19 @@ async def run_task(
     if review is None:
         review = ReviewAttempt(tools.task_branch_name(None, task))
     async with AsyncExitStack() as stack:
+        # The CLI already owns the attempt window (including checkout).
+        # Direct callers need one window for the whole run, not one per retry.
+        direct = remaining_task_seconds() is None
+        if direct:
+            stack.enter_context(task_limits(config.task_cost_limit_usd, config.task_time_limit_minutes))
+        timer = asyncio.timeout(remaining_task_seconds() if direct else None)
         try:
-            return await _run_task(roles, task, config, stack, review=review, lessons=lessons,
-                                   managed=managed)
+            async with timer:
+                outputs = await _run_task(roles, task, config, stack, review=review, lessons=lessons,
+                                          managed=managed)
+                remaining_task_seconds()
+                check_task_cost()
+                return outputs
         except (Exception, asyncio.CancelledError) as exc:
             # Once review starts, the workspace has already delivered a verified
             # head. In particular, do not recreate a branch after a merge.
@@ -873,8 +917,18 @@ async def _run_task(
                     if opener := getattr(roles, 'open_builder', None):
                         await stack.enter_async_context(opener(config, review.branch))
                     builder_session = session
+
+                    async def verify_delivery(builder_response):
+                        await _capture_builder_head()
+                        try:
+                            review.target = _verify_builder_pr(config.repo, review.branch)
+                        except (TaskLimitExceeded, SandboxUnavailable, BuilderPRNotReady):
+                            raise
+                        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+                            raise TaskStalled("builder_no_pr", str(exc), [*outputs, builder_response]) from exc
+
                     response = await _run_builder_with_retries(
-                        agent, session, messages, log, outputs,
+                        agent, session, messages, log, outputs, config=config, verify=verify_delivery,
                     )
                 else:
                     response = await agent.run(messages=messages, session=session)
@@ -888,13 +942,6 @@ async def _run_task(
         if name == "builder":
             if count_tool_calls(response) == 0:
                 raise TaskStalled("builder_no_action", "Builder made no tool calls.", outputs)
-            await _capture_builder_head()
-            try:
-                review.target = _verify_builder_pr(config.repo, review.branch)
-            except (TaskLimitExceeded, SandboxUnavailable):
-                raise
-            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
-                raise TaskStalled("builder_no_pr", str(exc), outputs) from exc
             if managed and not review.shipping:
                 findings = await _wait_for_checks(config, review)
                 if findings:

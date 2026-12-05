@@ -595,8 +595,14 @@ The gate rejects create targets that already exist or are tracked, and
 rejects targets outside the checkout, in `.github/workflows/`, or in Git
 metadata. Any failed planner read still stalls before the builder and
 reports its path and error.
-No builder tool calls after retries stalls as `builder_no_action`. A
-missing or mismatched committed PR stalls as `builder_no_pr` before review.
+No builder tool calls after retries stalls as `builder_no_action`. If the
+initial build has no open task PR, no clean head, or no task commit, retry
+in the same sandbox with the verified plan and the delivery error. These
+retries share the builder's existing three-attempt limit with no-action
+and pytest retries. Each delivery retry starts a fresh session without
+previous tool transcripts. If delivery still fails, the run stalls as
+`builder_no_pr` before review. A mismatched PR does not qualify for retry
+or review.
 Before tearing down a failed build or repair, the controller alone may
 checkpoint eligible work as WIP and push it without force to the same
 branch, even if tests are red. This does not authorize a PR, review, or
