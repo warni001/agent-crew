@@ -28,6 +28,11 @@ The sandbox runs as non-root appuser, so `pip install` must use
 `--user` (system site-packages is root-owned; a bare install fails
 with PermissionError). Read-only public fetches use
 `curl -fsSL <https-url>` — GET only, stdout only, no auth headers.
+The shell also allows `grep`/`rg`, general `python -c` one-liners,
+and `npm install`/`ci` + `node` by default — no planner grant needed
+for those. Use grep/rg (or `git grep`) to search the checkout, and
+`python -c` for quick reproduction or check snippets. Tests run only
+through `run_pytest`, never through a shell pytest.
 A context mismatch fails the edit loudly: view the file again and
 retry with the current text.
 
