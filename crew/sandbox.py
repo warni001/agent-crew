@@ -155,7 +155,14 @@ class Sandbox:
 
 
 @asynccontextmanager
-async def open_sandbox(config, branch):
+async def open_sandbox(config, branch, *, grants=None):
+    """Start the builder sandbox, with the planner's per-task grants.
+
+    `grants` is the tuple of allowlist regexes validate_grants
+    approved for this task; the worker builds its shell policy with
+    them. Mid-run grant additions go through the worker's set_grants
+    operation instead (the sandbox stays open).
+    """
     token = None
     worker = None
     blobs = []
@@ -197,7 +204,8 @@ async def open_sandbox(config, branch):
                 urls.append(f'{blob.url}?{sas}')
             token = github_token(config)
             blobs[0].upload_blob(encode(dict(id='bootstrap', repo=config.repo, branch=branch,
-                                             commit=commit, token=token)), overwrite=False)
+                                             commit=commit, token=token,
+                                             grants=list(grants or []))), overwrite=False)
             job = replace(config, job_name=config.sandbox_job_name)
             worker = Sandbox(job, *blobs)
             worker.execution = jobs.start_job(job, template={'containers': [{
