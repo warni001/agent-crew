@@ -70,7 +70,9 @@ def github_token(config):
         )
         response.raise_for_status()
         token = response.json()['token']
-        if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_]+', token):
+        # GitHub installation tokens start with ghs_ and contain '-' and '.';
+        # do not pin the full character set — GitHub controls the format.
+        if not isinstance(token, str) or not token.startswith('ghs_'):
             raise ValueError('invalid GitHub installation token')
         return token
 

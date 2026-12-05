@@ -4,7 +4,7 @@ import inspect
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -175,3 +175,33 @@ def test_worker_bootstrap_uses_fresh_checkout(monkeypatch, tmp_path):
         Path('scratch').touch()
         assert (Path(os.environ['GH_CONFIG_DIR']) / 'hosts.yml').stat().st_mode & 0o777 == 0o600
     assert checkouts == [tmp_path / 'first/checkout', tmp_path / 'second/checkout']
+
+
+def _mock_github_token_mint(monkeypatch, token):
+    monkeypatch.setenv('CREW_GITHUB_APP_PRIVATE_KEY', 'fake signing key')
+    monkeypatch.setattr(sandbox.jwt, 'encode', Mock(return_value='fake.jwt'))
+    response = Mock()
+    response.json.return_value = {'token': token}
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.post.return_value = response
+    monkeypatch.setattr(sandbox.httpx, 'Client', Mock(return_value=client))
+
+
+def test_github_token_accepts_ghs_token_with_dash_and_dot(monkeypatch):
+    # GitHub installation tokens are 390 chars, start with ghs_, and contain
+    # '-' and '.' — the old [A-Za-z0-9_]+ check rejected every real token.
+    token = 'ghs_' + 'a' * 200 + '-' + 'b' * 100 + '.' + 'c' * 84
+    assert len(token) == 390
+    _mock_github_token_mint(monkeypatch, token)
+    config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z',
+                        github_app_id='6052362', github_app_installation_id='188869358')
+    assert sandbox.github_token(config) == token
+
+
+def test_github_token_rejects_non_ghs_token(monkeypatch):
+    _mock_github_token_mint(monkeypatch, 'abc123')
+    config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z',
+                        github_app_id='6052362', github_app_installation_id='188869358')
+    with pytest.raises(ValueError, match='invalid GitHub installation token'):
+        sandbox.github_token(config)
