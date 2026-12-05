@@ -10,6 +10,8 @@ refused quoting-aware, and pytest runs only through run_pytest
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 import logging
 
 import pytest
@@ -180,3 +182,60 @@ def test_builder_agent_receives_run_shell_tool():
     instructions = builder.default_options["instructions"]
     assert "reproduce first" in instructions.lower()
     assert "never run git apply" in instructions.lower()
+
+
+def _probe(tools_mod, var):
+    return (
+        f'python -c "import os; print(\'{var}: present\' '
+        f"if '{var}' in os.environ else '{var}: absent')\""
+    )
+
+
+def _shell_path():
+    # The probe needs `python` on PATH; in the test runner that is the
+    # venv's bin dir, which is not on the inherited PATH.
+    return os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+
+
+def test_clean_env_shell_hides_token_vars_even_when_set(
+    tools_mod, tmp_path, monkeypatch
+):
+    # Regression test for the fifth canary (PR #249 gate): the builder's
+    # shell read GITHUB_TOKEN, GH_TOKEN and REVIEWER_GITHUB_TOKEN as
+    # "<redacted>" (the installation token) instead of "absent". No crew
+    # code sets them and the worker container starts with only the two
+    # mailbox URLs, so the source is outside the crew code — but the
+    # sandbox worker now builds the shell with clean_env=True and an
+    # explicit minimal env, so the shell must not see them even when
+    # they are present in os.environ.
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        monkeypatch.setenv(var, "ghs_" + "x" * 100)
+    shell = tools_mod.build_builder_shell(
+        workdir=str(tmp_path),
+        clean_env=True,
+        # PATH must include the test runner's python; the point of the
+        # test is the token vars, not a minimal PATH.
+        env={"PATH": _shell_path(), "HOME": str(tmp_path)},
+    )
+    func = shell.as_function()
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        assert asyncio.run(func.func(_probe(tools_mod, var))).strip().startswith(
+            f"{var}: absent"
+        )
+
+
+def test_inheriting_shell_sees_token_vars_when_set(
+    tools_mod, tmp_path, monkeypatch
+):
+    # The control: without clean_env the shell inherits os.environ, so
+    # the same probe reads "present". This proves the test above is
+    # meaningful — it fails on the old (inheriting) construction.
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        monkeypatch.setenv(var, "ghs_" + "x" * 100)
+    monkeypatch.setenv("PATH", _shell_path())
+    shell = tools_mod.build_builder_shell(workdir=str(tmp_path))
+    func = shell.as_function()
+    for var in ("GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN"):
+        assert asyncio.run(func.func(_probe(tools_mod, var))).strip().startswith(
+            f"{var}: present"
+        )

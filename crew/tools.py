@@ -1091,7 +1091,11 @@ def build_builder_shell_policy() -> ShellPolicy:
     )
 
 
-def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
+def build_builder_shell(
+    workdir: str | None = None,
+    env: dict[str, str] | None = None,
+    clean_env: bool = False,
+) -> LocalShellTool:
     """The builder's shell: the framework's LocalShellTool, stateless.
 
     Stateless mode spawns a fresh subprocess per call — the same shape
@@ -1100,6 +1104,19 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
     nothing to close. The framework recommends stateless for a shared
     instance. workdir defaults to the repo checkout; each command is
     re-anchored there.
+
+    env / clean_env: by default the shell inherits os.environ (the
+    framework default). The sandbox worker passes clean_env=True with
+    an explicit minimal env (PATH, HOME, GH_CONFIG_DIR, GH_HOST and
+    the git/gh prompt flags) so the builder's shell sees only what it
+    needs: the installation token reaches git/gh through the hosts.yml
+    config file, never through env vars. This is load-bearing — the
+    canary gate requires GITHUB_TOKEN, GH_TOKEN and
+    REVIEWER_GITHUB_TOKEN to read absent in the builder's shell, and
+    inheriting os.environ let those names (carrying the installation
+    token) leak in from a source outside the crew code. No crew code
+    sets them; the worker container starts with only the two mailbox
+    URLs. clean_env removes the inheritance path entirely.
 
     approval_mode="never_require": the crew has no human approving
     each shell call — the hand-rolled tool executed directly too.
@@ -1115,6 +1132,8 @@ def build_builder_shell(workdir: str | None = None) -> LocalShellTool:
         mode="stateless",
         workdir=workdir if workdir is not None else str(_repo_root()),
         confine_workdir=True,
+        env=env,
+        clean_env=clean_env,
         policy=build_builder_shell_policy(),
         timeout=300,
         max_stdout_bytes=_MAX_OUTPUT,

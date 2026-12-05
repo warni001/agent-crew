@@ -96,7 +96,30 @@ async def serve(request_url, response_url):
             branch, token = checkout(Path(directory), bootstrap)
             redactions = (token, request_url, response_url)
             operations = {func.__name__: func for func in tools.BUILD_FUNCTIONS}
-            operations['run_shell'] = tools.build_builder_shell().as_function().func
+            # Clean env: the builder's shell sees only the vars it needs
+            # (PATH, HOME, GH_CONFIG_DIR, GH_HOST and the git/gh prompt
+            # flags). The installation token reaches git/gh through the
+            # hosts.yml config file, never through env vars. Inheriting
+            # os.environ let GITHUB_TOKEN, GH_TOKEN and
+            # REVIEWER_GITHUB_TOKEN (carrying the installation token)
+            # leak into the builder's shell from a source outside the
+            # crew code — no crew code sets them, and the worker
+            # container starts with only the two mailbox URLs. The
+            # canary gate requires all three to read absent; clean_env
+            # removes the inheritance path entirely.
+            _SANDBOX_SHELL_ENV = (
+                "PATH", "HOME", "GH_CONFIG_DIR", "GH_HOST",
+                "GH_PROMPT_DISABLED", "GIT_TERMINAL_PROMPT",
+                "GIT_CONFIG_NOSYSTEM",
+            )
+            shell_env = {
+                key: os.environ[key]
+                for key in _SANDBOX_SHELL_ENV
+                if key in os.environ
+            }
+            operations['run_shell'] = tools.build_builder_shell(
+                clean_env=True, env=shell_env,
+            ).as_function().func
             last = 'bootstrap'
             put(dict(id=last, ok=True))
             while True:
