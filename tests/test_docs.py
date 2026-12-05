@@ -246,3 +246,50 @@ def test_docs_never_refer_to_john_in_third_person(repo_root):
     for path in ("README.md", "AGENTS.md", "ponytail.md", "docs/crew-instructions.md"):
         text = _read(repo_root, path)
         assert not re.search(r"\bJohn\b", text), f"{path} refers to John by name"
+
+
+def test_planner_skill_names_grant_reasons_and_audit(repo_root):
+    """The planner skill carries the part 2 contract: every grant
+    has a reason on a GrantReasons line (defined per-tool codes, an
+    unrecognized reason is unclassified with the prose attached),
+    and the planner receives the audit message and folds it into
+    the amended plan as the single decision point."""
+    text = _read(repo_root, "skills/planner/SKILL.md")
+    assert "GrantReasons:" in text
+    assert "install_dependency" in text
+    assert "install_direct_url" in text
+    assert "fetch_public_data" in text
+    assert "fetch_api" in text
+    assert "unclassified" in text
+    assert "audit" in text.lower()
+    assert "amended plan" in text
+    assert "single decision point" in text
+
+
+def test_reviewer_skill_names_first_failure_audit(repo_root):
+    """The reviewer skill carries the part 2 BDD check: on a failing
+    test it states what the test asserts and whether that follows
+    from the issue's goal, and a test asserting an incidental
+    property of its setup gets a finding naming the test as wrong,
+    not the implementation, with where the fix belongs."""
+    text = _read(repo_root, "skills/reviewer/SKILL.md")
+    assert "BDD" in text
+    assert "what the test asserts" in text
+    assert "issue's goal" in text
+    assert "incidental" in text
+    assert "the test is wrong" in text
+    assert "where the fix belongs" in text
+
+
+def test_crew_instructions_names_part2_routing(repo_root):
+    """The operating instructions describe the part 2 machinery: the
+    shared code registry, loop detection, the audit turn, the
+    reshaped retry, and the cap/loop/question-only stall semantics."""
+    text = _read(repo_root, "docs/crew-instructions.md")
+    assert "shared registry" in text
+    assert "crew/codes.py" in text
+    assert "loop" in text.lower()
+    assert "audit turn" in text
+    assert "at most 3 times" in text
+    assert "task_loop_detected" in text or "detects a loop" in text
+    assert "GrantReasons:" in text

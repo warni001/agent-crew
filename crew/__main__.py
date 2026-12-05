@@ -63,7 +63,7 @@ from .jobs import JobError
 from .ledger import Ledger, TableError, TableLedger, build_ledger, use_review_ledger
 from .orchestration import ReviewAttempt, TaskStalled, builder_tool_calls, format_run_summary, run_task
 from .receiver import build_dispatcher
-from .roles import build_roles, diagnose_stall
+from .roles import audit_builder_failure, build_roles, diagnose_stall
 from .spend import (
     TRACKER,
     TaskLimitExceeded,
@@ -384,7 +384,7 @@ async def _run_with_deadline(roles, task, config, review, lessons):
     try:
         async with timer:
             outputs = await run_task(roles, task, config, review=review, lessons=lessons,
-                                     diagnose=diagnose_stall)
+                                     diagnose=diagnose_stall, audit=audit_builder_failure)
             # A synchronous tool can return before the event loop gets to
             # deliver cancellation. Check the monotonic deadline too.
             remaining_task_seconds()
@@ -511,7 +511,8 @@ def _run_one_task(
         elif review.shipping and not review.merged:
             stall = TaskStalled("pr_blocked", "GitHub has not confirmed a merge of the approved head.", outputs)
     sign_offs = [latest] if latest else latest if latest is None else []
-    summary = format_run_summary(outputs, sign_offs, review.transitions if review else None)
+    summary = format_run_summary(outputs, sign_offs, review.transitions if review else None,
+                                 review.grant_records if review else None)
     if stall is not None:
         reason = stall.reason
         summary = f"{stall}{preservation_note}\n\n{summary}"

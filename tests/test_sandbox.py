@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
+from conftest import null_audit
 from crew import orchestration as flow, sandbox, sandbox_worker, tools
 from test_sequential import FakeAgent, _text_response, _tool_response
 
@@ -153,7 +154,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     task = 'Merge PR #42' if mode == 'no-edit' else 'Make a change'
     if mode == 'broken':
         with pytest.raises(flow.TaskStalled) as stalled:
-            asyncio.run(flow.run_task(roles, task, config, review=review))
+            asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
         assert stalled.value.reason == 'sandbox_unavailable'
         assert events == ['start', 'stop']
         assert review.preservation['head_sha'] is None
@@ -162,7 +163,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
         arm.assert_not_called()
     elif mode in ('repair-failed', 'repair-preserve-error'):
         with pytest.raises(ValueError, match='repair failed after edits'):
-            asyncio.run(flow.run_task(roles, task, config, review=review))
+            asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
         assert events == ['start', old, 'preserve', 'stop']
         if mode == 'repair-preserve-error':
             assert review.preservation['head_sha'] is None
@@ -172,7 +173,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
             assert review.preservation['outcome'] == 'pushed'
         arm.assert_not_called()
     else:
-        outputs = asyncio.run(flow.run_task(roles, task, config, review=review))
+        outputs = asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
         assert 'GitHub confirmed' in str(outputs[-1])
         if mode == 'repair':
             assert events == ['start', old, new, 'stop']
@@ -353,7 +354,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     error = {'exception': ValueError, 'timeout': asyncio.CancelledError}.get(mode, flow.TaskStalled)
     with pytest.raises(error) as failure:
         task = '[prepare] Make a change' if repair else 'Make a change'
-        asyncio.run(flow.run_task(roles, task, config, review=review))
+        asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
     if mode == 'red' or repair:
         # The router re-plans on the builder failure, and the
         # planner's question escalation stalls the run. The pytest

@@ -208,6 +208,29 @@ def parse_grants(plan_text):
     return []
 
 
+def parse_grant_reasons(plan_text):
+    """Grant reason codes from a plan's `GrantReasons:` line (a JSON
+    object mapping capability name to reason code), or {}.
+
+    A reason the registry does not recognize for that tool is not
+    an error here — the router records the grant as `unclassified`
+    with the planner's prose attached. Only a malformed line raises
+    ValueError, which the plan gate treats as a plan problem.
+    """
+    for line in plan_text.splitlines():
+        if line.startswith("GrantReasons:"):
+            try:
+                reasons = json.loads(line.removeprefix("GrantReasons:").strip())
+            except ValueError as exc:
+                raise ValueError(f"GrantReasons line is not valid JSON: {exc}") from exc
+            if not isinstance(reasons, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in reasons.items()
+            ):
+                raise ValueError("GrantReasons must be a JSON object mapping capability names to reason codes.")
+            return reasons
+    return {}
+
+
 def _child_env() -> dict[str, str]:
     """Do not pass the reviewer credential to ordinary child processes."""
     env = os.environ.copy()
@@ -1315,7 +1338,7 @@ __all__ = [
     "read_file", "view_file", "create_file", "edit_file", "insert_file",
     "write_file", "run_pytest",
     "build_builder_shell_policy", "build_builder_shell",
-    "GRANT_CAPABILITIES", "validate_grants", "parse_grants",
+    "GRANT_CAPABILITIES", "validate_grants", "parse_grants", "parse_grant_reasons",
     "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "task_branch_name", "ensure_task_branch",

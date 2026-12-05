@@ -256,3 +256,20 @@ def test_format_run_summary_first_failure_is_first():
     assert "First failure: run_shell: Error: Function failed. Exception: first boom" in summary
     assert "First failure detail:\nrun_shell: Error: Function failed. Exception: first boom" in summary
     assert "second boom" not in summary
+
+
+def test_format_run_summary_lists_grant_records():
+    """Grants are recorded in the run record (tool, reason, run) so
+    repetition is visible: the summary carries a Grants: line naming
+    each grant and its reason code, and an unclassified grant with
+    the planner's prose."""
+    orch_mod = require_crew("orchestration")
+    outputs = [_resp("planner", "plan: one small change")]
+    grants = [
+        {"tool": "pip_install", "reason": "install_dependency", "prose": "", "run": 1},
+        {"tool": "npm_install", "reason": "unclassified", "prose": "needs npm for the build", "run": 1},
+    ]
+    summary = orch_mod.format_run_summary(outputs, [], grant_records=grants)
+    assert "Grants:" in summary
+    assert "pip_install (install_dependency)" in summary
+    assert "npm_install (unclassified): needs npm for the build" in summary

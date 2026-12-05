@@ -597,16 +597,20 @@ metadata. Any failed planner read still stalls before the builder and
 reports its path and error.
 A builder that makes no tool calls, leaves the full offline suite red,
 or fails to deliver a verified PR (no open task PR, no clean head, or no
-task commit) routes to the planner for a re-plan with the failure
-evidence. The builder is not re-run with the same plan — a retry
-without an audit between retries is "try again, not try differently"
-and does not work. The retry that can learn (audit between retries)
-is part 2. A builder blocked on a tool it does not have also routes
-to the planner, which may add the grant for that tool to the plan.
-The plan declares per-task tool grants on a `Grants:` line; the
-denylist floor (env/printenv, git apply, credential access, custom
-package indexes) wins over any grant, and a grant for a denylisted
-tool stalls the run as `grant_denied` instead of running it.
+task commit) does not blind-retry: the router invokes the audit turn
+first, the audit produces a verdict plus a prescription and routes to
+the planner, the planner folds it into a new (amended) plan, and the
+builder retries with the amended plan. A retry that has not been
+through an audit and a re-plan is not a retry — it is a repeat, and
+the router does not do it. The builder is invoked at most 3 times per
+task (first attempt plus up to 2 retries, each preceded by an audit
+and a planner re-plan). A builder blocked on a tool it does not have
+also routes to the planner, which may add the grant for that tool to
+the plan. The plan declares per-task tool grants on a `Grants:` line,
+with a reason for each grant on a `GrantReasons:` line; the denylist
+floor (env/printenv, git apply, credential access, custom package
+indexes) wins over any grant, and a grant for a denylisted tool stalls
+the run as `grant_denied` instead of running it.
 Before tearing down a failed build or repair, the controller alone may
 checkpoint eligible work as WIP and push it without force to the same
 branch, even if tests are red. This does not authorize a PR, review, or
@@ -625,7 +629,7 @@ original issue (one-shot runs stall instead). Missing or unverifiable
 review stalls without settling. After a ship repair, the same PR must have a new verified commit
 and a new review. The reviewer does not update the task issue directly.
 
-## Orchestration (thin routing layer, part 1 — verified against agent-framework 1.26.0)
+## Orchestration (thin routing layer, parts 1 and 2 — verified against agent-framework 1.26.0)
 
 - Sequential lives in `agent_framework.orchestrations` — there is
   no `agent_framework.magentic` module, and the crew does not build
@@ -649,16 +653,47 @@ and a new review. The reviewer does not update the task issue directly.
 - Transitions: planner -> builder on a verified plan; builder ->
   reviewer on a verified PR; builder -> planner on any builder
   failure (no tool calls, test failures, no verified PR, a blocked
-  tool) for a re-plan with the failure evidence; reviewer -> builder
+  tool) — via the audit turn and a re-plan with the failure evidence
+  and the audit's verdict plus prescription; reviewer -> builder
   on changes_requested (one shared repair round, then a fresh
   review); reviewer -> planner when the findings fault the plan
   (mark them `Plan fault:`); reviewer -> merger on approval. A
   stall issue is filed only when the per-task spend ($3.00) or time
-  (59 min) cap is exhausted, or the planner escalates a question
-  needing a human decision. The plan gate requires a `Behavior:`
+  (59 min) cap is exhausted, the planner escalates a question
+  needing a human decision, or the router detects a loop. The plan gate requires a `Behavior:`
   section (Given/When/Then scenarios with concrete values plus a
   negative case) — the behavior specification the tests are derived
-  from — and a `Grants:` line declaring per-task tool grants.
+  from — and a `Grants:` line declaring per-task tool grants, with
+  a `GrantReasons:` line giving a reason code for each grant.
+- Failure codes and loop detection (part 2): every failure the
+  router sees carries a structured signature — (gate, target,
+  reason code) — from one shared registry in `crew/codes.py`
+  (failure codes and grant reason codes, one validation path, one
+  canonical label per meaning). A failure no code covers is
+  `unclassified`, and `unclassified` never matches anything, so it
+  cannot false-positive a loop. The router tracks its transition
+  history; when the same (transition, failure) pair fires a second
+  time, the run stalls as a loop with the pattern and transition
+  history attached, and the debugger turn runs on the loop stall.
+  A run that fails a different way each time is not a loop; the
+  per-task caps are the backstop. When a run stalls (cap, loop, or
+  planner question), the diagnostic carries the failing excerpt
+  itself — bounded at 4 KB, truncated, secrets-redacted — linked
+  to the fuller run record.
+- Test audit (part 2, a BDD check, not a TDD one): the behavior is
+  the authority and the test is judged against it. The reviewer, on
+  a failing test, states what the test asserts and whether that
+  follows from the issue's goal; a test asserting an incidental
+  property of its setup gets a finding naming the test as wrong, not
+  the implementation. Between builder retries, the router invokes a
+  tool-free audit turn that reads the failing test, the behavior
+  description in the plan, the issue goal, and the failure evidence,
+  and returns a verdict plus a prescription as a message to the
+  planner — always to the planner, never directly to the builder.
+  Grants are recorded in the run record (tool, reason, run) so
+  repetition is visible; a grant the planner has to make run after
+  run is a promotion candidate, but promotion is a human decision
+  via a separate PR — the base allowlist is never widened here.
 - Builder action gate (Nov 27, #75): after the builder's turn,
   `run_task` counts the function calls in its response. Zero means
   it did not act, so the run routes to the planner for a re-plan

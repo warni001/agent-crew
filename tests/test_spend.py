@@ -360,7 +360,7 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     assert checkpoint["usd"] == pytest.approx(total)
     spend_mod.check_task_cost()  # no failed attempt state leaked
 
-    async def next_workflow(roles, task, config, *, review, lessons, diagnose=None):
+    async def next_workflow(roles, task, config, *, review, lessons, diagnose=None, audit=None):
         spend_mod.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
         spend_mod.check_task_cost()
         _approve_attempt(review, ledger, monkeypatch)
@@ -397,7 +397,7 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     assert ledger.entries()[-1]["event"] == "spend"
     assert spend_mod.remaining_task_seconds() is None
 
-    async def next_workflow(*args, review, lessons, diagnose=None):
+    async def next_workflow(*args, review, lessons, diagnose=None, audit=None):
         assert spend_mod.remaining_task_seconds() > 0
         _approve_attempt(review, ledger, monkeypatch)
         return ["done"]
