@@ -76,24 +76,22 @@ def test_call_records_usage(clients_mod, spend_mod, monkeypatch):
     assert spend_mod.spent_usd() == pytest.approx(1.325)
 
 
-def test_response_model_prices_the_call(clients_mod, spend_mod, monkeypatch):
-    # The client was built for an unknown model (fallback Astra rates);
-    # the response says mini served it, so mini rates price the call.
-    client = _client(clients_mod, model="gpt-9-2-mystery")
+def test_unknown_deployment_is_rejected_before_sdk_request(clients_mod, monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("an unpriced deployment reached the SDK request hook")
 
-    async def fake_get_response(self, messages, **kwargs):
-        return _response(model="gpt-5.4-mini", usage={"input_token_count": 1_000_000})
-
-    monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", fake_get_response)
-    _run(client, [Message(role="user", contents=["hi"])])
-    assert spend_mod.spent_usd() == pytest.approx(0.83)
+    monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", unexpected)
+    with pytest.raises(ValueError, match="No price for deployment"):
+        client = _client(clients_mod, model="unpriced")
+        _run(client, [Message(role="user", contents=["hi"])])
 
 
-def test_client_model_is_the_fallback(clients_mod, spend_mod, monkeypatch):
+@pytest.mark.parametrize("response_model", ["gpt-6.2-sol", None])
+def test_configured_deployment_prices_the_call(clients_mod, spend_mod, monkeypatch, response_model):
     client = _client(clients_mod, model="gpt-5-4-mini")
 
     async def fake_get_response(self, messages, **kwargs):
-        return _response(model=None, usage={"output_token_count": 1_000_000})
+        return _response(model=response_model, usage={"output_token_count": 1_000_000})
 
     monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", fake_get_response)
     _run(client, [Message(role="user", contents=["hi"])])

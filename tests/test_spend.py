@@ -120,7 +120,6 @@ def test_sol_cached_input_price(spend_mod):
         ("gpt-6-2-sol", None, 3.025),
         ("gpt-6-2-sol", -1, 3.025),
         ("gpt-5-4-mini", 1_000_000, 1.2675),  # regular input rate for writes
-        ("gpt-9-2-mystery", 1_000_000, 12.10),  # fallback input rate for writes
     ],
 )
 def test_sol_cache_write_input_price(spend_mod, model, cache_writes, expected):
@@ -144,11 +143,14 @@ def test_sol_test_deployment_name_maps(spend_mod):
     assert spend_mod.price_usd("gpt-6-2-sol-test", SOL_IN) == pytest.approx(2.0)
 
 
-def test_unknown_model_priced_at_fallback_rates(spend_mod):
-    # A new deployment can only stop the crew early, never overshoot:
-    # unknown models price at the old Astra rates ($8 in / $40 out).
-    assert spend_mod.price_usd("gpt-9-2-mystery", MINI_IN) == pytest.approx(8.0)
-    assert spend_mod.price_usd(None, MINI_OUT) == pytest.approx(40.0)
+@pytest.mark.parametrize("model", ["gpt-9-2-mystery", None])
+@pytest.mark.parametrize("usage", [None, {"input_token_count": 1, "cache_creation_input_token_count": 1}])
+def test_unknown_deployment_has_no_price(spend_mod, model, usage):
+    with pytest.raises(ValueError, match="No price for deployment"):
+        spend_mod.price_usd(model, usage)
+    with pytest.raises(ValueError, match="No price for deployment"):
+        spend_mod.record_usage(model, usage)
+    assert spend_mod.TRACKER.snapshot() == {"usd": 0.0, "by_model": {}}
 
 
 # --- tracker -----------------------------------------------------------

@@ -278,6 +278,12 @@ any limit does not automatically delete a resource group.
 
 - All roles default to the GPT-6.2 Sol deployment `gpt-6-2-sol`.
   GPT-5.4 Mini is deployed separately; there is no automatic failover.
+  To use a different listed deployment, set the corresponding `CREW_MODEL_PLANNER`,
+  `CREW_MODEL_BUILDER`, `CREW_MODEL_REVIEWER`, or `CREW_MODEL_MERGER` variable.
+  If you add a deployment, include its four USD-per-million-token rates in
+  `crew/model_prices.json`. Only alias deployments with the same billing rates.
+  Unlisted deployments fail before submitting a request. The bundled rates
+  are not refreshed from Azure Retail Prices.
 - Endpoint: `https://foundry-gpt-wi3vr36i.openai.azure.com` (classic
   Azure OpenAI; derived from the Foundry project endpoint
   `https://foundry-gpt-wi3vr36i.services.ai.azure.com/api/projects/crew`)
