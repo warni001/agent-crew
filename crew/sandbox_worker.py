@@ -75,13 +75,29 @@ def checkout(root, bootstrap):
     return branch, token
 
 
+def _has_protected_task_edits(git, initial, head, main, blocked):
+    for line in git('rev-list', '--parents', f'{initial}..{head}', f'^{main}').splitlines():
+        commit, *parents = line.split()
+        if len(parents) > 1:
+            # A merge may inherit protected paths from main, but its result
+            # must not change them relative to a verified upstream parent.
+            upstream = [parent for parent in parents if not git('rev-list', '-1', parent, f'^{main}')]
+            parents = upstream or parents
+        for base in parents or ['--root']:
+            paths = git('diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z',
+                        base, commit).split('\0')
+            if any(blocked(path) for path in paths if path):
+                return True
+    return False
+
+
 def _preserve_work(branch, initial, origin):
     """Snapshot the failed worktree on the task branch, without using its index."""
     head = None
     detail = 'could not verify the task checkout'
 
     def git(*args, env=None):
-        return tools._run(['git', '-c', 'core.hooksPath=/dev/null', *args],
+        return tools._run(['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', *args],
                           raw_stdout=True, env=env)
 
     try:
@@ -116,8 +132,17 @@ def _preserve_work(branch, initial, origin):
                 committed = git('log', '--format=', '--name-only', '--no-renames', '-m', '-z',
                                 f'{initial}..{head}').split('\0')
                 if any(blocked(path) for path in committed if path):
-                    detail = 'local commit history includes protected or ignored files'
-                    raise ValueError(detail)
+                    detail = 'could not verify upstream main for protected or ignored files'
+                    if git('remote', 'get-url', '--all', 'origin').splitlines() != [origin]:
+                        detail = 'origin fetch URL did not match the sandbox bootstrap'
+                        raise ValueError(detail)
+                    git('fetch', '--no-tags', '--refmap=', 'origin', 'refs/heads/main')
+                    main = git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').strip()
+                    if not tools._valid_sha(main):
+                        raise ValueError(detail)
+                    if _has_protected_task_edits(git, initial, head, main, blocked):
+                        detail = 'local commit history includes protected or ignored files'
+                        raise ValueError(detail)
                 paths = git('ls-files', '-co', '--exclude-standard', '-z', env=env).split('\0')
                 eligible = [path for path in paths if path and not blocked(path)]
                 if eligible:

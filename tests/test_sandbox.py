@@ -181,7 +181,9 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
 
 
 @pytest.mark.parametrize('mode', ['red', 'no-pr', 'exception', 'timeout', 'rejected',
-                                  'protected-history', 'wrong-origin', 'unchanged'])
+                                  'protected-history', 'wrong-origin', 'unchanged',
+                                  'repair-inherited-workflow', 'repair-restored-workflow',
+                                  'repair-unverified-origin'])
 def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mode):
     import json
 
@@ -202,10 +204,17 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     git('remote', 'add', 'origin', origin)
     Path('.gitignore').write_text('ignored\n')
     Path('example.txt').write_text('original\n')
+    repair = mode.startswith('repair-')
+    workflow = Path('.github/workflows/ci.yml')
+    if repair:
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text('name: original\n')
     git('add', '.')
     git('commit', '-m', 'start')
     initial = git('rev-parse', 'HEAD')
     git('push', 'origin', f'{initial}:refs/heads/main')
+    if repair:
+        git('fetch', 'origin', 'refs/heads/main:refs/remotes/origin/main')
     if mode == 'rejected':
         git('push', 'origin', f'{initial}:{ref}')
         # Make the task branch diverge without changing the builder checkout.
@@ -235,17 +244,47 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
             yield worker
         finally:
             sandbox._ACTIVE.reset(marker)
-            seen.append(git('ls-remote', 'origin', ref).partition('\t')[0])
+            seen.append(git('ls-remote', origin, ref).partition('\t')[0])
+            if mode == 'repair-inherited-workflow':
+                assert review.preservation['outcome'] == 'pushed'
+                assert seen[-1] == review.preservation['head_sha']
+                assert tools._run(['git', f'--git-dir={origin}', 'show', f'{ref}:{workflow}'],
+                                  raw_stdout=True) == upstream_workflow
+                assert git(f'--git-dir={origin}', 'show', f'{ref}:notes.txt') == 'uncommitted repair'
 
     class Roles(dict):
         open_builder = staticmethod(start)
 
     attempts = 0
+    upstream_workflow = 'name: on main\n'
 
     async def build(**kwargs):
         nonlocal attempts
         attempts += 1
-        if attempts == 1 and mode != 'unchanged':
+        if repair:
+            if attempts == 1:
+                Path('example.txt').write_text('committed\n')
+                git('commit', '-am', 'initial task work')
+                git('push', 'origin', f'HEAD:{ref}')
+                return _tool_response('initial PR already open')
+            if attempts == 2:
+                # Advance main after the build, without updating the local
+                # origin/main tracking ref when the repair fetches the tip.
+                git('checkout', '--detach', initial)
+                workflow.write_text(upstream_workflow)
+                git('commit', '-am', 'upstream CI change')
+                git('push', origin, 'HEAD:refs/heads/main')
+                git('checkout', branch)
+                git('fetch', origin, 'refs/heads/main')
+                git('merge', '--no-commit', 'FETCH_HEAD')
+                if mode == 'repair-restored-workflow':
+                    git('restore', '--source=HEAD', '--staged', '--worktree', str(workflow))
+                git('commit', '-m', 'merge main during repair')
+                Path('notes.txt').write_text('uncommitted repair\n')
+                if mode == 'repair-unverified-origin':
+                    git('remote', 'set-url', '--push', 'origin', origin)
+                    git('remote', 'set-url', 'origin', str(tmp_path / 'other.git'))
+        elif attempts == 1 and mode != 'unchanged':
             Path('example.txt').write_text('committed\n')
             git('commit', '-am', 'partial work')
             Path('notes.txt').write_text('uncommitted\n')
@@ -260,7 +299,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
                 git('revert', '--no-edit', 'HEAD')
             elif mode == 'wrong-origin':
                 git('remote', 'set-url', '--push', 'origin', str(tmp_path / 'other.git'))
-        if mode == 'red':
+        if mode == 'red' or repair:
             tools._pytest_failures.get().add('tests/test_example.py::test_red')
         if mode == 'exception':
             raise ValueError('builder raised after edits')
@@ -268,7 +307,20 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
             raise asyncio.CancelledError
         return _tool_response('incomplete')
 
-    verify = Mock(side_effect=RuntimeError('no open task PR'))
+    review_pr = Mock()
+    arm = Mock()
+    if repair:
+        def verify_pr(repo, task_branch):
+            assert task_branch == branch
+            return tools.TaskPR(branch, 42, git('rev-parse', 'HEAD'))
+
+        verify = Mock(side_effect=verify_pr)
+        monkeypatch.setattr(tools.TaskPR, 'verify', Mock())
+        monkeypatch.setattr(flow, '_wait_for_checks', AsyncMock(return_value=['CI failure']))
+        monkeypatch.setattr(flow, '_run_reviewer', review_pr)
+        monkeypatch.setattr(tools, 'merge_pr', arm)
+    else:
+        verify = Mock(side_effect=RuntimeError('no open task PR'))
     monkeypatch.setattr(flow, '_verify_builder_pr', verify)
     monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
     roles = Roles(planner=FakeAgent([_text_response('plan')]), builder=Mock(run=build),
@@ -277,11 +329,18 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     config = CrewConfig(deadline_iso='2099-01-01T00:00:00Z')
     error = {'exception': ValueError, 'timeout': asyncio.CancelledError}.get(mode, flow.TaskStalled)
     with pytest.raises(error) as failure:
-        asyncio.run(flow.run_task(roles, 'Make a change', config, review=review))
-    if mode == 'red':
-        assert failure.value.reason == 'builder_no_pr' and attempts == 3
+        task = '[prepare] Make a change' if repair else 'Make a change'
+        asyncio.run(flow.run_task(roles, task, config, review=review))
+    if mode == 'red' or repair:
+        assert failure.value.reason == 'builder_no_pr' and attempts == (4 if repair else 3)
         assert 'tests/test_example.py::test_red' in str(failure.value)
-        verify.assert_not_called()
+        if repair:
+            verify.assert_called_once()
+            flow._wait_for_checks.assert_awaited_once()
+            review_pr.assert_not_called()
+            arm.assert_not_called()
+        else:
+            verify.assert_not_called()
     elif mode in ('exception', 'timeout'):
         if mode == 'exception':
             assert str(failure.value) == 'builder raised after edits'
@@ -304,6 +363,13 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         assert seen == [other]
         assert review.preservation['outcome'] == 'failed'
         assert 'push' in review.preservation['detail']
+    elif repair:
+        assert git('rev-parse', 'refs/remotes/origin/main') == initial
+        if mode != 'repair-inherited-workflow':
+            assert seen == [git('rev-parse', 'HEAD^1')]
+            assert review.preservation['outcome'] == 'failed'
+            detail = 'protected' if mode == 'repair-restored-workflow' else 'origin fetch URL'
+            assert detail in review.preservation['detail']
     elif mode in ('protected-history', 'wrong-origin'):
         assert seen == ['']
         assert review.preservation['outcome'] == 'failed'
