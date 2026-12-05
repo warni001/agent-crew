@@ -1135,14 +1135,11 @@ async def _watch_auto_merge(config: CrewConfig, pr_number: int, pr_id: str, head
 
 async def _ship_once(config: CrewConfig, review: ReviewAttempt,
                      outputs: list[Any]) -> tuple[str, Any]:
-    """One ship attempt: check the sign-off, wait for checks, arm
-    auto-merge, watch for the merge. Returns ("merged", status),
-    ("repair", findings), or ("rework", status). The repair is the
-    router's transition, not this function's — it returns the
-    findings and the router decides whether the one repair round is
-    still available. Raises TaskStalled("no_review") when there is
-    no fresh approval, and RuntimeError when the head moved or the
-    PR was already eligible.
+    """Check sign-off and CI, then arm and watch auto-merge or directly
+    merge an already-eligible PR. Returns ("merged", status),
+    ("repair", findings), or ("rework", status). The router decides
+    whether a repair round is available. Raises TaskStalled("no_review")
+    without fresh approval, or RuntimeError if delivery cannot proceed.
     """
     repo = config.repo
     pr_number = review.target.number
@@ -1170,14 +1167,13 @@ async def _ship_once(config: CrewConfig, review: ReviewAttempt,
         try:
             pr_id = tools.merge_pr(repo, pr_number, head)
         except tools.AutoMergeAlreadyEligible:
-            # Don't claim it was left open if its state or head changed.
-            tools._armable_pr(repo, pr_number, head)
-            raise RuntimeError(
-                "GitHub reported the PR was already eligible to merge. "
-                "Auto-merge was not armed. Merge or close the open PR on GitHub."
-            )
-        log.info("armed auto-merge for PR #%s at %s (not merged yet)", pr_number, head)
-        findings = await _watch_auto_merge(config, pr_number, pr_id, head, review=review)
+            review.note_delivery("checking GitHub before direct merge of an already-eligible PR")
+            _check_delivery_limits(config)
+            tools._merge_already_eligible(repo, pr_number, head)
+            log.info("directly merged PR #%s at approved head %s", pr_number, head)
+        else:
+            log.info("armed auto-merge for PR #%s at %s (not merged yet)", pr_number, head)
+            findings = await _watch_auto_merge(config, pr_number, pr_id, head, review=review)
         if not findings:
             review.merged = True
             review.delivery_status = ""
