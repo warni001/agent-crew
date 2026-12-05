@@ -728,6 +728,22 @@ def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
             "shipped and this task is not done. It is not retried "
             "automatically. Re-queue it with a refined crew-task issue."
         )
+    elif reason == "task_loop_detected":
+        why = (
+            "The router detected the same failure repeating — the "
+            "run was going around the loop instead of making "
+            "progress, so it stalled rather than burning to the "
+            "caps, and this task is not done. The pattern and "
+            "transition history are in the summary above. Re-queue "
+            "it with a refined crew-task issue that breaks the loop."
+        )
+    elif reason == "builder_failed":
+        why = (
+            "The builder could not deliver a verified PR after the "
+            "maximum 3 attempts, so this task is not done and is not "
+            "retried automatically. Re-queue it with a refined "
+            "crew-task issue."
+        )
     elif reason == "review_unavailable":
         why = (
             "The sign-off ledger or current PR could not be verified, so the review status "
