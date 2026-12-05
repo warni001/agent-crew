@@ -6,21 +6,32 @@ guardrails ($190 stop, $3/task cap) are priced from the bundled table,
 so stale rates skew them. Run this when a model is added or when
 rates are suspected stale:
 
-    python3 scripts/refresh-model-prices.py [--dry-run]
+    python3 scripts/refresh-model-prices.py [--dry-run] [--model DEPLOYMENT[=DISPLAY_NAME] ...]
 
 What it does: fetches service "Foundry Models" from the public Retail
 Prices API (no auth), follows pagination, dedups each meter across
-regions, maps meters to deployments via METER_MAP below, converts
-per-1K-token prices to per-1M, and updates the table in place.
-Deployments already in the table but absent from the catalog (e.g.
-the Azure OpenAI deployments gpt-6-2-sol / gpt-5-4-mini, which are
-priced under a different service) are left untouched, as are aliases.
+regions, and updates the table in place. Deployments already in the
+table but absent from the catalog (e.g. the Azure OpenAI deployments
+gpt-6-2-sol / gpt-5-4-mini, which are priced under a different
+service) are left untouched, as are aliases.
 
-Mapping is explicit, not derived: meter naming is irregular
-("DeepSeek V3.2" vs "DeepSeek-V4-Pro" vs "DeepSeekV3.2", "Ch Inp"
-vs "Cache Inp" for cached input), so a meter with no mapping is
-skipped and listed, not guessed. Add a row to METER_MAP when the
-crew adopts a new Foundry model.
+The table stays small: by default only the deployments already in
+it are refreshed. A new model is added with --model, which widens
+the filter for that deployment (issue #292) — no hand edit to a map
+is needed to adopt a model. --model takes the deployment name, with
+an optional catalog display name after "=" for catalog names that
+do not normalize to the deployment (e.g. --model mistral-large-3="Large 3",
+--model deepseek-v4="DeepSeek-V4-Pro"). Without "=", the deployment
+name itself is matched against the catalog. A display name given
+this way is recorded in the table's "catalog_names" section, so
+later refreshes keep working without repeating it. The table
+already carries one such entry: deepseek-v4's catalog name is
+"DeepSeek-V4-Pro", which does not normalize to "deepseek-v4".
+
+Matching is by normalized exact name (crew/prices.py): lowercase,
+strip every non-alphanumeric character, compare. A deployment whose
+catalog name does not normalize to it is not guessed — it is left
+out and reported, so a wrong price row is never written silently.
 
 Price rules:
 - Dedup takes the LOWEST regional price for a meter. Regional
@@ -33,15 +44,18 @@ Price rules:
   back to the input rate (over-prices cached tokens, so the stop
   fires early — safe direction).
 
-Stdlib only (urllib + json). No crew import: the script must run from
-a plain checkout without the crew's dependencies.
+Stdlib only (urllib + json). No crew import: the catalog logic lives
+in crew/prices.py (itself stdlib-only), loaded here by file path so
+the script runs from a plain checkout without the crew's dependencies.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote
@@ -53,95 +67,96 @@ RETAIL_PRICES_URL = (
     + quote("serviceName eq 'Foundry Models'", safe="")
 )
 
-# meterName -> (deployment, rate kind). Rate kinds are the keys of a
-# model_prices.json rate row: input, output, cached_input.
-# cache_write_input has no meter; it falls back to input (see above).
-METER_MAP: dict[str, tuple[str, str]] = {
-    "FW DeepSeek-V4-Pro Inp DZ Tokens": ("deepseek-v4", "input"),
-    "FW DeepSeek-V4-Pro Outp DZ Tokens": ("deepseek-v4", "output"),
-    "FW DeepSeek-V4-Pro Ch Inp DZ Tokens": ("deepseek-v4", "cached_input"),
-    "FW DeepSeek V3.2 Inp DZ Tokens": ("deepseek-v3.2", "input"),
-    "FW DeepSeek V3.2 Outp DZ Tokens": ("deepseek-v3.2", "output"),
-    "FW DeepSeekV3.2 Cache Inp DZ Tokens": ("deepseek-v3.2", "cached_input"),
-}
+
+def _load_prices():
+    """Load crew/prices.py by file path (no crew package import)."""
+    spec = importlib.util.spec_from_file_location(
+        "crew_prices", Path(__file__).resolve().parents[1] / "crew" / "prices.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_prices = _load_prices()
 
 
 def fetch_prices(url: str = RETAIL_PRICES_URL) -> list[dict]:
     """All Retail Prices items for the service, following NextPageLink."""
-    items: list[dict] = []
-    next_url: str | None = url
-    while next_url:
-        with urllib.request.urlopen(next_url, timeout=60) as response:
-            page = json.loads(response.read().decode("utf-8"))
-        items.extend(page.get("Items", []))
-        next_url = page.get("NextPageLink")
-    return items
+    return _prices.fetch_catalog(url)
 
 
 def dedup_meters(items: list[dict]) -> dict[str, float]:
     """Lowest per-1K price per meterName (one row per region)."""
-    lowest: dict[str, float] = {}
-    for item in items:
-        name = item.get("meterName")
-        price = item.get("retailPrice")
-        if not isinstance(name, str) or not isinstance(price, (int, float)):
-            continue
-        if item.get("unitOfMeasure") != "1K":
-            continue
-        if name not in lowest or price < lowest[name]:
-            lowest[name] = float(price)
-    return lowest
+    return _prices.dedup_meters(items)
 
 
-def collect_rates(meters: dict[str, float]) -> tuple[dict[str, dict[str, float]], list[str]]:
-    """Map meters to per-deployment rate rows (USD per 1M tokens).
+def collect_rates(
+    meters: dict[str, float], deployments: dict[str, str]
+) -> tuple[dict[str, dict[str, float]], list[str]]:
+    """Derive rate rows for the requested deployments from deduped meters.
 
-    Returns (rates, skipped): rates keyed by deployment, skipped the
-    meter names with no mapping. A deployment is only returned when
-    input and output are both present; cached_input falls back to
-    input, cache_write_input always falls back to input.
+    ``meters`` is {meterName: price_per_1K}. ``deployments`` maps each
+    deployment to the catalog model name to match (usually the
+    deployment itself). Only the requested deployments are returned,
+    so the table stays small. Returns (rates, skipped): rates keyed
+    by deployment (only deployments with input and output), skipped
+    the meter names that are not recognizable chat-token meters.
     """
-    found: dict[str, dict[str, float]] = {}
-    skipped: list[str] = []
-    for name, price_per_1k in meters.items():
-        mapped = METER_MAP.get(name)
-        if mapped is None:
-            skipped.append(name)
-            continue
-        deployment, kind = mapped
-        # round(..., 4) clears float noise from the x1000 conversion
-        # (0.001925 * 1000 must read 1.925, not 1.9249999999999998).
-        found.setdefault(deployment, {})[kind] = round(price_per_1k * 1000, 4)
-    rates: dict[str, dict[str, float]] = {}
-    for deployment, row in found.items():
-        if "input" not in row or "output" not in row:
-            continue
-        rates[deployment] = {
-            "input": row["input"],
-            "cached_input": row.get("cached_input", row["input"]),
-            "cache_write_input": row["input"],
-            "output": row["output"],
-        }
-    return rates, sorted(skipped)
+    return _prices.rates_for_deployments(meters, deployments)
 
 
-def refresh(table_path: str | Path, items: list[dict]) -> dict[str, dict[str, float]]:
+def _parse_model_spec(spec: str) -> tuple[str, str]:
+    """Split a --model spec into (deployment, display name).
+
+    "llama-4-maverick-17b" -> ("llama-4-maverick-17b", "llama-4-maverick-17b");
+    'mistral-large-3="Large 3"' -> ("mistral-large-3", "Large 3").
+    A display name quoted for the shell has its quotes stripped.
+    """
+    deployment, sep, display = spec.partition("=")
+    if not deployment.strip():
+        raise ValueError(f"--model names a deployment, got {spec!r}")
+    deployment = deployment.strip()
+    if not sep:
+        return deployment, deployment
+    display = display.strip()
+    if len(display) >= 2 and display[0] == display[-1] and display[0] in ("'", '"'):
+        display = display[1:-1]
+    return deployment, display
+
+
+def refresh(
+    table_path: str | Path, items: list[dict], deployments: dict[str, str] | None = None
+) -> dict[str, dict[str, float]]:
     """Update the table file from fetched API items; return what changed.
 
-    Only deployments the mapping produced are written; everything
-    else in the file (other deployments, aliases) is preserved.
-    Returns {deployment: new rate row} for deployments whose row
-    changed or was added.
+    Only the requested deployments are written. deployments=None
+    means "the deployments already in the table", matched by their
+    recorded catalog name (table "catalog_names") where one exists,
+    else by the deployment name itself — a refresh never adds a
+    model on its own, so the table stays small; a new model is added
+    by passing it explicitly (the --model path). A display name
+    given for a deployment is recorded in "catalog_names", so later
+    refreshes keep matching it without repeating the name.
+    Everything else in the file (other deployments, aliases) is
+    preserved. Returns {deployment: new rate row} for deployments
+    whose row changed or was added.
     """
     table_path = Path(table_path)
     table = json.loads(table_path.read_text(encoding="utf-8"))
-    rates, _skipped = collect_rates(dedup_meters(items))
-    changed: dict[str, dict[str, float]] = {}
     rows = table.setdefault("usd_per_million_tokens", {})
+    catalog_names = table.setdefault("catalog_names", {})
+    if deployments is None:
+        deployments = {d: catalog_names.get(d, d) for d in rows}
+    rates, _skipped = collect_rates(dedup_meters(items), deployments)
+    changed: dict[str, dict[str, float]] = {}
     for deployment, row in rates.items():
         if rows.get(deployment) != row:
             rows[deployment] = row
             changed[deployment] = row
+        display = deployments.get(deployment, deployment)
+        if display != deployment and catalog_names.get(deployment) != display:
+            catalog_names[deployment] = display
     table_path.write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8")
     return changed
 
@@ -158,24 +173,47 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print what would change without writing the file",
     )
+    parser.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="DEPLOYMENT[=DISPLAY_NAME]",
+        help="add/refresh one deployment (repeatable); DISPLAY_NAME is the "
+        "catalog model name when it does not normalize to the deployment",
+    )
     args = parser.parse_args(argv)
+    table = json.loads(Path(args.table).read_text(encoding="utf-8"))
+    rows = table.get("usd_per_million_tokens", {})
+    catalog_names = table.get("catalog_names", {})
+    deployments = {d: catalog_names.get(d, d) for d in rows}
+    requested: list[str] = []
+    for spec in args.model:
+        deployment, display = _parse_model_spec(spec)
+        deployments[deployment] = display
+        requested.append(deployment)
     items = fetch_prices()
     meters = dedup_meters(items)
-    rates, skipped = collect_rates(meters)
+    rates, skipped = collect_rates(meters, deployments)
     if args.dry_run:
-        table = json.loads(Path(args.table).read_text(encoding="utf-8"))
-        rows = table.get("usd_per_million_tokens", {})
         changed = {d: r for d, r in rates.items() if rows.get(d) != r}
         for deployment, row in sorted(changed.items()):
             print(f"{deployment}: {row}")
         print(f"dry run: {len(changed)} deployment(s) would change; file untouched")
     else:
-        changed = refresh(args.table, items)
+        changed = refresh(args.table, items, deployments)
         for deployment, row in sorted(changed.items()):
             print(f"{deployment}: {row}")
         print(f"wrote {args.table}: {len(changed)} deployment(s) changed")
+    # Only explicitly requested models are reported as missing: a
+    # table deployment absent from this catalog is expected (the
+    # Azure OpenAI deployments are priced under a different service),
+    # while a --model that is not found means the name is wrong or
+    # the catalog does not carry it.
+    missing = sorted(set(requested) - set(rates))
+    if missing:
+        print(f"not found in the catalog (no row written): {', '.join(missing)}")
     if skipped:
-        print(f"skipped {len(skipped)} unmapped meter(s) (extend METER_MAP to track them):")
+        print(f"skipped {len(skipped)} meter(s) that are not chat-token pricing:")
         for name in skipped[:20]:
             print(f"  {name}")
         if len(skipped) > 20:

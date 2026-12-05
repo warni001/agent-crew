@@ -76,7 +76,11 @@ def test_call_records_usage(clients_mod, spend_mod, monkeypatch):
     assert spend_mod.spent_usd() == pytest.approx(1.325)
 
 
-def test_unknown_deployment_is_rejected_before_sdk_request(clients_mod, monkeypatch):
+def test_unknown_deployment_is_rejected_before_sdk_request(clients_mod, spend_mod, monkeypatch):
+    # The catalog fetch is faked ("not in the catalog") so the
+    # rejection is offline and immediate — no network sweep.
+    monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates", lambda key: None)
+
     async def unexpected(*args, **kwargs):
         pytest.fail("an unpriced deployment reached the SDK request hook")
 
@@ -175,3 +179,55 @@ def test_make_chat_client_builds_counting_client(clients_mod, roles_mod, monkeyp
     assert made["azure_endpoint"] == config.resolve_azure_openai_endpoint()
     assert made["api_version"] == "preview"
     assert "credential" in made
+
+
+# --- per-role attribution (issue #293) ---------------------------------
+
+def test_call_records_usage_under_its_role(clients_mod, spend_mod, monkeypatch):
+    client = clients_mod.CountingChatClient(
+        model="gpt-5-4-mini", api_key="<offline-test>", role="planner"
+    )
+
+    async def fake_get_response(self, messages, **kwargs):
+        return _response(usage={"input_token_count": 1_000_000, "output_token_count": 100_000})
+
+    monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", fake_get_response)
+    _run(client, [Message(role="user", contents=["hi"])])
+    snap = spend_mod.TRACKER.snapshot()
+    # 1M mini input ($0.83) + 100k mini output ($0.495).
+    assert snap["by_role"]["planner"] == {
+        "input": 1_000_000, "cached": 0, "output": 100_000, "usd": pytest.approx(1.325),
+    }
+    assert snap["by_model"]["gpt-5-4-mini"]["input"] == 1_000_000
+    assert "unknown" not in snap["by_role"]
+
+
+def test_call_without_a_role_lands_in_unknown(clients_mod, spend_mod, monkeypatch):
+    client = _client(clients_mod)
+
+    async def fake_get_response(self, messages, **kwargs):
+        return _response(usage={"input_token_count": 1_000_000})
+
+    monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", fake_get_response)
+    _run(client, [Message(role="user", contents=["hi"])])
+    snap = spend_mod.TRACKER.snapshot()
+    assert snap["by_role"] == {
+        "unknown": {"input": 1_000_000, "cached": 0, "output": 0, "usd": pytest.approx(0.83)}
+    }
+
+
+def test_make_chat_client_passes_role_through(clients_mod, roles_mod, monkeypatch):
+    made: dict = {}
+
+    class FakeCounting:
+        def __init__(self, **kwargs):
+            made.update(kwargs)
+
+    monkeypatch.setattr(clients_mod, "CountingChatClient", FakeCounting)
+    config_mod = require_crew("config")
+    config = config_mod.CrewConfig(
+        foundry_project_endpoint="https://foundry-gpt-vaxvu3c2.services.ai.azure.com/api/projects/crew"
+    )
+    roles_mod.make_chat_client(config, "gpt-5-4-mini", role="reviewer")
+    assert made["role"] == "reviewer"
+    assert made["model"] == "gpt-5-4-mini"

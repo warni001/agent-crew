@@ -92,7 +92,7 @@ def test_collect_rates_maps_meters_and_falls_back(refresh_mod):
         # No cache-write meter exists for DeepSeek: it falls back to
         # the input rate.
     }
-    rates, skipped = refresh_mod.collect_rates(meters)
+    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "DeepSeek-V4-Pro"})
     assert rates == {
         "deepseek-v4": {
             "input": 1.925,
@@ -104,19 +104,102 @@ def test_collect_rates_maps_meters_and_falls_back(refresh_mod):
     assert skipped == []
 
 
+def test_collect_rates_reproduces_deepseek_v32_rates(refresh_mod):
+    # Both catalog spellings of the V3.2 meters ("DeepSeek V3.2" and
+    # "DeepSeekV3.2") normalize to the same model, and the derived
+    # row matches the bundled table — removing METER_MAP does not
+    # change the two DeepSeek rows.
+    meters = {
+        "FW DeepSeek V3.2 Inp DZ Tokens": 0.00062,
+        "FW DeepSeek V3.2 Outp DZ Tokens": 0.00185,
+        "FW DeepSeekV3.2 Cache Inp DZ Tokens": 0.00031,
+    }
+    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v3.2": "deepseek-v3.2"})
+    assert rates == {
+        "deepseek-v3.2": {
+            "input": 0.62,
+            "cached_input": 0.31,
+            "cache_write_input": 0.62,
+            "output": 1.85,
+        }
+    }
+    assert skipped == []
+
+
 def test_collect_rates_drops_incomplete_deployments(refresh_mod):
     # Input only, no output meter: not a usable price row.
     meters = {"FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925}
-    rates, skipped = refresh_mod.collect_rates(meters)
+    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "deepseek-v4"})
     assert rates == {}
     assert skipped == []
 
 
-def test_collect_rates_skips_unmapped_meters(refresh_mod):
-    meters = {"FW Llama-4-Scout Inp DZ Tokens": 0.0001}
-    rates, skipped = refresh_mod.collect_rates(meters)
+def test_collect_rates_ignores_unselected_deployments(refresh_mod):
+    # The table stays small: a catalog model that was not selected
+    # is derived but not returned — only the requested deployment's
+    # row comes back.
+    meters = {
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925,
+        "FW DeepSeek-V4-Pro Outp DZ Tokens": 0.003828,
+        "Grok-4 Inp DZone Tokens": 0.003,
+        "Grok-4 Outp DZone Tokens": 0.0165,
+    }
+    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "DeepSeek-V4-Pro"})
+    assert set(rates) == {"deepseek-v4"}
+    assert "grok-4" not in rates
+    assert skipped == []
+
+
+def test_collect_rates_skips_non_chat_meters(refresh_mod):
+    # Fine-tune, training, and image meters are not chat-token
+    # pricing: they land in skipped, never in a rate row.
+    meters = {
+        "FW DeepSeek-V4-Pro Inp DZ Tokens": 0.001925,
+        "FW DeepSeek-V4-Pro Outp DZ Tokens": 0.003828,
+        "Llama 4 Maverick 17B Inp FT DZ Tokens": 0.0001,
+        "Flux 1.1 Pro glbl Images": 0.05,
+    }
+    rates, skipped = refresh_mod.collect_rates(meters, {"deepseek-v4": "DeepSeek-V4-Pro"})
+    assert set(rates) == {"deepseek-v4"}
+    assert skipped == [
+        "Flux 1.1 Pro glbl Images",
+        "Llama 4 Maverick 17B Inp FT DZ Tokens",
+    ]
+
+
+def test_collect_rates_accepts_a_display_name(refresh_mod):
+    # A catalog name that does not normalize to the deployment
+    # (Mistral's catalog name is just "Large 3") is matched by the
+    # display name the operator supplies — never guessed.
+    meters = {
+        "Large 3 Inp DZ Tokens": 0.002,
+        "Large 3 Outp DZ Tokens": 0.006,
+    }
+    rates, skipped = refresh_mod.collect_rates(
+        meters, {"mistral-large-3": "Large 3"}
+    )
+    assert rates == {
+        "mistral-large-3": {
+            "input": 2.0,
+            "cached_input": 2.0,
+            "cache_write_input": 2.0,
+            "output": 6.0,
+        }
+    }
+    assert skipped == []
+
+
+def test_collect_rates_does_not_guess_irregular_names(refresh_mod):
+    # No display name supplied and the deployment does not normalize
+    # to the catalog model: no row, no guess. ("Large 3" is not
+    # "mistral-large-3".)
+    meters = {
+        "Large 3 Inp DZ Tokens": 0.002,
+        "Large 3 Outp DZ Tokens": 0.006,
+    }
+    rates, skipped = refresh_mod.collect_rates(meters, {"mistral-large-3": "mistral-large-3"})
     assert rates == {}
-    assert skipped == ["FW Llama-4-Scout Inp DZ Tokens"]
+    assert skipped == []
 
 
 def test_refresh_writes_table_and_preserves_existing(refresh_mod, tmp_path):
@@ -126,7 +209,7 @@ def test_refresh_writes_table_and_preserves_existing(refresh_mod, tmp_path):
         _item("FW DeepSeek-V4-Pro Outp DZ Tokens", 0.003828),
         _item("FW DeepSeek-V4-Pro Ch Inp DZ Tokens", 0.000165),
     ]
-    changed = refresh_mod.refresh(table, items)
+    changed = refresh_mod.refresh(table, items, {"deepseek-v4": "DeepSeek-V4-Pro"})
     assert changed == {
         "deepseek-v4": {
             "input": 1.925,
@@ -154,7 +237,7 @@ def test_refresh_no_change_when_prices_match(refresh_mod, tmp_path):
         _item("FW DeepSeek-V4-Pro Outp DZ Tokens", 0.003828),
         _item("FW DeepSeek-V4-Pro Ch Inp DZ Tokens", 0.000165),
     ]
-    assert refresh_mod.refresh(table, items) == {
+    assert refresh_mod.refresh(table, items, {"deepseek-v4": "DeepSeek-V4-Pro"}) == {
         "deepseek-v4": {
             "input": 1.925,
             "cached_input": 0.165,
@@ -162,7 +245,96 @@ def test_refresh_no_change_when_prices_match(refresh_mod, tmp_path):
             "output": 3.828,
         }
     }
+    assert refresh_mod.refresh(table, items, {"deepseek-v4": "DeepSeek-V4-Pro"}) == {}
+
+
+def test_refresh_without_model_adds_nothing_new(refresh_mod, tmp_path):
+    # Default deployments are the ones already in the table: a
+    # catalog model that was not selected is not added, so the table
+    # stays small. A new model needs an explicit --model.
+    table = _table(tmp_path)
+    items = [
+        _item("FW DeepSeek-V4-Pro Inp DZ Tokens", 0.001925),
+        _item("FW DeepSeek-V4-Pro Outp DZ Tokens", 0.003828),
+        _item("Grok-4 Inp DZone Tokens", 0.003),
+        _item("Grok-4 Outp DZone Tokens", 0.0165),
+    ]
     assert refresh_mod.refresh(table, items) == {}
+    data = json.loads(table.read_text())
+    assert set(data["usd_per_million_tokens"]) == {"gpt-6-2-sol"}
+
+
+def test_refresh_default_uses_recorded_catalog_names(refresh_mod, tmp_path):
+    # A deployment whose catalog name does not normalize to it
+    # (deepseek-v4 vs "DeepSeek-V4-Pro") is still refreshed by a
+    # plain run, via the table's recorded catalog name — removing
+    # METER_MAP must not silently stop refreshing it.
+    path = tmp_path / "model_prices.json"
+    path.write_text(
+        json.dumps(
+            {
+                "usd_per_million_tokens": {
+                    "deepseek-v4": {
+                        "input": 1.0,
+                        "cached_input": 1.0,
+                        "cache_write_input": 1.0,
+                        "output": 1.0,
+                    },
+                },
+                "aliases": {},
+                "catalog_names": {"deepseek-v4": "DeepSeek-V4-Pro"},
+            }
+        )
+    )
+    items = [
+        _item("FW DeepSeek-V4-Pro Inp DZ Tokens", 0.001925),
+        _item("FW DeepSeek-V4-Pro Outp DZ Tokens", 0.003828),
+        _item("FW DeepSeek-V4-Pro Ch Inp DZ Tokens", 0.000165),
+    ]
+    changed = refresh_mod.refresh(path, items)
+    assert changed == {
+        "deepseek-v4": {
+            "input": 1.925,
+            "cached_input": 0.165,
+            "cache_write_input": 1.925,
+            "output": 3.828,
+        }
+    }
+
+
+def test_refresh_records_display_name_in_catalog_names(refresh_mod, tmp_path):
+    # A model added with an explicit display name has that name
+    # recorded, so later refreshes keep matching it without
+    # repeating the name.
+    table = _table(tmp_path)
+    items = [
+        _item("Large 3 Inp DZ Tokens", 0.002),
+        _item("Large 3 Outp DZ Tokens", 0.006),
+    ]
+    changed = refresh_mod.refresh(
+        table, items, {"mistral-large-3": "Large 3"}
+    )
+    assert changed == {
+        "mistral-large-3": {
+            "input": 2.0,
+            "cached_input": 2.0,
+            "cache_write_input": 2.0,
+            "output": 6.0,
+        }
+    }
+    data = json.loads(table.read_text())
+    assert data["catalog_names"] == {"mistral-large-3": "Large 3"}
+
+
+def test_parse_model_spec(refresh_mod):
+    assert refresh_mod._parse_model_spec("llama-4-maverick-17b") == (
+        "llama-4-maverick-17b", "llama-4-maverick-17b",
+    )
+    assert refresh_mod._parse_model_spec('mistral-large-3="Large 3"') == (
+        "mistral-large-3", "Large 3",
+    )
+    with pytest.raises(ValueError, match="--model names a deployment"):
+        refresh_mod._parse_model_spec("=Large 3")
 
 
 def test_fetch_prices_follows_pagination(refresh_mod, monkeypatch):

@@ -126,7 +126,20 @@ def _check_global_spend() -> None:
 
 
 class _SpendMiddleware(ChatMiddleware):
-    """The SDK invokes chat middleware inside its tool-call loop."""
+    """The SDK invokes chat middleware inside its tool-call loop.
+
+    ``role`` is the name of the role that owns this client
+    (planner, builder, reviewer, merger, stall_diagnosis,
+    failure_audit); every response this client makes is attributed
+    to it in the spend tracker (issue #293), so a role's cost is
+    measurable before and after a model switch. None means the
+    client was built without a role — the tracker attributes those
+    calls to "unknown" instead of dropping them.
+    """
+
+    def __init__(self, role: str | None = None) -> None:
+        super().__init__()
+        self._role = role
 
     async def process(self, context, call_next):
         if context.stream:
@@ -138,18 +151,23 @@ class _SpendMiddleware(ChatMiddleware):
         deployment = context.client.model
         deployment_prices(deployment)
         await call_next()
-        record_usage(deployment, getattr(context.result, "usage_details", None))
+        record_usage(deployment, getattr(context.result, "usage_details", None), role=self._role)
         # Stop before the SDK executes any tools requested by this response.
         check_task_cost()
         remaining_task_seconds()
 
 
 class CountingChatClient(OpenAIChatClient):
-    """Price each non-streaming model response, including tool follow-ups."""
+    """Price each non-streaming model response, including tool follow-ups.
 
-    def __init__(self, *args: Any, middleware=None, **kwargs: Any) -> None:
+    ``role`` names the role that owns this client; it is passed to
+    _SpendMiddleware so the response is attributed to that role
+    (issue #293). None leaves the calls unattributed ("unknown").
+    """
+
+    def __init__(self, *args: Any, middleware=None, role: str | None = None, **kwargs: Any) -> None:
         super().__init__(
-            *args, middleware=[_SpendMiddleware(), *(middleware or ())], **kwargs
+            *args, middleware=[_SpendMiddleware(role=role), *(middleware or ())], **kwargs
         )
         # include_detailed_errors=True: the framework default is False,
         # so a failed tool call reaches the model as the opaque "Error:
@@ -211,13 +229,14 @@ class LiteLLMChatClient(OpenAIChatCompletionClient):
         model: str,
         middleware=None,
         completion_fn=None,
+        role: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
             model=model,
             api_key=litellm_api_key,
             base_url=litellm_api_base,
-            middleware=[_SpendMiddleware(), *(middleware or ())],
+            middleware=[_SpendMiddleware(role=role), *(middleware or ())],
             **kwargs,
         )
         # Same rationale as CountingChatClient: the model must see the
@@ -309,7 +328,7 @@ class LiteLLMChatClient(OpenAIChatCompletionClient):
         return self._parse_response_from_openai(_to_chat_completion(raw), options)
 
 
-def _default_factory(endpoint, model, api_version=AZURE_OPENAI_API_VERSION, **kwargs):
+def _default_factory(endpoint, model, api_version=AZURE_OPENAI_API_VERSION, role=None, **kwargs):
     from azure.identity import DefaultAzureCredential
 
     return CountingChatClient(
@@ -317,6 +336,7 @@ def _default_factory(endpoint, model, api_version=AZURE_OPENAI_API_VERSION, **kw
         azure_endpoint=endpoint,
         credential=DefaultAzureCredential(),
         api_version=api_version,
+        role=role,
         **kwargs,
     )
 
@@ -357,13 +377,14 @@ def build_smoke_client(endpoint, model, api_version=AZURE_OPENAI_API_VERSION):
     return OpenAIChatClient(model=model, async_client=client)
 
 
-def _litellm_factory(endpoint, deployment, *, litellm_api_base, litellm_api_key, litellm_completion_fn=None):
+def _litellm_factory(endpoint, deployment, *, litellm_api_base, litellm_api_key, litellm_completion_fn=None, role=None):
     """LiteLLM client for one azure_ai/ deployment.
 
     The models endpoint comes from the caller (config) when given,
     else is derived from the classic endpoint — both name the same
     Foundry account. A missing API key fails here, before any model
-    call, naming the env var to set.
+    call, naming the env var to set. ``role`` names the role that
+    owns the client, for per-role spend attribution (issue #293).
     """
     api_base = litellm_api_base or derive_models_endpoint(endpoint)
     if not api_base:
@@ -384,6 +405,7 @@ def _litellm_factory(endpoint, deployment, *, litellm_api_base, litellm_api_key,
         litellm_api_key=litellm_api_key,
         model=deployment,
         completion_fn=litellm_completion_fn,
+        role=role,
     )
 
 
@@ -396,6 +418,7 @@ def build_chat_client(
     litellm_api_base=None,
     litellm_api_key=None,
     litellm_completion_fn=None,
+    role=None,
 ):
     """Build a chat client for ``endpoint`` + ``model``.
 
@@ -406,6 +429,8 @@ def build_chat_client(
     inference endpoint. ``client_factory`` injects the classic-path
     factory in tests; ``litellm_completion_fn`` injects the LiteLLM
     completion call in tests. An unknown provider fails loudly.
+    ``role`` names the role that owns the client, for per-role spend
+    attribution (issue #293); None leaves its calls unattributed.
     """
     provider, deployment = parse_provider_model(model)
     if provider == "azure_ai":
@@ -415,9 +440,10 @@ def build_chat_client(
             litellm_api_base=litellm_api_base,
             litellm_api_key=litellm_api_key,
             litellm_completion_fn=litellm_completion_fn,
+            role=role,
         )
     factory = client_factory or _default_factory
-    return factory(endpoint, deployment, api_version=api_version)
+    return factory(endpoint, deployment, api_version=api_version, role=role)
 
 
 __all__ = [

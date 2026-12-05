@@ -280,9 +280,15 @@ any limit does not automatically delete a resource group.
   GPT-5.4 Mini is deployed separately; there is no automatic failover.
   To use a different listed deployment, set the corresponding `CREW_MODEL_PLANNER`,
   `CREW_MODEL_BUILDER`, `CREW_MODEL_REVIEWER`, or `CREW_MODEL_MERGER` variable.
-  If you add a deployment, include its four USD-per-million-token rates in
-  `crew/model_prices.json`. Only alias deployments with the same billing rates.
-  Unlisted deployments fail before submitting a request.
+  A deployment not in `crew/model_prices.json` is fetched from the
+  Azure Retail Prices catalog on demand and added to the table (in
+  memory, and persisted to the file best-effort), so selecting a new
+  model does not fail on a missing price — it only fails when the
+  catalog does not know the deployment. Only alias deployments with
+  the same billing rates. Catalog names that do not normalize to the
+  deployment (e.g. deepseek-v4's catalog name is "DeepSeek-V4-Pro")
+  are recorded in the table's "catalog_names" section, or supplied
+  to the refresh script as --model DEPLOYMENT="Display Name".
 - Model values take a provider prefix: `azure/<deployment>` (classic
   Azure OpenAI, the default — a bare deployment name means `azure/`)
   or `azure_ai/<deployment>` (LiteLLM to the Foundry models endpoint,
@@ -298,8 +304,11 @@ any limit does not automatically delete a resource group.
 - Prices in `crew/model_prices.json` are refreshed by hand with
   `python3 scripts/refresh-model-prices.py` (queries the Azure Retail
   Prices API, dedups by meter across regions, updates the table in
-  place). It is a separate operator step, never automatic and never
-  on the crew hot path.
+  place). By default it refreshes only the deployments already in
+  the table; add a model with `--model DEPLOYMENT[="Display Name"]`.
+  The runtime lookup also widens on demand (see above), so a refresh
+  is the way to lock a rate into the table before deploying, not a
+  prerequisite for using a model.
 - Endpoint: `https://foundry-gpt-wi3vr36i.openai.azure.com` (classic
   Azure OpenAI; derived from the Foundry project endpoint
   `https://foundry-gpt-wi3vr36i.services.ai.azure.com/api/projects/crew`)

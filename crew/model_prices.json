@@ -25,6 +25,9 @@
       "output": 3.828
     }
   },
+  "catalog_names": {
+    "deepseek-v4": "DeepSeek-V4-Pro"
+  },
   "aliases": {
     "gpt-5.4-mini": "gpt-5-4-mini",
     "gpt-5.4-mini-2026-03-17": "gpt-5-4-mini",
