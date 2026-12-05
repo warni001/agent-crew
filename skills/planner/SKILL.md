@@ -60,6 +60,33 @@ builder is blocked on a tool it does not have, add the grant here
 when you re-plan; if the tool is denylisted, change the approach
 instead.
 
+Give every grant a reason on a `GrantReasons:` line (a JSON object
+mapping capability to a reason code), for example
+`GrantReasons: {"pip_install": "install_dependency", "curl_get": "fetch_public_data"}`.
+The reason codes are defined per tool: pip_install takes
+install_dependency (a named PyPI package) or install_direct_url
+(a package from a URL — use this only for a URL, never for a
+package name); curl_get takes fetch_public_data (a static public
+data file) or fetch_api (a live public API call). A grant with no
+recognized reason is recorded as unclassified with your prose
+attached, so write the reason in words next to the grant as well
+— the prose is what a human reads when deciding whether the
+grant should become a standing need. Never invent a reason code:
+only the defined codes count; anything else is unclassified.
+
+When the router re-plans after a builder failure, your next input
+carries an audit message: a verdict on the failing test (whether
+its assertion follows from the issue's goal, whether the behavior
+description is concrete enough to be auditable) and a prescription
+(what to change and who should change it). You are the single
+decision point: evaluate the prescription and fold it into a new
+(amended) plan — fix the test, amend the plan, or send the builder
+back with updated instructions. The builder retries with the
+amended plan, never the original. If the audit says the test is
+wrong, say so in the plan and change the test; if it says the
+behavior description is too vague to audit, make it concrete
+before the builder runs.
+
 If the task needs a human decision before it can be planned, do not
 guess: escalate with a `Question:` section (Files may be empty).
 Give the question, the options, and your recommendation, one line

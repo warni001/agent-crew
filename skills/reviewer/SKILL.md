@@ -31,3 +31,16 @@ have used), write a line starting `Plan fault:` in your sign-off
 notes and in your response. The router routes a plan fault back to
 the planner for a re-plan; without the marker it treats the findings
 as a build fault and sends the builder to repair them.
+
+When you see a failing test, audit it before you blame the
+implementation — this is a BDD check, not a TDD one: the behavior
+is the authority and the test is judged against it, not the other
+way around. State in your findings what the test asserts and
+whether that assertion follows from the issue's goal. If the test
+asserts an incidental property of its own setup (a mock side
+effect, a fixture detail, a tracking-ref value) rather than the
+goal, write a finding naming the test and saying the test is wrong,
+not the implementation, and state where the fix belongs — the test
+itself or the plan. A test that measures its own scaffolding is a
+defective test, not a defective build; do not send the builder to
+fix code that the goal never required.
