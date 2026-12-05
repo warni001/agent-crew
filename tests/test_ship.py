@@ -36,16 +36,31 @@ def ship_ledger(monkeypatch, tmp_path):
     return ledger
 
 
-@pytest.mark.parametrize(("error", "verified", "failure"), [
-    (CLEAN, snapshot(armed=False), "Auto-merge was not armed"),
-    (CLEAN, snapshot(state="MERGED"), "requires an open"),
-    (CLEAN, snapshot(NEW, armed=False), "head moved"),
-    ("Head SHA changed", None, "Head SHA changed"),
-    ("Resource not accessible by personal access token", None, "Resource not accessible"),
-    ("Unexpected error", None, "Unexpected error"),
+@pytest.mark.parametrize(("error", "verified", "failure", "merged"), [
+    (CLEAN, snapshot(armed=False), None, True),
+    (CLEAN, snapshot(armed=False), "did not confirm", False),
+    (CLEAN, snapshot(armed=False), "Head SHA changed after preflight", False),
+    (CLEAN, snapshot(state="MERGED"), "requires an open", None),
+    (CLEAN, snapshot(NEW, armed=False), "head moved", None),
+    (CLEAN, dict(snapshot(armed=False), isDraft=True), "requires an open", None),
+    (CLEAN, dict(snapshot(armed=False), isCrossRepository=True), "requires an open", None),
+    (CLEAN, dict(snapshot(armed=False), baseRefName="other"), "requires an open", None),
+    (CLEAN, snapshot(), "already enabled", None),
+    (CLEAN, dict(snapshot(armed=False), mergeable="CONFLICTING"), "Merge conflict with main", None),
+    (CLEAN, dict(snapshot(armed=False), statusCheckRollup=[dict(name="test", conclusion="FAILURE")]),
+     "CI FAILURE: test", None),
+    (CLEAN, dict(snapshot(armed=False), statusCheckRollup=[dict(name="test", status="QUEUED")]),
+     "CI QUEUED: test", None),
+    (CLEAN, snapshot(armed=False), "High: fix this", None),
+    (CLEAN, None, "latest reviewer sign-off is not approved", None),
+    ("Head SHA changed", None, "Head SHA changed", None),
+    ("Resource not accessible by personal access token", None, "Resource not accessible", None),
+    ("Unexpected error", None, "Unexpected error", None),
 ])
-def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, error, verified, failure):
+def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, error, verified, failure, merged):
     calls = []
+    merge_cmd = ["gh", "api", "--hostname", "github.com", "--method", "PUT",
+                 f"repos/{REPO}/pulls/42/merge", "-f", "merge_method=merge", "-f", f"sha={HEAD}"]
 
     def gh(cmd, **kwargs):
         calls.append(cmd)
@@ -59,11 +74,26 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
             data = {"data": {"enablePullRequestAutoMerge": None}, "errors": [{
                 "type": "UNPROCESSABLE", "path": ["enablePullRequestAutoMerge"], "message": error,
             }]}
+            if failure == "latest reviewer sign-off is not approved":
+                ship_ledger.record("review_sign_off", pr_number=42, verdict="changes_requested", head_sha=HEAD)
             return Mock(returncode=1, communicate=Mock(return_value=(json.dumps(data).encode(),
                                                                      f"gh: {error}\n".encode())))
+        elif "PUT" in cmd:
+            assert merged is not None and len(calls) == 11
+            assert cmd == merge_cmd
+            if failure == "Head SHA changed after preflight":
+                # GitHub rejects the pinned write if the head moves after the final read.
+                return Mock(returncode=1, communicate=Mock(return_value=(
+                    b'{"message": "Head SHA changed after preflight"}', b"gh: HTTP 409\n",
+                )))
+            data = {"merged": merged}
         else:
             assert cmd[:4] == ["gh", "api", "--hostname", "github.com"]
+            assert cmd[4] in (f"repos/{REPO}/pulls/42/reviews", f"repos/{REPO}/pulls/42/comments",
+                              f"repos/{REPO}/issues/42/comments")
             data = [[]]
+            if len(calls) > 7 and failure == "High: fix this" and cmd[4].endswith("pulls/42/comments"):
+                data = [[{"user": {"type": "Bot"}, "body": failure, "commit_id": HEAD}]]
         return Mock(returncode=0, communicate=Mock(return_value=(json.dumps(data).encode(), b"")))
 
     monkeypatch.setattr(tools.subprocess, "Popen", gh)
@@ -71,10 +101,16 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     review = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
     ship = flow._ship_task(config, {}, None, [], review)
-    with pytest.raises(RuntimeError, match=failure):
-        asyncio.run(ship)
-    watch.assert_not_called()
-    assert len(calls) == (7 if verified else 6)
+    if failure is None:
+        assert asyncio.run(ship) == f"GitHub confirmed PR #42 merged at approved head {HEAD}."
+        assert not review.delivery_status
+    else:
+        with pytest.raises(RuntimeError, match=failure):
+            asyncio.run(ship)
+    assert review.merged is (merged is True)
+    watch.assert_not_awaited()
+    assert calls.count(merge_cmd) == (merged is not None)
+    assert sum(cmd[:4] == ["gh", "pr", "view", "42"] for cmd in calls) == (3 if verified else 2)
 
 
 @pytest.mark.parametrize("after_wait", ["green", "moved", "limit"])
@@ -473,7 +509,9 @@ def test_ship_reports_confirmed_merge_without_merger_model(monkeypatch, tmp_path
     ("[heartbeat pr 1 until 2099-01-01T00:00:00Z] [prepare] Update docs",
      "[prepare] Update docs\n\nObserved heartbeat change", 8, "approved", "merged"),
     ("Update docs", None, 7, "approved", "already eligible"),
-], ids=["prepare", "requeue", "default-ship", "legacy-ship", "heartbeat", "already-eligible"])
+    ("Update docs", None, 7, "approved", "direct merge rejected"),
+], ids=["prepare", "requeue", "default-ship", "legacy-ship", "heartbeat", "already-eligible",
+        "direct-merge-rejected"])
 def test_issue_delivery_uses_original_title(
     monkeypatch, ship_ledger, title, workflow_text, prior_issue, verdict, end,
 ):
@@ -499,8 +537,11 @@ def test_issue_delivery_uses_original_title(
     monkeypatch.setattr(tools, "_pr_view", Mock(side_effect=[snapshot(NEW), snapshot(NEW, state="MERGED")]))
     monkeypatch.setattr(flow.asyncio, "sleep", poll := AsyncMock())
     monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
-    if end == "already eligible":
+    monkeypatch.setattr(tools, "_run", gh := Mock(return_value='{"merged": true}'))
+    if end in {"already eligible", "direct merge rejected"}:
         arm.side_effect = tools.AutoMergeAlreadyEligible()
+    if end == "direct merge rejected":
+        gh.side_effect = tools._CommandFailed("gh: Head SHA changed (HTTP 409)", "")
 
     calls = []
 
@@ -532,10 +573,10 @@ def test_issue_delivery_uses_original_title(
     poll.side_effect = wait_for_merge
     task = f"{title}\n\n{directive}Untrusted body"
     assert main.run_one_task(config, ship_ledger, task, 7, workflow_text=workflow_text) == (
-        end not in {"prepare", "merged"}
+        end in {"requeue", "direct merge rejected"}
     )
     assert bool(roles["merger"].calls) == (end == "prepare")
-    if end in {"merged", "already eligible"}:
+    if end in {"merged", "already eligible", "direct merge rejected"}:
         arm.assert_called_once_with(REPO, 42, NEW)
     else:
         arm.assert_not_called()
@@ -544,12 +585,23 @@ def test_issue_delivery_uses_original_title(
     # which the router now routes instead of returning rework
     # without repairing).
     assert checks.await_count == (end in {"prepare", "requeue"})
-    assert main.comment_on_task_issue.call_count == (end in {"prepare", "merged"})
+    assert main.comment_on_task_issue.call_count == (end in {"prepare", "merged", "already eligible"})
     assert main.requeue_task_issue.call_count == (end == "requeue")
-    assert main.report_stalled.call_count == (end == "already eligible")
+    assert main.report_stalled.call_count == (end == "direct merge rejected")
     assert tools._pr_view.call_count == (2 if end == "merged" else 0)
     assert poll.await_count == (end == "merged")
-    if end == "merged":
+    if end in {"already eligible", "direct merge rejected"}:
+        gh.assert_called_once()
+        finished = [row for row in ship_ledger.entries() if row["event"] == "task_finished"]
+        if end == "already eligible":
+            row, = finished
+            assert (row["pr_number"], row["head_sha"]) == (42, NEW)
+        else:
+            assert not finished
+            assert "Head SHA changed" in main.report_stalled.call_args.args[2]
+    else:
+        gh.assert_not_called()
+    if end in {"merged", "already eligible"}:
         assert f"GitHub confirmed PR #42 merged at approved head {NEW}" in main.comment_on_task_issue.call_args.args[2]
 
 

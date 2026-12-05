@@ -445,17 +445,18 @@ is not green. Once armed, it polls immediately and about every five minutes,
 disarming on conflicts, failed CI or Critical/High bot feedback.
 The same one-repair limit applies, with green checks and fresh
 approval required on the repaired head before rearming. A moved head stops
-shipping. Only GitHub-confirmed merge of the approved head counts as Done
-for a shipping attempt. If GitHub will not arm auto-merge because the PR
-is already eligible, or delivery cannot finish within the attempt limits,
-check the stall report and merge or close the open PR on GitHub.
+shipping. If GitHub refuses to arm auto-merge specifically because the
+PR is already eligible, the workflow rechecks approval, PR state, CI,
+mergeability, and blocking bot feedback before requesting a direct merge
+pinned to the approved head. Other enable errors do not trigger this
+fallback. Only a GitHub-confirmed merge of the approved head counts as
+Done. If delivery stalls, check the report and the PR's status on GitHub.
 
-The repository owner must enable `allow_auto_merge`; the crew does not
-change repository settings or fall back to a direct merge. GitHub still
-enforces required checks at merge time. Keep strict required checks and
-stale-review dismissal enabled. Advisory review bots
-can report a blocker after GitHub has already merged; make their result
-a required check if it must block shipping.
+Enable `allow_auto_merge` in the repository settings; the crew does not
+change those settings. GitHub still enforces required checks at merge time.
+Keep strict required checks and stale-review dismissal enabled. Advisory
+review bots can report a blocker after GitHub has already merged; make
+their result a required check if it must block shipping.
 
 When the reviewer formally requests changes on an issue task's PR,
 the crew records `task_rework` and prepends `Re-queue notes` to the

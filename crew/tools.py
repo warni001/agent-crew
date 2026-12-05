@@ -925,8 +925,9 @@ def _armable_pr(repo: str, pr_number: int, head: str) -> dict:
                   "autoMergeRequest,mergeable,statusCheckRollup")
     if pr["headRefOid"] != head:
         raise RuntimeError("PR head moved since approval; review the new head")
-    if pr["state"] != "OPEN" or pr["baseRefName"] != "main" or pr["isCrossRepository"] or pr["isDraft"]:
-        raise RuntimeError("auto-merge requires an open, non-draft PR to main from this repo")
+    if (pr["state"] != "OPEN" or pr["baseRefName"] != "main"
+            or pr["isCrossRepository"] is not False or pr["isDraft"] is not False):
+        raise RuntimeError("shipping requires an open, non-draft PR to main from this repo")
     if pr["autoMergeRequest"] is not None:
         raise RuntimeError("auto-merge is already enabled; refusing to take over another request")
     return pr
@@ -1006,6 +1007,24 @@ def _ship_findings(repo: str, pr_number: int, pr: dict) -> list[str]:
                         and _SEVERITY.search(body)):
                     findings.append(f"Review bot: {item.get('html_url', '')}\n{body}")
     return findings
+
+
+def _merge_already_eligible(repo: str, pr_number: int, head: str) -> None:
+    """Merge an eligible PR at the approved head after a fresh preflight."""
+    _check_repo(repo)
+    if _approved_head(pr_number) != head:
+        raise RuntimeError("latest approval is not for the requested head")
+    pr = _armable_pr(repo, pr_number, head)
+    findings = _ship_findings(repo, pr_number, pr)
+    _, waiting = _pr_check_state(pr)
+    if findings or waiting:
+        raise RuntimeError("cannot merge directly: " + "; ".join(findings + waiting))
+    result = json.loads(_run([
+        "gh", "api", "--hostname", "github.com", "--method", "PUT",
+        f"repos/{repo}/pulls/{pr_number}/merge", "-f", "merge_method=merge", "-f", f"sha={head}",
+    ], raw_stdout=True))
+    if not isinstance(result, dict) or result.get("merged") is not True:
+        raise RuntimeError(f"GitHub did not confirm the direct merge of PR #{pr_number}")
 
 
 def read_file(path: str) -> str:
