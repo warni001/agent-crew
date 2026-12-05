@@ -55,13 +55,35 @@ _MAX_OUTPUT = 20_000
 # command, so a test run through the shell would lose the offline
 # containment (see _run_offline_pytest); the builder runs tests only
 # through run_pytest, which keeps it.
+#
+# The allowlist is deliberately broad for safe, read-only diagnostics
+# (John, Dec 4): one-off additions kept failing the canary — `id` for
+# the non-root probe, then the env-presence probe — so allow the
+# read-only commands a builder might reasonably need rather than
+# whack-a-moleing each one. The boundary is read-only: nothing here
+# writes, executes arbitrary code, or prints a secret value. `echo`
+# stays out (it builds payloads); `env`/`printenv` stay out (they print
+# values). The env-presence check is the one `python -c` form allowed:
+# it prints only "present"/"absent" for one named var, never a value —
+# the backreference forces all three var names identical, and the
+# anchored full-command match blocks anything after the idiom. Any
+# other `python -c` (a value leak via os.environ[...] or os.getenv, or
+# arbitrary code) is denied.
 _SHELL_POLICY_ALLOWLIST = (
     r"^git ",
     r"^python -m compileall",
     r"^python -m pip list",
+    r"^python -c \"import os; print\('([A-Z0-9_]+): present' if '\1' in os\.environ else '\1: absent'\)\"$",
     r"^ls ",
     r"^cat ",
+    r"^head ",
+    r"^tail ",
+    r"^wc ",
     r"^pwd",
+    r"^id",
+    r"^whoami",
+    r"^uname",
+    r"^which ",
 )
 # Denylist is checked first, so this wins over the `^git ` allowlist:
 # the builder never applies a generated patch. A patch against stale

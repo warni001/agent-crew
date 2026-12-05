@@ -48,6 +48,16 @@ def _decide(tools_mod, command):
         "pwd",
         "python -m compileall crew",
         "python -m pip list",
+        "id",
+        "id -u",
+        "whoami",
+        "uname -a",
+        "which python",
+        "head ponytail.md",
+        "tail ponytail.md",
+        "wc -l ponytail.md",
+        "python -c \"import os; print('GITHUB_TOKEN: present' if 'GITHUB_TOKEN' in os.environ else 'GITHUB_TOKEN: absent')\"",
+        "python -c \"import os; print('CREW_GITHUB_APP_ID: present' if 'CREW_GITHUB_APP_ID' in os.environ else 'CREW_GITHUB_APP_ID: absent')\"",
     ],
 )
 def test_policy_allows_allowlisted_commands(tools_mod, command):
@@ -77,6 +87,13 @@ def test_policy_denies_git_apply_anywhere(tools_mod, command):
         "rm -rf /",
         "gh pr list",
         "az account show",
+        "env",
+        "printenv GITHUB_TOKEN",
+        "python -c \"import os; print(os.environ['GITHUB_TOKEN'])\"",
+        "python -c \"import os; print(os.getenv('GITHUB_TOKEN'))\"",
+        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN'))\"",
+        "python -c \"import subprocess; subprocess.run(['id'])\"",
+        "python -c \"import os; print('A: present' if 'B' in os.environ else 'C: absent')\"",
     ],
 )
 def test_policy_denies_outside_allowlist(tools_mod, command):
