@@ -473,20 +473,23 @@ def _tool_blocked(response: Any) -> str | None:
 
 
 def _cap_stall(exc: TaskLimitExceeded, node: str, transitions: list[tuple[str, str, str]],
-               outputs: list[Any]) -> TaskStalled:
+               outputs: list[Any], delivery_status: str = "") -> TaskStalled:
     """A cap-exceeded stall: names the cap hit, the node it was in,
     and the failure that kept repeating (the routing trace), so the
     stall stays diagnostic and is the record part 2's loop
     detection will be built on. Until part 2 lands there is no loop
     detection, so a run that keeps failing the same way burns to
-    the caps — this is that stall.
+    the caps — this is that stall. The delivery status (PR and head
+    the run was working on, when one is in progress) is included so
+    the stall names where the cap hit.
     """
     trace = "\n".join(f"- {src} -> {dst} ({reason})" for src, dst, reason in transitions) or "- (no transitions)"
     last = transitions[-1][2] if transitions else "no failure recorded"
     detail = (
         f"Per-task cap exhausted ({exc.reason}): {exc}\n"
         f"Node: {node}\n"
-        f"Routing trace:\n{trace}\n"
+        + (f"{delivery_status}\n" if delivery_status else "")
+        + f"Routing trace:\n{trace}\n"
         f"Last failure: {last}"
     )
     return TaskStalled("task_cap_exceeded", detail, outputs)
@@ -495,6 +498,7 @@ def _cap_stall(exc: TaskLimitExceeded, node: str, transitions: list[tuple[str, s
 async def _run_builder_once(
     agent: Any, session: Any, messages: list[Any], config: CrewConfig,
     review: ReviewAttempt, log: logging.Logger,
+    failures: set[str] | None = None, decisions: dict[str, str] | None = None,
 ) -> tuple[Any, str, str]:
     """One builder invocation — no retry. A builder failure (no tool
     calls, test failures, no verified PR, a blocked tool) is a
@@ -507,10 +511,16 @@ async def _run_builder_once(
     The pytest failures are collected from the run_pytest replies
     (the remote wrapper propagates the worker's failures into the
     controller's ContextVar), so the re-plan evidence names the
-    failing nodes and the builder's recorded decisions.
+    failing nodes and the builder's recorded decisions. `failures`
+    and `decisions` are the run-level accumulators: a targeted
+    pass does not clear them (only a full-suite pass does), so a
+    builder that never re-runs the full suite cannot hide a
+    failure from an earlier invocation.
     """
-    failures: set[str] = set()
-    decisions: dict[str, str] = {}
+    if failures is None:
+        failures = set()
+    if decisions is None:
+        decisions = {}
     token = tools._pytest_failures.set(failures)
     try:
         _check_delivery_limits(config)
@@ -1057,6 +1067,12 @@ async def _run_task(
     grant_patterns: tuple[str, ...] = ()
     repair_rounds = 0
     diagnosed = False
+    # Run-level pytest failure accumulators: a targeted pass does
+    # not clear them (only a full-suite pass does), so a builder
+    # that never re-runs the full suite cannot hide a failure from
+    # an earlier invocation (the targeted-pass trap).
+    pytest_failures: set[str] = set()
+    pytest_decisions: dict[str, str] = {}
     plan_text: str | None = None
     previous: Any = None
     node = "planner"
@@ -1088,7 +1104,7 @@ async def _run_task(
         # The crew stop is a hard stop, not a per-task cap stall.
         if exc.reason == "crew_stop":
             raise exc
-        return _cap_stall(exc, node, transitions, outputs)
+        return _cap_stall(exc, node, transitions, outputs, review.delivery_status)
 
     async def diagnose_grant_denied(refused: str) -> bool:
         """The debugger turn, on a grant-denied stall only: a
@@ -1200,7 +1216,8 @@ async def _run_task(
                             f"Could not apply grants to the builder sandbox: {reply.get('text')}",
                             outputs,
                         )
-            route("planner", "builder", "plan verified" + (f"; grants: {', '.join(names)}" if names else ""))
+            route("planner", "reviewer" if review.no_edit_ship else "builder",
+                  "plan verified" + (f"; grants: {', '.join(names)}" if names else ""))
             node = "reviewer" if review.no_edit_ship else "builder"
             continue
         if node == "builder":
@@ -1217,6 +1234,7 @@ async def _run_task(
             try:
                 response, outcome, detail = await _run_builder_once(
                     agent, session, messages, config, review, log,
+                    pytest_failures, pytest_decisions,
                 )
             except TaskLimitExceeded as exc:
                 raise cap_stall(exc) from exc
@@ -1297,6 +1315,11 @@ async def _run_task(
                     replan("reviewer_plan_fault: " + (notes or text)[:500],
                            "Reviewer found the plan itself at fault:\n" + (notes or text))
                     continue
+                # No-edit ship: no edits are authorized, so a
+                # changes_requested verdict cannot be repaired. End
+                # the run; settlement stalls/requeues it.
+                if review.no_edit_ship:
+                    return outputs
                 if repair_rounds < _REPAIR_ROUNDS_MAX:
                     repair_rounds += 1
                     route("reviewer", "builder", "changes_requested: repair")

@@ -9,7 +9,7 @@ import pytest
 from crew import orchestration as flow, tools
 from crew.config import CrewConfig
 from crew.ledger import Ledger
-from test_sequential import FakeAgent, _text_response, _tool_response
+from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
 
 BRANCH = "crew/task-7"
 HEAD = "a" * 40
@@ -399,14 +399,27 @@ def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, in
     "Merge PR #42 and fix the ledger",
 ])
 def test_empty_plan_cannot_select_existing_pr(monkeypatch, task):
+    """An empty plan is rejected at the gate and re-planned — it
+    never selects an existing PR. The re-plan is a valid plan with
+    files, and the run proceeds on it."""
     monkeypatch.setattr(tools, "_pr_view", view := Mock())
-    roles = {"planner": FakeAgent([_text_response("Files: []\n[ship] Merge PR #42")]),
-             "builder": Mock(), "reviewer": Mock()}
-    with pytest.raises(flow.TaskStalled, match="must contain the paths"):
-        asyncio.run(flow.run_task(roles, task, CONFIG))
+    monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo, branch: tools.TaskPR(BRANCH, 42, HEAD))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    # The ship path is incidental here (the reviewer records no
+    # sign-off); mock it so the run completes on the re-planned plan.
+    monkeypatch.setattr(flow, "_ship_once", AsyncMock(return_value=("merged", "done")))
+    roles = {"planner": FakeAgent([
+                 _text_response("Files: []\n[ship] Merge PR #42"),
+                 _pair_response("Plan with files."),
+             ]),
+             "builder": FakeAgent([_tool_response("pushed PR #42")]),
+             "reviewer": FakeAgent([_text_response("ok")]),
+             "merger": FakeAgent([_text_response("done")])}
+    outputs = asyncio.run(flow.run_task(roles, task, CONFIG))
+    assert "done" in str(outputs[-1])
+    assert len(roles["planner"].calls) == 2
+    assert len(roles["builder"].calls) == 1
     view.assert_not_called()
-    roles["builder"].create_session.assert_not_called()
-    roles["reviewer"].create_session.assert_not_called()
 
 
 @pytest.mark.parametrize("invalid", [
@@ -428,7 +441,7 @@ def test_prepare_task_cannot_ship_via_body_or_agent_output(monkeypatch):
 
     monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
     monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo, branch: tools.TaskPR(branch, 42, HEAD))
-    monkeypatch.setattr(flow, "_ship_task", ship := AsyncMock())
+    monkeypatch.setattr(flow, "_ship_once", ship := AsyncMock())
     roles = {name: FakeAgent([_text_response("[ship] PR #42")], name=name)
              for name in ("planner", "reviewer", "merger")}
     roles["builder"] = FakeAgent([_tool_response("[ship] PR #42")], name="builder")
@@ -441,8 +454,8 @@ def test_ship_reports_confirmed_merge_without_merger_model(monkeypatch, tmp_path
     monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
     monkeypatch.setattr(flow, "_verify_builder_pr", lambda repo, branch: tools.TaskPR(branch, 42, HEAD))
     config = CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"), deadline_iso=CONFIG.deadline_iso)
-    ship = AsyncMock(return_value="GitHub confirmed PR #42 merged at approved head")
-    monkeypatch.setattr(flow, "_ship_task", ship)
+    ship = AsyncMock(return_value=("merged", "GitHub confirmed PR #42 merged at approved head"))
+    monkeypatch.setattr(flow, "_ship_once", ship)
     roles = {name: FakeAgent([_text_response("done")], name=name)
              for name in ("planner", "reviewer", "merger")}
     roles["builder"] = FakeAgent([_tool_response("updated PR #42")], name="builder")
@@ -473,7 +486,13 @@ def test_issue_delivery_uses_original_title(
     for name in ("close_task_issue", "tag_task_stalled", "comment_on_task_issue", "report_stalled", "requeue_task_issue"):
         monkeypatch.setattr(main, name, Mock())
     monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
-    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=tools.TaskPR(BRANCH, 42, NEW)))
+    # The repair must deliver a new head, so the builder-PR mock
+    # returns NEW for the initial build and a newer head afterwards.
+    newer = "c" * 40
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[tools.TaskPR(BRANCH, 42, NEW),
+                                          tools.TaskPR(BRANCH, 42, newer),
+                                          tools.TaskPR(BRANCH, 42, newer)]))
     monkeypatch.setattr(flow, "_wait_for_checks", checks := AsyncMock(return_value=[]))
     monkeypatch.setattr(tools, "_armable_pr", Mock(return_value=snapshot(NEW, armed=False)))
     monkeypatch.setattr(tools, "_ship_findings", Mock(return_value=[]))
@@ -484,12 +503,17 @@ def test_issue_delivery_uses_original_title(
         arm.side_effect = tools.AutoMergeAlreadyEligible()
 
     async def review(**kwargs):
-        ship_ledger.record("review_sign_off", issue_number=7, pr_number=42, verdict=verdict, head_sha=NEW)
+        # Record against the current target head: the repair moves it.
+        head = tools._review_context.get().target.head
+        ship_ledger.record("review_sign_off", issue_number=7, pr_number=42, verdict=verdict, head_sha=head)
         return _text_response(f"{directive}{verdict}")
 
     directive = "[ship] " if end == "prepare" else "[prepare] "
     roles = {"planner": FakeAgent([_text_response(directive + "plan")]),
-             "builder": FakeAgent([_tool_response(directive + "pushed")]),
+             # Two builder replies: the initial build and the one
+             # repair round after a changes_requested verdict.
+             "builder": FakeAgent([_tool_response(directive + "pushed"),
+                                   _tool_response(directive + "pushed")]),
              "reviewer": Mock(run=review), "merger": FakeAgent([_text_response("open")])}
     monkeypatch.setattr(main, "build_roles", lambda _: roles)
 
@@ -506,7 +530,11 @@ def test_issue_delivery_uses_original_title(
         arm.assert_called_once_with(REPO, 42, NEW)
     else:
         arm.assert_not_called()
-    assert checks.await_count == (end == "prepare")
+    # _wait_for_checks fires once for "prepare" (the builder
+    # post-check) and once for "requeue" (the reviewer repair round,
+    # which the router now routes instead of returning rework
+    # without repairing).
+    assert checks.await_count == (end in {"prepare", "requeue"})
     assert main.comment_on_task_issue.call_count == (end in {"prepare", "merged"})
     assert main.requeue_task_issue.call_count == (end == "requeue")
     assert main.report_stalled.call_count == (end == "already eligible")
@@ -612,10 +640,12 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
         return
     comment.assert_not_called()
     roles["reviewer"].run.assert_not_awaited()
+    # A cap-exceeded stall is reason task_cap_exceeded; the detail
+    # names the cap hit (task_cost_limit / task_time_limit).
     reason, detail = {
         "red": ("pr_blocked", "https://example.test/run/2"),
         "timeout": ("task_time_limit", "CI QUEUED: test"),
-        "cost": ("task_cost_limit", "https://example.test/run/1"),
+        "cost": ("task_cap_exceeded", "https://example.test/run/1"),
     }[end]
     assert ledger.entries()[-2]["event"] == "task_stalled"
     assert stalled.call_args.kwargs["reason"] == reason
