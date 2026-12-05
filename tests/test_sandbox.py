@@ -275,6 +275,10 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
                 workflow.write_text(upstream_workflow)
                 git('commit', '-am', 'upstream CI change')
                 git('push', origin, 'HEAD:refs/heads/main')
+                # The push updates the local origin/main tracking ref as a
+                # side effect; restore it so the test observes the
+                # repair's fetch, not the mock's push.
+                git('update-ref', 'refs/remotes/origin/main', initial)
                 git('checkout', branch)
                 git('fetch', '--refmap=', 'origin', 'refs/heads/main')
                 git('merge', '--no-commit', 'FETCH_HEAD')
