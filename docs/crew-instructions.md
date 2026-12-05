@@ -21,7 +21,7 @@ without sign-off.
 ## Gates (all must pass before a merge)
 
 1. **Tests green.** `pytest` offline, mocked chat/`gh`. Failed
-   tests do not push, and do not merge.
+   tests do not qualify for normal builder pushes, PR handoff, or merge.
    When planning a behavior change, name the affected tests and mark each
    `update` or `expected to keep passing`. List only files you will edit or
    create in `Files:`. For each failure you introduce, fix the code and
@@ -597,6 +597,15 @@ metadata. Any failed planner read still stalls before the builder and
 reports its path and error.
 No builder tool calls after retries stalls as `builder_no_action`. A
 missing or mismatched committed PR stalls as `builder_no_pr` before review.
+Before tearing down a failed build or repair, the controller alone may
+checkpoint eligible work as WIP and push it without force to the same
+branch, even if tests are red. This does not authorize a PR, review, or
+merge. The ledger and issue note report the branch, local SHA (or unknown),
+and preservation outcome separately from the original failure.
+A dead sandbox or rejected push can still prevent recovery. The WIP
+commit snapshots the final worktree, not separate staged versions. If the
+index has unresolved conflicts or local history includes protected edits,
+you get a failure report rather than a rewritten or partial history.
 
 Only the latest fresh verdict for the verified branch, PR, head SHA and
 source issue can settle the task. The workflow snapshots the ledger before

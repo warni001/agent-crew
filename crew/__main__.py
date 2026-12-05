@@ -454,6 +454,16 @@ def _run_one_task(
         else:
             failure = exc
 
+    preservation = review.preservation if review else None
+    preservation_fields = {"preservation": preservation} if preservation else {}
+    preservation_note = ""
+    if preservation:
+        preservation_note = (
+            f"\n\nBuilder work preservation: {preservation['outcome']} on "
+            f"`{preservation['branch']}` (local head: `{preservation['head_sha'] or 'unknown'}`). "
+            f"{preservation['detail']}"
+        )
+
     latest = None if stall is not None and stall.reason == "review_unavailable" else {}
     if review is not None and stall is None:
         try:
@@ -481,12 +491,13 @@ def _run_one_task(
     elif failure is not None:
         exc = failure
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
-        _record(ledger, "task_failed", task=task, error=str(exc), acknowledge=True, **fields)
+        _record(ledger, "task_failed", task=task, error=str(exc), acknowledge=True,
+                **fields, **preservation_fields)
         log.error("task failed: %s", exc)
         comment = f"Failed: {exc}." if fields else "Failed: the run raised an exception."
         if branch is None and not fields:
             comment = f"Failed to prepare the task workspace:\n\n{exc}"
-        _settle_task_issue(config, issue_number, comment, task=task, failed=True)
+        _settle_task_issue(config, issue_number, comment + preservation_note, task=task, failed=True)
         return 1
 
     if stall is None:
@@ -502,9 +513,9 @@ def _run_one_task(
     summary = format_run_summary(outputs, sign_offs)
     if stall is not None:
         reason = stall.reason
-        summary = f"{stall}\n\n{summary}"
+        summary = f"{stall}{preservation_note}\n\n{summary}"
         _record(ledger, "task_stalled", task=task, reason=reason, issue_number=issue_number,
-                evidence=str(stall), acknowledge=True)
+                evidence=str(stall), acknowledge=True, **preservation_fields)
         log.warning("task stalled (%s):\n%s", reason, summary)
         try:
             url = report_stalled(config.repo, task, summary, reason=reason, issue_number=issue_number)
