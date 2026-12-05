@@ -19,7 +19,7 @@
 #      is printed for manual copy. It is shown only once. Do not store it
 #      anywhere else (not in the Key Vault — the crew's managed identity
 #      could read it and gain a deployment credential).
-#   3. Warn-only quota pre-check for the three models (quota is the
+#   3. Warn-only quota pre-check for the four models (quota is the
 #      likeliest deploy blocker; a zero quota fails the model deployments,
 #      not the rest of the template).
 #   4. Ensures the webhook secret github-webhook-secret exists in the
@@ -35,7 +35,7 @@
 #      container image is the sha-tagged image for the current checkout
 #      (CREW_CONTAINER_IMAGE overrides it), and model capacities come
 #      from the environment (GPT_SOL_CAPACITY, GPT_MINI_CAPACITY,
-#      CLAUDE_CAPACITY). A deployment that reports Failed does not stop
+#      GPT_LUNA_CAPACITY, CLAUDE_CAPACITY). A deployment that reports Failed does not stop
 #      the script by itself: the Sol/mini model deployments race
 #      (parallel PUTs on one Cognitive Services account) and the loser
 #      fails with RequestConflict, a no-op — the script continues
@@ -93,7 +93,9 @@ echo "Tenant: $TENANT_ID"
 # Local .env (repo root, never committed): CLAUDE_ORGANIZATION_NAME,
 # CLAUDE_COUNTRY_CODE, CLAUDE_INDUSTRY, BUDGET_NOTIFY_EMAIL,
 # GITHUB_CREW_TOKEN, REVIEWER_GITHUB_TOKEN, GPT_SOL_CAPACITY,
-# GPT_MINI_CAPACITY, CLAUDE_CAPACITY, CREW_CONTAINER_IMAGE,
+# GPT_MINI_CAPACITY, GPT_LUNA_CAPACITY, CLAUDE_CAPACITY,
+# CREW_MODEL_REVIEWER, CREW_MODEL_AUDITOR, CREW_MODEL_REVIEWER_EFFORT,
+# CREW_MODEL_AUDITOR_EFFORT, CREW_CONTAINER_IMAGE,
 # CREW_CONTAINER_REVISION_SUFFIX. The bicepparam file reads the Claude
 # values, the capacities, and the image from the environment.
 if [ -f ../.env ]; then
@@ -106,7 +108,7 @@ fi
 # A blank value in .env must not override a bicepparam default:
 # readEnvironmentVariable treats a set-but-empty variable as '' and
 # int('') fails the deployment. Unset the empties so the defaults apply.
-for _var in GPT_SOL_CAPACITY GPT_MINI_CAPACITY CLAUDE_CAPACITY CREW_CONTAINER_IMAGE CREW_CONTAINER_REVISION_SUFFIX; do
+for _var in GPT_SOL_CAPACITY GPT_MINI_CAPACITY GPT_LUNA_CAPACITY CLAUDE_CAPACITY CREW_CONTAINER_IMAGE CREW_CONTAINER_REVISION_SUFFIX; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
@@ -153,7 +155,7 @@ fi
 
 # Quota pre-check (warn-only): a zero TPM quota fails the model
 # deployments. The check prints what the subscription has for the
-# three models in the two regions; if a model is missing, request
+# four models in the two regions; if a model is missing, request
 # quota in the portal (Foundry -> Quotas) or re-run with
 # deployModels=false and add the models later.
 # NOTE: -o tsv drops the model names (they render as None), so the
@@ -162,12 +164,12 @@ echo "Quota pre-check (warn-only)..."
 for LOC in "$LOCATION" "$CLAUDE_LOCATION"; do
   echo "--- $LOC ---"
   OUT="$(az cognitiveservices usage list --location "$LOC" \
-    --query "[?contains(name.value, 'gpt-5.4-mini') || contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'claude-sonnet-5-5')].{model:name.value, used:currentValue, limit:limit}" \
+    --query "[?contains(name.value, 'gpt-5.4-mini') || contains(name.value, 'gpt-6.2-sol') || contains(name.value, 'gpt-6-luna') || contains(name.value, 'claude-sonnet-5-5')].{model:name.value, used:currentValue, limit:limit}" \
     -o table 2>/dev/null || true)"
   if [ -n "$OUT" ]; then
     echo "$OUT"
   else
-    echo "  (no quota listed for gpt-5.4-mini / gpt-6.2-sol / claude-sonnet-5-5 in $LOC — check the portal)"
+    echo "  (no quota listed for gpt-5.4-mini / gpt-6.2-sol / gpt-6-luna / claude-sonnet-5-5 in $LOC — check the portal)"
   fi
 done
 

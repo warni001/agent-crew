@@ -66,11 +66,26 @@ param gptMiniCapacity int = 10
 @description('Global Standard capacity (thousands of TPM) for the gpt-6.2-sol deployment. The bicepparam default is the live capacity (500, raised by CLI Nov 28).')
 param gptSolCapacity int = 10
 
+@description('Global Standard capacity (thousands of TPM) for the gpt-6-luna deployment. The bicepparam default is 500, mirroring Sol: the Luna pool is 1M TPM (portal, Dec 5, 2026) and Sol\'s old 100K cap was the bottleneck behind 44.51% rate limiting, not the pool.')
+param gptLunaCapacity int = 10
+
 @description('Global Standard capacity (thousands of TPM) for the Sonnet deployment.')
 param claudeCapacity int = 10
 
 @description('Claude model version. Default 1 matches the Claude on Foundry starter kit. The portal model card lists the hosting option per version: if version 1 lands the Anthropic-hosted variant instead of the Azure-hosted one, redeploy with 2.')
 param claudeModelVersion string = '1'
+
+@description('Deployment name for the reviewer role (env CREW_MODEL_REVIEWER).')
+param crewModelReviewer string = 'gpt-6-2-sol'
+
+@description('Deployment name for the audit turn (env CREW_MODEL_AUDITOR). Empty means the auditor follows the reviewer (crew/config.py).')
+param crewModelAuditor string = ''
+
+@description('Responses API reasoning effort for the reviewer (env CREW_MODEL_REVIEWER_EFFORT: none/low/medium/high/xhigh/max). Empty means no reasoning option.')
+param crewModelReviewerEffort string = ''
+
+@description('Responses API reasoning effort for the audit turn (env CREW_MODEL_AUDITOR_EFFORT). Empty means the auditor follows the reviewer.')
+param crewModelAuditorEffort string = ''
 
 @description('Organization name sent to Anthropic as the marketplace attestation for Claude. Empty means the Claude deployment is skipped (warn-and-skip): the attestation has to name the real organization, and there is no default to invent.')
 param claudeOrganizationName string = ''
@@ -271,6 +286,31 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
       format: 'OpenAI'
       name: 'gpt-6.2-sol'
       version: '2026-11-17'
+    }
+    versionUpgradeOption: 'OnceCurrentVersionExpired'
+  }
+  dependsOn: [
+    gptProject
+  ]
+}
+
+// gpt-6-luna, Global Standard, version 2026-09-22. Verified live
+// Dec 5: the Foundry portal shows a 1M TPM shared pool on this
+// subscription (0 allocated), and the deployment capacity is 500.
+// The reviewer and auditor roles run on this deployment (see
+// crew/config.py: CREW_MODEL_REVIEWER, CREW_MODEL_AUDITOR).
+resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+  parent: gptAccount
+  name: 'gpt-6-luna'
+  sku: {
+    name: 'GlobalStandard'
+    capacity: gptLunaCapacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: 'gpt-6-luna'
+      version: '2026-09-22'
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
@@ -701,6 +741,22 @@ resource crewJob 'Microsoft.App/jobs@2024-03-01' = {
             {
               name: 'CREW_AZURE_RESOURCE_GROUP'
               value: resourceGroup().name
+            }
+            {
+              name: 'CREW_MODEL_REVIEWER'
+              value: crewModelReviewer
+            }
+            {
+              name: 'CREW_MODEL_AUDITOR'
+              value: crewModelAuditor
+            }
+            {
+              name: 'CREW_MODEL_REVIEWER_EFFORT'
+              value: crewModelReviewerEffort
+            }
+            {
+              name: 'CREW_MODEL_AUDITOR_EFFORT'
+              value: crewModelAuditorEffort
             }
           ]
         }

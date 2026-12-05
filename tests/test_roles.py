@@ -1,0 +1,100 @@
+"""Role agents: reviewer/auditor model + reasoning effort (Luna plumbing).
+
+Contract: the reviewer takes CREW_MODEL_REVIEWER; the audit turn
+takes CREW_MODEL_AUDITOR and otherwise follows the reviewer (the
+auditor is rarely called). Reasoning effort rides the same roles
+via the Responses API ``reasoning`` option, classic endpoint only.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from unittest import mock
+
+import pytest
+
+from conftest import require_crew
+
+
+@pytest.fixture
+def roles_mod():
+    return require_crew("roles")
+
+
+def test_reasoning_options_none_is_no_option(roles_mod):
+    assert roles_mod._reasoning_options("gpt-6-2-sol", None) is None
+
+
+def test_reasoning_options_max_classic(roles_mod):
+    assert roles_mod._reasoning_options("gpt-6-luna", "max") == {
+        "reasoning": {"effort": "max"}
+    }
+
+
+def test_reasoning_options_rejects_bad_effort(roles_mod):
+    with pytest.raises(ValueError, match="reasoning effort"):
+        roles_mod._reasoning_options("gpt-6-luna", "turbo")
+
+
+def test_reasoning_options_rejects_azure_ai_effort(roles_mod):
+    # The LiteLLM (Chat Completions) path takes reasoning_effort, not
+    # reasoning — an unverified translation, so it fails loudly.
+    with pytest.raises(ValueError, match="classic Azure endpoint"):
+        roles_mod._reasoning_options("azure_ai/deepseek-v4", "max")
+
+
+def test_reasoning_options_azure_ai_without_effort_is_none(roles_mod):
+    assert roles_mod._reasoning_options("azure_ai/deepseek-v4", None) is None
+
+
+def _luna_config(monkeypatch):
+    config_mod = require_crew("config")
+    monkeypatch.setenv("CREW_MODEL_REVIEWER", "gpt-6-luna")
+    monkeypatch.setenv("CREW_MODEL_REVIEWER_EFFORT", "max")
+    return config_mod.CrewConfig.from_env(env=dict(os.environ))
+
+
+def test_reviewer_agent_carries_reasoning_options(roles_mod, clean_env, monkeypatch):
+    config = _luna_config(monkeypatch)
+    assert config.auditor_model == "gpt-6-luna"
+    assert config.auditor_effort == "max"
+    reviewer = roles_mod.build_roles(config)["reviewer"]
+    assert reviewer.default_options["reasoning"] == {"effort": "max"}
+
+
+def test_reviewer_agent_without_effort_has_no_reasoning_option(
+    roles_mod, clean_env, monkeypatch
+):
+    config_mod = require_crew("config")
+    config = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    reviewer = roles_mod.build_roles(config)["reviewer"]
+    assert "reasoning" not in reviewer.default_options
+
+
+def test_audit_uses_auditor_model_and_effort(roles_mod, clean_env, monkeypatch):
+    config = _luna_config(monkeypatch)
+    verdict = {
+        "verdict": {
+            "test_follows_goal": True,
+            "behavior_concrete": True,
+            "summary": "the test asserts its own setup",
+        },
+        "prescription": {"change": "fix the test", "owner": "test"},
+    }
+    agent = mock.Mock(run=mock.AsyncMock(return_value=json.dumps(verdict)))
+    factory = mock.Mock(return_value=agent)
+    monkeypatch.setattr(roles_mod, "Agent", factory)
+    monkeypatch.setattr(roles_mod, "make_chat_client", mock.Mock())
+    result = asyncio.run(
+        roles_mod.audit_builder_failure(
+            config, task="T", behavior="B", failing_test="F", evidence="E"
+        )
+    )
+    assert result == verdict
+    roles_mod.make_chat_client.assert_called_once_with(
+        config, "gpt-6-luna", role="failure_audit"
+    )
+    assert factory.call_args.kwargs["default_options"] == {
+        "reasoning": {"effort": "max"}
+    }

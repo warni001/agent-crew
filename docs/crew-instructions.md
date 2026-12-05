@@ -298,6 +298,11 @@ any limit does not automatically delete a resource group.
   GPT-5.4 Mini is deployed separately; there is no automatic failover.
   To use a different listed deployment, set the corresponding `CREW_MODEL_PLANNER`,
   `CREW_MODEL_BUILDER`, `CREW_MODEL_REVIEWER`, or `CREW_MODEL_MERGER` variable.
+  The audit turn takes `CREW_MODEL_AUDITOR` and otherwise follows the
+  reviewer. GPT-6 Luna (`gpt-6-luna`) is deployed for the reviewer and
+  auditor; their reasoning effort is `CREW_MODEL_REVIEWER_EFFORT` /
+  `CREW_MODEL_AUDITOR_EFFORT` (none/low/medium/high/xhigh/max, classic
+  endpoint only — the auditor's effort follows the reviewer's unless set).
   A deployment not in `crew/model_prices.json` is fetched from the
   Azure Retail Prices catalog on demand and added to the table (in
   memory, and persisted to the file best-effort), so selecting a new
