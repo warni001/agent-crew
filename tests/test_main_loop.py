@@ -430,7 +430,7 @@ def _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, notes=""
 def _run_task_recording_sign_off(ledger_mod, path, outputs, verdict="approved", **kw):
     """A mocked run_task that records a sign-off mid-run, like the
     real reviewer tool does, then returns the workflow outputs."""
-    async def _run(workflow, task, config, *, review, lessons):
+    async def _run(workflow, task, config, *, review, lessons, diagnose=None):
         try:
             _snapshot(review, ledger_mod.Ledger(path), kw.get("pr_number", 1))
         except OSError:
@@ -494,7 +494,7 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
         return mock.Mock()
 
     monkeypatch.setattr(main_mod, "build_roles", build_roles)
-    async def _run(workflow, task, config, *, review, lessons):
+    async def _run(workflow, task, config, *, review, lessons, diagnose=None):
         assert review.issue_number == 7 and review.branch == "crew/task-7"
         _snapshot(review, ledger)
         seen.append(task)
@@ -589,7 +589,7 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
 
-    async def _run(workflow, task, config, *, review, lessons):
+    async def _run(workflow, task, config, *, review, lessons, diagnose=None):
         _snapshot(review, ledger, 8)
         _record_sign_off(
             ledger_mod, path, verdict="changes_requested",
@@ -832,7 +832,7 @@ def test_rejection_requeues_original_issue(
     queued = [issue(42, "do the thing", "Original body")]
     head = "a" * 40
 
-    async def run(roles, task, config, *, review, lessons):
+    async def run(roles, task, config, *, review, lessons, diagnose=None):
         assert review.issue_number == 42
         assert "Work on branch: crew/task-42" in task
         if "Re-queue notes" in task:
@@ -1075,7 +1075,7 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     elif mismatch == "stale":
         ledger.record("review_sign_off", **fields)
 
-    async def run(roles, task, config, *, review, lessons):
+    async def run(roles, task, config, *, review, lessons, diagnose=None):
         _snapshot(review, ledger, 7)
         if mismatch != "stale":
             ledger.record("review_sign_off", **fields)
@@ -1394,8 +1394,6 @@ def test_planner_stall_diagnosis_filing(main_mod, feedback_mod, blocked_queue, m
 def test_planner_stall_diagnosis_holds_correct_rejection(
     main_mod, feedback_mod, blocked_queue, monkeypatch, source_available,
 ):
-    from inspect import getsource
-
     from test_plan_listing import _plan_response
 
     config, ledger, source, _, _, _, settings, _ = blocked_queue
@@ -1403,15 +1401,26 @@ def test_planner_stall_diagnosis_holds_correct_rejection(
     source.update(title="Edit an existing file", body="Update the README.md introduction.")
     original = source["body"]
     roles = require_crew("roles")
-    orch = require_crew("orchestration")
-    gate_source = getsource(orch._plan_read_problem)
     if not source_available:
         monkeypatch.setattr(roles, "_PLANNER_GATE_SOURCE", None)
 
     listing = "crew/orchestration.py\n"
-    planner = mock.Mock(run=mock.AsyncMock(return_value=_plan_response(
-        listing=listing, reads=("README.md",), files=["README.md"],
-    )))
+    # Under the router a gate rejection re-plans instead of
+    # stalling: the planner gets the rejection evidence and
+    # escalates with a question, so the run stalls
+    # planner_question. A Mock that returns the same invalid plan
+    # on every call would re-plan forever.
+    from agent_framework import AgentResponse, Content, Message
+    question = AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text(
+        'Files: []\n'
+        'Question: Should the run proceed without README.md in the file listing?\n'
+        'Options: proceed without it; stop\n'
+        'Recommendation: stop, because the plan cannot be verified.'
+    )])], response_id="resp-question")
+    planner = mock.Mock(run=mock.AsyncMock(side_effect=[
+        _plan_response(listing=listing, reads=("README.md",), files=["README.md"]),
+        question,
+    ]))
     monkeypatch.setattr(main_mod, "build_roles", lambda config: {"planner": planner})
     agent = mock.Mock(run=mock.AsyncMock(return_value="null"))
     factory = mock.Mock(return_value=agent)
@@ -1425,17 +1434,13 @@ def test_planner_stall_diagnosis_holds_correct_rejection(
     assert main_mod.run_one_task(config, ledger, task, 113) == 1
     [stall] = [row for row in ledger.entries()
                if row["event"] == "task_stalled" and row.get("issue_number") == 113]
-    assert stall["reason"] == "planner_unverified"
-    assert stall["evidence"] == "Planner did not find 'README.md' in the repo file listing."
-    if source_available:
-        agent.run.assert_awaited_once()
-        diagnostic = json.loads(agent.run.await_args.args[0])
-        assert diagnostic["task"] == task
-        assert diagnostic["enforcing_source"] == gate_source
-        assert diagnostic["planner_declaration"] == 'Files: ["README.md"]'
-        assert diagnostic["evidence"].startswith(stall["evidence"] + "\n\n")
-    else:
-        factory.assert_not_called()
+    # The gate rejection re-planned; the planner escalated, so the
+    # run stalls on the question, not on planner_unverified.
+    # _propose_stall_fix does not file a diagnosis for a question
+    # stall, so no diagnosis agent runs and no issue is opened.
+    assert stall["reason"] == "planner_question"
+    assert "Should the run proceed without README.md" in stall["evidence"]
+    factory.assert_not_called()
     created.assert_not_called()
     assert source["body"] == original
     assert not ledger.stall_fix_requested(113, 0)

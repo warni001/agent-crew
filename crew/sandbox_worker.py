@@ -265,9 +265,27 @@ async def serve(request_url, response_url):
                 for key in _SANDBOX_SHELL_ENV
                 if key in os.environ
             }
+            # Planner grants for this task, from the bootstrap: they
+            # extend the shell allowlist for this task only, and were
+            # validated against the denylist floor by the controller.
+            # set_grants re-applies them when the planner adds a grant
+            # mid-run (the sandbox stays open); it re-validates here
+            # too, so a bad pattern can never widen the denylist.
+            grants = bootstrap.get('grants') or []
             operations['run_shell'] = tools.build_builder_shell(
-                clean_env=True, env=shell_env,
+                clean_env=True, env=shell_env, grants=grants,
             ).as_function().func
+
+            def _set_grants(patterns):
+                for pattern in patterns:
+                    for denied in tools._SHELL_POLICY_DENYLIST:
+                        if re.search(denied, pattern):
+                            raise ValueError(f"grant pattern is forbidden by the denylist ({denied})")
+                operations['run_shell'] = tools.build_builder_shell(
+                    clean_env=True, env=shell_env, grants=patterns,
+                ).as_function().func
+                return 'grants updated'
+            operations['set_grants'] = _set_grants
             last = 'bootstrap'
             put(dict(id=last, ok=True))
             while True:

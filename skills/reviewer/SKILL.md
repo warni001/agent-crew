@@ -24,3 +24,10 @@ so approve with the residual risks noted in your sign-off notes and your
 response, and let the human see what was accepted. Do not request changes
 a second time unless the defect breaks the feature in normal use — a second
 round that only chases a thinner tail of edge cases costs more than it saves.
+
+When your findings fault the plan rather than the build (the plan
+chose the wrong files, the wrong approach, or a tool it should not
+have used), write a line starting `Plan fault:` in your sign-off
+notes and in your response. The router routes a plan fault back to
+the planner for a re-plan; without the marker it treats the findings
+as a build fault and sends the builder to repair them.

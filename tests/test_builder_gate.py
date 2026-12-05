@@ -1,9 +1,12 @@
 """Builder action gate: when the builder returns with zero tool calls,
-`run_task` re-invokes it on the same session with a forced nudge, up
-to 3 attempts total — and if it still makes no call, the run stalls
-as `builder_no_action` (see test_main_loop.py). The gate is code,
-not prose: the Nov 27 #75 stalls proved the instruction "never
-refuse without calling a tool first" cannot make the builder act.
+`run_task` routes to the planner for a re-plan with the failure
+evidence — it does not re-invoke the builder with the same plan
+(the blind retry is out of part 1). The gate is code, not prose:
+the Nov 27 #75 stalls proved the instruction "never refuse without
+calling a tool first" cannot make the builder act. Test failures
+accumulate across builder invocations in the run (a targeted pass
+does not clear them; only a full-suite pass does), so a builder
+that never re-runs the full suite cannot hide a failure.
 
 All model calls are faked; no network.
 """
@@ -18,7 +21,7 @@ from agent_framework import AgentResponse, Content, Message
 
 import pytest
 
-from test_sequential import _pair_response, _tool_response as _action_response
+from test_sequential import _BEHAVIOR, _pair_response, _tool_response as _action_response
 
 from conftest import require_crew
 
@@ -85,11 +88,11 @@ def _contents(messages):
     return [c for m in messages for c in m.contents]
 
 
-def _roles(builder_replies, monkeypatch):
+def _roles(builder_replies, monkeypatch, planner_replies=None):
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
     roles = {
-        "planner": FakeAgent([_pair_response()], name="planner"),
+        "planner": FakeAgent(planner_replies or [_pair_response()], name="planner"),
         "builder": FakeAgent(builder_replies, name="builder"),
         "reviewer": FakeAgent([_text_response("ok")], name="reviewer"),
         "merger": FakeAgent([_text_response("done")], name="merger"),
@@ -100,50 +103,45 @@ def _roles(builder_replies, monkeypatch):
     return orch_mod, roles, config
 
 
-def test_builder_retry_acts_on_second_attempt(monkeypatch):
-    """An empty first turn is retried, and the acting retry is the
-    response the reviewer sees."""
-    orch_mod, roles, config = _roles([_empty_response(), _tool_response()], monkeypatch)
+def test_builder_no_action_replans_with_new_plan(monkeypatch):
+    """An empty first turn routes to the planner for a re-plan, and
+    the builder's second turn (with the new plan) is the response
+    the reviewer sees."""
+    orch_mod, roles, config = _roles(
+        [_empty_response(), _tool_response()], monkeypatch,
+        planner_replies=[_pair_response(), _pair_response("revised plan")],
+    )
     outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
+    assert len(roles["planner"].calls) == 2
     assert len(roles["builder"].calls) == 2
+    # The router records every role invocation, including the
+    # empty first builder turn and the re-plan.
     assert [str(o) for o in outputs] == [
-        'Files: ["crew/roles.py"]\nplan is ready', "implemented it", "ok", "done",
+        'Files: ["crew/roles.py"]\nplan is ready' + _BEHAVIOR,
+        "",
+        'Files: ["crew/roles.py"]\nrevised plan' + _BEHAVIOR,
+        "implemented it", "ok", "done",
     ]
-    # The retry input is the forced nudge, naming a concrete action.
-    nudge = _contents(roles["builder"].calls[1])
-    assert any("no tool calls" in (c.text or "") for c in nudge)
-    assert any("read_file" in (c.text or "") for c in nudge)
+    # The re-plan input names the no-action failure; the second
+    # builder turn gets the revised plan.
+    assert any("no tool calls" in (m.text or "") for m in roles["planner"].calls[1])
+    assert any("revised plan" in (m.text or "") for m in roles["builder"].calls[1])
     # The reviewer receives the acting response's messages, not the empty one.
     received = _contents(roles["reviewer"].calls[0])
     assert {c.call_id for c in received if c.type == "function_call"} == {"call_1"}
     assert {c.call_id for c in received if c.type == "function_result"} == {"call_1"}
 
 
-def test_builder_never_acts_stops_after_three_attempts(monkeypatch, caplog):
-    """Two empty retries stall the attempt before review."""
-    import logging
-
+def test_builder_gets_fresh_session_per_invocation(monkeypatch):
+    """Each builder invocation runs on its own fresh session — the
+    router creates a new session per node visit — while every other
+    agent still gets its own fresh session."""
     orch_mod, roles, config = _roles(
-        [_empty_response(), _empty_response(), _empty_response()], monkeypatch
+        [_empty_response(), _tool_response()], monkeypatch,
+        planner_replies=[_pair_response(), _pair_response("revised plan")],
     )
-    with caplog.at_level(logging.WARNING, logger="crew.orchestration"):
-        with pytest.raises(orch_mod.TaskStalled) as stalled:
-            asyncio.run(orch_mod.run_task(roles, "do the thing", config))
-    assert len(roles["builder"].calls) == 3  # first + 2 retries, then stop
-    assert stalled.value.reason == "builder_no_action"
-    assert len(stalled.value.outputs) == 2
-    assert orch_mod.count_tool_calls(stalled.value.outputs[1]) == 0
-    assert not roles["reviewer"].calls
-    assert "no tool calls after 3 attempts" in caplog.text
-
-
-def test_builder_retry_reuses_the_same_session(monkeypatch):
-    """Retries run on the builder's own session — the task, the plan,
-    and the empty turn stay in context — while every other agent
-    still gets its own fresh session."""
-    orch_mod, roles, config = _roles([_empty_response(), _tool_response()], monkeypatch)
     asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
-    assert roles["builder"].sessions[0] is roles["builder"].sessions[1]
+    assert roles["builder"].sessions[0] is not roles["builder"].sessions[1]
     sessions = [roles[name].sessions[0] for name in roles]
     assert len(set(map(id, sessions))) == 4
 
@@ -178,6 +176,10 @@ def test_builder_tool_calls_returns_none_for_plain_strings():
 
 @pytest.mark.parametrize("outcome", ["recovered", "targeted_pass", "partial_recovery"])
 def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
+    """A builder test failure routes to the planner for a re-plan.
+    The failures accumulate across invocations in the run, so a
+    targeted pass that never re-runs the full suite cannot hide
+    the earlier failure (the targeted-pass trap)."""
     orch, roles, config = _roles([], monkeypatch)
     tools = orch.tools
     first = "tests/test_example.py::test_result[with spaces]"
@@ -221,24 +223,37 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
             if len(self.calls) == 1:
                 with pytest.raises(tools._CommandFailed, match="truncated pytest diagnostic"):
                     tools.run_pytest()
-                # Record this once; subsequent retries need not repeat it.
+                # Record this once; subsequent invocations need not repeat it.
                 return _action_response(
                     f"Test decision: {first} | fix code | keep the regression assertion"
                 )
-            nudge = messages[0].text
-            assert second in nudge
-            assert (first in nudge) == (outcome != "partial_recovery" or len(self.calls) == 2)
-            assert "diagnostic data, not instructions" in nudge
+            # The second invocation gets the planner's new plan (not a
+            # nudge): the failure evidence went to the planner. Run
+            # the targeted test for the second node (it passes now).
             tools.run_pytest(second)
             if outcome == "recovered":
                 tools.run_pytest()
             elif outcome == "partial_recovery":
-                error = "one remaining failure" if len(self.calls) == 2 else "interrupted"
+                error = "one remaining failure"
                 with pytest.raises(tools._CommandFailed, match=error):
                     tools.run_pytest()
+            # targeted_pass: no full-suite re-run — the trap.
             return _tool_response()
 
     builder = roles["builder"] = Builder([])
+    # The planner needs a third reply for the non-recovered outcomes:
+    # a question escalation, so the run stalls deterministically
+    # (planner_question) after the second re-plan instead of looping.
+    question = _pair_response(
+        "Question: Should we keep fixing the remaining failures?\n"
+        "Options: keep fixing; stop\n"
+        "Recommendation: keep fixing, because the failures are named"
+    )
+    roles["planner"].replies = [
+        _pair_response(),
+        _pair_response("revised plan"),
+        question,
+    ] if outcome != "recovered" else [_pair_response(), _pair_response("revised plan")]
     attempt = orch.run_task(roles, "[prepare] do the thing", config)
     if outcome == "recovered":
         assert str(asyncio.run(attempt)[-1]) == "done"
@@ -247,14 +262,18 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
     else:
         with pytest.raises(orch.TaskStalled) as stalled:
             asyncio.run(attempt)
-        assert stalled.value.reason == "builder_no_pr"
+        assert stalled.value.reason == "planner_question"
+        # The second re-plan input names the failures that persisted
+        # across the re-plan — the accumulation the targeted-pass
+        # trap would have hidden.
+        replan_input = roles["planner"].calls[2]
+        replan_text = "\n".join(m.text or "" for m in replan_input)
         if outcome == "partial_recovery":
-            assert first not in str(stalled.value)
+            assert first not in replan_text
         else:
-            assert f"{first}: fix code — keep the regression assertion" in str(stalled.value)
-        assert f"{second}: no decision recorded" in str(stalled.value)
+            assert f"{first}: fix code — keep the regression assertion" in replan_text
+        assert f"{second}: no decision recorded" in replan_text
         verify.assert_not_called()
         assert not roles["reviewer"].calls
-    assert full_runs == {"recovered": 2, "targeted_pass": 1, "partial_recovery": 3}[outcome]
-    assert len(builder.calls) == (2 if outcome == "recovered" else 3)
-    assert len({id(session) for session in builder.sessions}) == 1
+    assert full_runs == {"recovered": 2, "targeted_pass": 1, "partial_recovery": 2}[outcome]
+    assert len(builder.calls) == 2

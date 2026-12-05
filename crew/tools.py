@@ -134,11 +134,78 @@ _SHELL_POLICY_ALLOWLIST = (
 # #199 — edits go through the edit tool instead), and `pip install`
 # never uses a custom package index (Dec 5 audit: installing from an
 # attacker-controlled index is the supply-chain vector; the default
-# PyPI index is the only source).
+# PyPI index is the only source). The denylist is also the hard floor
+# for planner grants (thin routing, part 1): no grant can ever widen
+# it — env/printenv and credential files are denied here, so a grant
+# naming them is refused rather than applied.
 _SHELL_POLICY_DENYLIST = (
     r"\bgit\s+apply\b",
     r"--(extra-)?index-url\b",
+    r"^env\b",
+    r"^printenv\b",
+    r"\.ssh/|id_ed25519|id_rsa|\.pem\b|\.env\b",
 )
+
+
+# Planner grants (thin routing, part 1): named capabilities a plan may
+# declare for one task. Each maps to the allowlist regexes it adds for
+# that task only. Grants extend the default allowlist; they never
+# widen the denylist — validate_grants refuses any grant whose
+# patterns match a denylist entry. pip_install / pip_install_direct_url
+# / curl_get are already in the default allowlist (post-#273); for
+# them the grant is a visible, auditable declaration that the task
+# needs the capability. npm_install / node are blocked by default, so
+# a grant is what makes them available for one task. New capabilities
+# are added here by PR, like the code sets in part 2.
+GRANT_CAPABILITIES = {
+    "pip_install": (r"^python -m pip install\b",),
+    "pip_install_direct_url": (r"^python -m pip install\s+\S+://\S+",),
+    "curl_get": (
+        r"^curl(?: -[fSsL]+| --fail| --silent| --show-error| --location| --max-time [0-9]+)* (?:\"https://[^\"]+\"|https://\S+)$",
+    ),
+    "npm_install": (r"^npm (install|ci)\b",),
+    "node": (r"^node\b",),
+}
+
+
+def validate_grants(names):
+    """Validate planner grant names against the capability set and the denylist floor.
+
+    Returns (patterns, refused): patterns is the tuple of allowlist
+    regexes the grants add for this task; refused is None, or the
+    reason the first bad grant was refused (unknown capability, or a
+    pattern the denylist floor forbids). The denylist check runs each
+    denylist regex against the grant's own patterns, so a grant that
+    literally contains a denylisted command can never slip through.
+    """
+    patterns = []
+    for name in names:
+        if not isinstance(name, str) or name not in GRANT_CAPABILITIES:
+            return (), f"unknown grant capability {name!r}"
+        for pattern in GRANT_CAPABILITIES[name]:
+            for denied in _SHELL_POLICY_DENYLIST:
+                if re.search(denied, pattern):
+                    return (), f"grant {name!r} is forbidden by the denylist ({denied})"
+            patterns.append(pattern)
+    return tuple(patterns), None
+
+
+def parse_grants(plan_text):
+    """Grant names from a plan's `Grants:` line (JSON array), or [].
+
+    Raises ValueError on a malformed Grants line — the plan gate
+    treats that as a plan problem and re-routes to the planner.
+    """
+    for line in plan_text.splitlines():
+        if line.startswith("Grants:"):
+            try:
+                names = json.loads(line.removeprefix("Grants:").strip())
+            except ValueError as exc:
+                raise ValueError(f"Grants line is not valid JSON: {exc}") from exc
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise ValueError("Grants must be a JSON array of capability names.")
+            return names
+    return []
 
 
 def _child_env() -> dict[str, str]:
@@ -1132,7 +1199,7 @@ def _shell_operator_decision(request: ShellRequest) -> ShellDecision | None:
     return None
 
 
-def build_builder_shell_policy() -> ShellPolicy:
+def build_builder_shell_policy(grants=()) -> ShellPolicy:
     """The builder's shell policy: git-apply deny, allowlist, operator check.
 
     Evaluation order is the framework's (denylist, allowlist, custom):
@@ -1140,10 +1207,14 @@ def build_builder_shell_policy() -> ShellPolicy:
     outside the allowlist is denied, and the custom callback refuses
     standalone shell operators. pytest is not in the allowlist (see
     _SHELL_POLICY_ALLOWLIST) — tests run only through run_pytest.
+    `grants` is the tuple of allowlist regexes the planner granted for
+    this task (validate_grants): they extend the allowlist for this
+    task only and are checked against the denylist before they get
+    here, so they can never widen it.
     """
     return ShellPolicy(
         denylist=_SHELL_POLICY_DENYLIST,
-        allowlist=_SHELL_POLICY_ALLOWLIST,
+        allowlist=_SHELL_POLICY_ALLOWLIST + tuple(grants),
         custom=_shell_operator_decision,
     )
 
@@ -1152,6 +1223,7 @@ def build_builder_shell(
     workdir: str | None = None,
     env: dict[str, str] | None = None,
     clean_env: bool = False,
+    grants=(),
 ) -> LocalShellTool:
     """The builder's shell: the framework's LocalShellTool, stateless.
 
@@ -1191,7 +1263,7 @@ def build_builder_shell(
         confine_workdir=True,
         env=env,
         clean_env=clean_env,
-        policy=build_builder_shell_policy(),
+        policy=build_builder_shell_policy(grants),
         timeout=300,
         max_stdout_bytes=_MAX_OUTPUT,
         max_stderr_bytes=_MAX_OUTPUT,
@@ -1243,6 +1315,7 @@ __all__ = [
     "read_file", "view_file", "create_file", "edit_file", "insert_file",
     "write_file", "run_pytest",
     "build_builder_shell_policy", "build_builder_shell",
+    "GRANT_CAPABILITIES", "validate_grants", "parse_grants",
     "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "task_branch_name", "ensure_task_branch",

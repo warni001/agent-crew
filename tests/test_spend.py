@@ -341,12 +341,17 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     later = Mock()
     roles = {"planner": Agent(client, name="planner", tools=[read_example]), "builder": later}
     monkeypatch.setattr(main, "build_roles", lambda cfg: roles)
+    # A cap stall settles via report_stalled; keep it off the network.
+    monkeypatch.setattr(main, "report_stalled", Mock(return_value="https://example/2"))
     config = main.CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
 
     assert main.run_one_task(config, ledger, "costly task") == 1
     started, failed, checkpoint = ledger.entries()
-    assert failed["event"] == "task_failed"
-    assert failed["reason"] == "task_cost_limit"
+    # The router turns a cost-limit hit into a cap stall (not a
+    # failure): it names the cap, the node, and the routing trace.
+    assert failed["event"] == "task_stalled"
+    assert failed["reason"] == "task_cap_exceeded"
+    assert "task_cost_limit" in failed["evidence"]
     assert len(calls) == 2
     assert tool_calls == [1]  # the crossing response's tool never runs
     later.create_session.assert_not_called()
@@ -355,7 +360,7 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     assert checkpoint["usd"] == pytest.approx(total)
     spend_mod.check_task_cost()  # no failed attempt state leaked
 
-    async def next_workflow(roles, task, config, *, review, lessons):
+    async def next_workflow(roles, task, config, *, review, lessons, diagnose=None):
         spend_mod.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
         spend_mod.check_task_cost()
         _approve_attempt(review, ledger, monkeypatch)
@@ -392,7 +397,7 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     assert ledger.entries()[-1]["event"] == "spend"
     assert spend_mod.remaining_task_seconds() is None
 
-    async def next_workflow(*args, review, lessons):
+    async def next_workflow(*args, review, lessons, diagnose=None):
         assert spend_mod.remaining_task_seconds() > 0
         _approve_attempt(review, ledger, monkeypatch)
         return ["done"]
