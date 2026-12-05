@@ -168,6 +168,87 @@ def test_tool_blocked_replans_with_grant(monkeypatch, tmp_path):
                for t in review.transitions)
 
 
+def _denied_response(name, arguments, result, call_id="call-1"):
+    """A builder response whose one tool call was denied by the shell policy (#298)."""
+    call = Mock()
+    call.type = "function_call"
+    call.call_id = call_id
+    call.name = name
+    call.arguments = arguments
+    denied = Mock()
+    denied.type = "function_result"
+    denied.call_id = call_id
+    denied.result = result
+    response = _tool_response("builder was blocked")
+    response.messages[0].contents = [call, denied]
+    return response
+
+
+def test_tool_blocked_names_denied_shell_command():
+    """#298: a run_shell denial names the exact command in the detail."""
+    response = _denied_response(
+        "run_shell",
+        '{"command": "grep -r \'TODO\' crew"}',
+        "Command rejected by policy: command does not match allowlist",
+    )
+    name, detail = flow._tool_blocked(response)
+    assert name == "run_shell"
+    assert "denied command: grep -r 'TODO' crew" in detail
+    assert "Command rejected by policy: command does not match allowlist" in detail
+
+
+def test_tool_blocked_extracts_command_from_dict_repr_args():
+    """#298: the command is extracted when arguments arrive as a Python-literal dict."""
+    response = _denied_response(
+        "run_shell",
+        "{'command': 'node --version'}",
+        "Command rejected by policy: command does not match allowlist",
+    )
+    name, detail = flow._tool_blocked(response)
+    assert name == "run_shell"
+    assert "denied command: node --version" in detail
+
+
+def test_tool_blocked_notes_mismatch_for_non_shell_tool():
+    """#298: a shell-policy error on a non-shell tool notes the mismatch (#289 pattern).
+
+    The #289 denial was recorded against `read_file` — an RPC tool
+    that cannot produce a shell-policy error — because the builder
+    had made several tool calls in one turn. The detail must not
+    present that tool as the denied thing.
+    """
+    response = _denied_response(
+        "read_file",
+        '{"path": "crew/orchestration.py"}',
+        "Command rejected by policy: command does not match allowlist",
+    )
+    name, detail = flow._tool_blocked(response)
+    assert name == "read_file"
+    assert "mismatch" in detail
+    # The raw result rides along, so the evidence is self-contained.
+    assert "Command rejected by policy: command does not match allowlist" in detail
+
+
+def test_tool_blocked_detail_stays_bounded_and_redacted():
+    """#298: a long raw result is bounded at 4 KB and secrets-redacted."""
+    secret = "ghp_" + "x" * 36
+    long_result = "Command rejected by policy: " + secret + " " + "x" * 10_000
+    response = _denied_response(
+        "run_shell",
+        '{"command": "grep -r foo crew"}',
+        long_result,
+    )
+    _, detail = flow._tool_blocked(response)
+    assert "denied command: grep -r foo crew" in detail
+    assert "…[truncated]" in detail
+    assert secret not in detail
+    assert "<redacted>" in detail
+    # The whole detail is bounded at 4 KB (the reason is raw text
+    # from the result and can quote the denied command, so it is
+    # bounded and redacted with the rest, not just the excerpt).
+    assert len(detail.encode("utf-8")) <= 4096
+
+
 def test_denylisted_grant_stalls_grant_denied(monkeypatch, tmp_path):
     branch = "crew/task-278"
     # env is a denylisted capability name, so it is not a grant the

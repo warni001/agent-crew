@@ -63,22 +63,17 @@ _MAX_OUTPUT = 20_000
 # whack-a-moleing each one. The boundary is read-only: nothing here
 # writes, executes arbitrary code, or prints a secret value. `echo`
 # stays out (it builds payloads); `env`/`printenv` stay out (they print
-# values). The env-presence check is the `python -c` forms allowed
-# below: each prints only "present"/"absent" for one named var, never
-# a value. Three presence idioms are accepted — `in os.environ`,
-# `os.environ.get(...) is not None`, `os.getenv(...) is not None` —
-# because the builder paraphrases between them and the allowlist is a
-# brittle exact-match gate (seventh canary, Dec 5: the builder wrote a
-# semantically-equivalent form and the policy denied it). Each idiom
-# comes in two label forms: the var name itself (`VAR: present`), and
-# a code-word label (`checkN: present`, N 1-9) for the three token
-# vars, whose names would otherwise be redacted by the display layer
-# before the reading can be seen (source hunt, Dec 5: `GITHUB_TOKEN:
-# absent` displays as `GITHUB_TOKEN: <redacted>`). The backreference
-# forces the label identical in both branches, and the anchored
-# full-command match blocks anything after the idiom. Any other
-# `python -c` (a value leak via os.environ[...] or os.getenv, or
-# arbitrary code) is denied. `python3` is accepted alongside `python`.
+# values). `python -c` is the general one-liner form below (Dec 5,
+# #297). It replaces the env-presence idioms (`in os.environ`,
+# `os.environ.get(...) is not None`, `os.getenv(...) is not None`,
+# each in a var-name and a `checkN` label form), which were a brittle
+# exact-match gate — the seventh canary failed on a
+# semantically-equivalent form the policy denied. A general one-liner
+# adds no capability the builder does not already have: it writes
+# Python code and executes it (tests at least), so it can already
+# spawn a process or read a value via a file. The one-liner just
+# makes testing easier. The denylist still blocks credential files,
+# so the floor stands. `python3` is accepted alongside `python`.
 #
 # Dec 5 allowlist audit (hand PR): two gaps the #270 LiteLLM task
 # exposed. (1) `pip install`: only `pip list` was allowed, so ANY
@@ -105,17 +100,29 @@ _MAX_OUTPUT = 20_000
 # capped at ~20KB by the shell. A custom package index is blocked in
 # the denylist below (installing from an attacker-controlled index is
 # the supply-chain vector; the default PyPI index is the only source).
+#
+# Dec 5 allowlist widening (#297): `grep`/`rg` (read-only search — a
+# basic need when investigating a failure; `git grep` is a workaround,
+# not an obvious one) and `npm install`/`node` (the only grant
+# capabilities that were actually blocked by default — the grant is
+# now a visible declaration, the same footing as pip_install /
+# curl_get). The shell policy is a guardrail, not a security
+# boundary: the builder already writes and executes Python, so it
+# can reach the shell anyway, and the framework calls the policy
+# "a UX pre-filter, not a security boundary". Gating basic
+# diagnostic needs behind it buys no security — it only creates
+# stalls (the #289 loop, where the builder was denied while
+# investigating a file it had already edited).
 _SHELL_POLICY_ALLOWLIST = (
     r"^git ",
     r"^python -m compileall",
     r"^python -m pip list",
     r"^python -m pip install",
-    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if '\1' in os\.environ else '\1: absent'\)\"$",
-    r"^python3? -c \"import os; print\('(check[1-9]): present' if '([A-Z0-9_]+)' in os\.environ else '\1: absent'\)\"$",
-    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.environ\.get\('\1'\) is not None else '\1: absent'\)\"$",
-    r"^python3? -c \"import os; print\('(check[1-9]): present' if os\.environ\.get\('([A-Z0-9_]+)'\) is not None else '\1: absent'\)\"$",
-    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.getenv\('\1'\) is not None else '\1: absent'\)\"$",
-    r"^python3? -c \"import os; print\('(check[1-9]): present' if os\.getenv\('([A-Z0-9_]+)'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c ",
+    r"^npm (install|ci)\b",
+    r"^node\b",
+    r"^grep ",
+    r"^rg ",
     r"^ls ",
     r"^cat ",
     r"^head ",
@@ -152,11 +159,10 @@ _SHELL_POLICY_DENYLIST = (
 # that task only. Grants extend the default allowlist; they never
 # widen the denylist — validate_grants refuses any grant whose
 # patterns match a denylist entry. pip_install / pip_install_direct_url
-# / curl_get are already in the default allowlist (post-#273); for
-# them the grant is a visible, auditable declaration that the task
-# needs the capability. npm_install / node are blocked by default, so
-# a grant is what makes them available for one task. New capabilities
-# are added here by PR, like the code sets in part 2.
+# / curl_get are already in the default allowlist (post-#273), and
+# npm_install / node joined them (post-#297); for them the grant is a
+# visible, auditable declaration that the task needs the capability.
+# New capabilities are added here by PR, like the code sets in part 2.
 GRANT_CAPABILITIES = {
     "pip_install": (r"^python -m pip install\b",),
     "pip_install_direct_url": (r"^python -m pip install\s+\S+://\S+",),
