@@ -62,7 +62,14 @@ def _plan_response(*, listing=None, reads=(), files, list_exception=None,
         messages.append(msg)
         messages.append(result(cid, None if exc is not None else "file contents", exc))
     messages.append(Message(role="assistant", contents=[
-        Content.from_text(f"Files: {json.dumps(files)}\nplan is ready"),
+        Content.from_text(
+            f"Files: {json.dumps(files)}\nplan is ready\n"
+            "Behavior:\n"
+            "- Given the repo at main, When the crew runs the task, Then 1 PR is opened.\n"
+            "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
+            "Negative:\n"
+            "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
+        ),
     ]))
     return AgentResponse(messages=messages, response_id="resp-plan")
 

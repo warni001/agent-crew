@@ -29,6 +29,9 @@ from unittest.mock import AsyncMock, Mock
 from agent_framework import AgentResponse, Content, Message
 import pytest
 
+from crew.config import CrewConfig
+from crew.ledger import Ledger
+
 from conftest import require_crew
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
@@ -57,12 +60,24 @@ class FakeAgent:
         return self.replies.pop(0)
 
 
+_BEHAVIOR = (
+    "\nBehavior:\n"
+    "- Given the repo at main, When the crew runs the task, Then 1 PR is opened.\n"
+    "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
+    "Negative:\n"
+    "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
+)
+
+
 def _pair_response(text="plan is ready", *, result="file contents", path="crew/roles.py", exception=None):
     """A tool-using agent's response: call + result + final text.
 
     This is what a real Agent returns after its client-side function
     loop (ChatResponse.from_updates aggregates every turn): the
     function_call, its function_result, and the final text message.
+    The plan text carries a valid Behavior section, so a reply that
+    passes the read checks is a verified plan under the router's
+    BDD gate.
     """
     return AgentResponse(
         messages=[
@@ -75,7 +90,7 @@ def _pair_response(text="plan is ready", *, result="file contents", path="crew/r
             Message(role="tool", contents=[
                 Content.from_function_result(call_id="call_1", result=result, exception=exception),
             ]),
-            Message(role="assistant", contents=[Content.from_text(f'Files: ["crew/roles.py"]\n{text}')]),
+            Message(role="assistant", contents=[Content.from_text(f'Files: ["crew/roles.py"]\n{text}{_BEHAVIOR}')]),
         ],
         response_id="resp-1",
     )
@@ -137,7 +152,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     task = "[prepare] do the thing"
     outputs = asyncio.run(orch_mod.run_task(roles, task, config))
     assert [str(o) for o in outputs] == [
-        'Files: ["crew/roles.py"]\nplanner did its part',
+        'Files: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR,
         "builder did its part",
         "reviewer did its part",
         "merger did its part",
@@ -149,7 +164,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     assert planner_input[0].role == "user"
     assert _contents(planner_input)[0].text == task
     assert [c.text for c in _contents(roles["builder"].calls[0]) if c.type == "text"] == [
-        'Files: ["crew/roles.py"]\nplanner did its part'
+        'Files: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR
     ]
     assert [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"] == [
         "builder did its part",
@@ -185,7 +200,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     monkeypatch.setattr(orch_mod, "spent_usd", lambda: 0.0)
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
-    assert [str(o) for o in outputs] == ['Files: ["crew/roles.py"]\nplan is ready', "got it", "ok", "done"]
+    assert [str(o) for o in outputs] == ['Files: ["crew/roles.py"]\nplan is ready' + _BEHAVIOR, "got it", "ok", "done"]
     assert len(roles["builder"].calls) == 1
     received = _contents(roles["builder"].calls[0])
     calls = {c.call_id for c in received if c.type == "function_call"}
@@ -193,7 +208,7 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     assert calls == {"call_1"}
     assert results == {"call_1"}
     assert results <= calls  # no orphan output: the 400 condition
-    assert any(c.type == "text" and c.text.endswith("plan is ready") for c in received)
+    assert any(c.type == "text" and "plan is ready" in c.text for c in received)
 
 
 def test_next_agent_gets_only_the_previous_response(monkeypatch):
@@ -229,51 +244,82 @@ def test_roles_are_four_chained_agents_no_manager():
         assert agent.default_options.get("store") is not False, name
 
 
-@pytest.mark.parametrize("planner_reply, reason, detail", [
-    (_pair_response(result="Error: Function failed.", path="README.md"),
-     "planner_unverified", "README.md"),
+@pytest.mark.parametrize("planner_reply, detail", [
+    (_pair_response(result="Error: Function failed.", path="README.md"), "README.md"),
     (_pair_response(result=None, path="missing.py", exception=FileNotFoundError("missing file")),
-     "planner_unverified", "read_file('missing.py'): missing file"),
-    (_pair_response(path="README.md"), "planner_unverified", "crew/roles.py"),
-    (_pair_response(), "builder_no_pr", "valid PR number"),
+     "read_file('missing.py'): missing file"),
+    (_pair_response(path="README.md"), "crew/roles.py"),
 ])
-def test_gate_stalls_and_reports_without_running_later_agents(
-    monkeypatch, tmp_path, planner_reply, reason, detail,
+def test_gate_replans_unverified_plan(
+    monkeypatch, tmp_path, planner_reply, detail,
 ):
-    main = require_crew("__main__")
+    """An unverified plan re-plans instead of stalling: the router
+    routes to the planner with the gate problem, the planner's
+    second reply is a verified plan, and the builder runs once.
+    The re-plan input names the gate problem, and the trace shows
+    planner -> planner."""
+    flow = require_crew("orchestration")
     tools = require_crew("tools")
-    ledger = main.Ledger(tmp_path / "ledger.jsonl")
-    config = main.CrewConfig(ledger_path=str(ledger.path))
-    roles = {
-        "planner": FakeAgent([planner_reply]),
-        "builder": FakeAgent([_tool_response("I opened PR #123")]),
-        "reviewer": FakeAgent([]),
-        "merger": FakeAgent([]),
-    }
-    monkeypatch.setattr(main, "build_roles", Mock(return_value=roles))
-    monkeypatch.setattr(main, "ensure_task_branch", Mock(return_value="crew/task-126"))
-    monkeypatch.setattr(main, "report_stalled", stalled := Mock())
-    monkeypatch.setattr(main, "comment_on_task_issue", comment := Mock())
-    # The stall-fix proposal is not under test here; the real path
-    # is covered by test_stall_fix_handoff.
-    monkeypatch.setattr(main, "stall_fix_source", lambda *a, **k: None)
-    monkeypatch.setattr(main, "close_task_issue", Mock())
-    monkeypatch.setattr(main, "tag_task_stalled", Mock())
-    monkeypatch.setattr(flow := require_crew("orchestration"), "_capture_builder_head", AsyncMock())
-    monkeypatch.setattr(flow, "_ACTIVE", Mock(get=Mock(return_value=SimpleNamespace(head="a" * 40, check=lambda: None))))
-    monkeypatch.setattr(tools, "list_open_prs", listing := Mock(return_value='[{"title":"No number"}]'))
+    branch, head = "crew/task-126", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
 
-    assert main.run_one_task(config, ledger, "change the repo", issue_number=126) == 1
-    assert ledger.entries()[-2]["event"] == "task_stalled"
-    assert ledger.entries()[-2]["reason"] == reason
-    assert detail in stalled.call_args.args[2]
-    assert bool(roles["builder"].calls) == (reason == "builder_no_pr")
-    if reason == "builder_no_pr":
-        listing.assert_called_once_with(config.repo, head="crew/task-126")
-    else:
-        listing.assert_not_called()
-    assert not roles["reviewer"].calls and not roles["merger"].calls
-    comment.assert_not_called()
+    async def approve(**kwargs):
+        ledger.record("review_sign_off", pr_number=42, head_sha=head, verdict="approved")
+        return _text_response("approved")
+
+    planner = FakeAgent([planner_reply, _pair_response("plan is ready")])
+    builder = FakeAgent([_tool_response("pushed PR #42")])
+    roles = {
+        "planner": planner, "builder": builder,
+        "reviewer": Mock(run=approve), "merger": FakeAgent([_text_response("left open")]),
+    }
+    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] change the repo", config, review=review))
+    assert "left open" in str(outputs[-1])
+    assert len(planner.calls) == 2
+    assert len(builder.calls) == 1
+    assert any(detail in (m.text or "") for m in planner.calls[1])
+    assert any(t[0] == "planner" and t[1] == "planner" and "plan_unverified" in t[2]
+               for t in review.transitions)
+
+
+def test_builder_pr_failure_replans(monkeypatch, tmp_path):
+    """A builder PR verification failure re-plans: the first
+    _verify_builder_pr raises, the planner re-plans, and the
+    builder runs again with the new plan."""
+    flow = require_crew("orchestration")
+    tools = require_crew("tools")
+    branch, head = "crew/task-126", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+
+    async def approve(**kwargs):
+        ledger.record("review_sign_off", pr_number=42, head_sha=head, verdict="approved")
+        return _text_response("approved")
+
+    planner = FakeAgent([_pair_response("plan is ready"), _pair_response("revised plan")])
+    builder = FakeAgent([_tool_response("pushed PR #42"), _tool_response("pushed PR #42")])
+    roles = {
+        "planner": planner, "builder": builder,
+        "reviewer": Mock(run=approve), "merger": FakeAgent([_text_response("left open")]),
+    }
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[RuntimeError("no open task PR"), target]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] change the repo", config, review=review))
+    assert "left open" in str(outputs[-1])
+    assert len(planner.calls) == 2
+    assert len(builder.calls) == 2
+    assert any(t[0] == "builder" and t[1] == "planner" and "failed" in t[2]
+               for t in review.transitions)
 
 
 def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):
