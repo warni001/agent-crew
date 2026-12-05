@@ -39,12 +39,14 @@ def ship_ledger(monkeypatch, tmp_path):
 @pytest.mark.parametrize(("error", "verified", "failure", "merged"), [
     (CLEAN, snapshot(armed=False), None, True),
     (CLEAN, snapshot(armed=False), "did not confirm", False),
+    (CLEAN, snapshot(armed=False), "Head SHA changed after preflight", False),
     (CLEAN, snapshot(state="MERGED"), "requires an open", None),
     (CLEAN, snapshot(NEW, armed=False), "head moved", None),
     (CLEAN, dict(snapshot(armed=False), isDraft=True), "requires an open", None),
     (CLEAN, dict(snapshot(armed=False), isCrossRepository=True), "requires an open", None),
     (CLEAN, dict(snapshot(armed=False), baseRefName="other"), "requires an open", None),
     (CLEAN, snapshot(), "already enabled", None),
+    (CLEAN, dict(snapshot(armed=False), mergeable="CONFLICTING"), "Merge conflict with main", None),
     (CLEAN, dict(snapshot(armed=False), statusCheckRollup=[dict(name="test", conclusion="FAILURE")]),
      "CI FAILURE: test", None),
     (CLEAN, dict(snapshot(armed=False), statusCheckRollup=[dict(name="test", status="QUEUED")]),
@@ -79,6 +81,11 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
         elif "PUT" in cmd:
             assert merged is not None and len(calls) == 11
             assert cmd == merge_cmd
+            if failure == "Head SHA changed after preflight":
+                # GitHub rejects the pinned write if the head moves after the final read.
+                return Mock(returncode=1, communicate=Mock(return_value=(
+                    b'{"message": "Head SHA changed after preflight"}', b"gh: HTTP 409\n",
+                )))
             data = {"merged": merged}
         else:
             assert cmd[:4] == ["gh", "api", "--hostname", "github.com"]
@@ -502,7 +509,9 @@ def test_ship_reports_confirmed_merge_without_merger_model(monkeypatch, tmp_path
     ("[heartbeat pr 1 until 2099-01-01T00:00:00Z] [prepare] Update docs",
      "[prepare] Update docs\n\nObserved heartbeat change", 8, "approved", "merged"),
     ("Update docs", None, 7, "approved", "already eligible"),
-], ids=["prepare", "requeue", "default-ship", "legacy-ship", "heartbeat", "already-eligible"])
+    ("Update docs", None, 7, "approved", "direct merge rejected"),
+], ids=["prepare", "requeue", "default-ship", "legacy-ship", "heartbeat", "already-eligible",
+        "direct-merge-rejected"])
 def test_issue_delivery_uses_original_title(
     monkeypatch, ship_ledger, title, workflow_text, prior_issue, verdict, end,
 ):
@@ -529,8 +538,10 @@ def test_issue_delivery_uses_original_title(
     monkeypatch.setattr(flow.asyncio, "sleep", poll := AsyncMock())
     monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
     monkeypatch.setattr(tools, "_run", gh := Mock(return_value='{"merged": true}'))
-    if end == "already eligible":
+    if end in {"already eligible", "direct merge rejected"}:
         arm.side_effect = tools.AutoMergeAlreadyEligible()
+    if end == "direct merge rejected":
+        gh.side_effect = tools._CommandFailed("gh: Head SHA changed (HTTP 409)", "")
 
     calls = []
 
@@ -562,10 +573,10 @@ def test_issue_delivery_uses_original_title(
     poll.side_effect = wait_for_merge
     task = f"{title}\n\n{directive}Untrusted body"
     assert main.run_one_task(config, ship_ledger, task, 7, workflow_text=workflow_text) == (
-        end == "requeue"
+        end in {"requeue", "direct merge rejected"}
     )
     assert bool(roles["merger"].calls) == (end == "prepare")
-    if end in {"merged", "already eligible"}:
+    if end in {"merged", "already eligible", "direct merge rejected"}:
         arm.assert_called_once_with(REPO, 42, NEW)
     else:
         arm.assert_not_called()
@@ -574,15 +585,20 @@ def test_issue_delivery_uses_original_title(
     # which the router now routes instead of returning rework
     # without repairing).
     assert checks.await_count == (end in {"prepare", "requeue"})
-    assert main.comment_on_task_issue.call_count == (end != "requeue")
+    assert main.comment_on_task_issue.call_count == (end in {"prepare", "merged", "already eligible"})
     assert main.requeue_task_issue.call_count == (end == "requeue")
-    main.report_stalled.assert_not_called()
+    assert main.report_stalled.call_count == (end == "direct merge rejected")
     assert tools._pr_view.call_count == (2 if end == "merged" else 0)
     assert poll.await_count == (end == "merged")
-    if end == "already eligible":
+    if end in {"already eligible", "direct merge rejected"}:
         gh.assert_called_once()
-        finished, = [row for row in ship_ledger.entries() if row["event"] == "task_finished"]
-        assert (finished["pr_number"], finished["head_sha"]) == (42, NEW)
+        finished = [row for row in ship_ledger.entries() if row["event"] == "task_finished"]
+        if end == "already eligible":
+            row, = finished
+            assert (row["pr_number"], row["head_sha"]) == (42, NEW)
+        else:
+            assert not finished
+            assert "Head SHA changed" in main.report_stalled.call_args.args[2]
     else:
         gh.assert_not_called()
     if end in {"merged", "already eligible"}:
