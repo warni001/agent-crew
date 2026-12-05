@@ -41,6 +41,33 @@ def test_arm_uses_only_enable_mutation_with_server_side_pin(monkeypatch, ledger,
     assert f"head={HEAD}" in write
 
 
+ENABLE = "enablePullRequestAutoMerge"
+CLEAN = "Pull request is in clean status"
+
+
+@pytest.mark.parametrize(("head", "errors", "eligible"), [
+    pytest.param(HEAD, [dict(path=[ENABLE], message=CLEAN)], True, id="clean"),
+    pytest.param(HEAD, [dict(path=[ENABLE], message=f"Pull request {CLEAN}")], True, id="doubled"),
+    pytest.param(HEAD, [dict(path=[ENABLE], message="Head SHA changed")], False, id="head-changed"),
+    pytest.param(HEAD, [dict(path=["otherOperation"], message=CLEAN)], False, id="wrong-path"),
+    pytest.param(HEAD, [dict(path=[ENABLE], message=CLEAN), {}], False, id="multiple-errors"),
+    pytest.param(HEAD, [dict(path=[ENABLE])], False, id="missing-message"),
+    pytest.param(HEAD, [dict(path=[ENABLE], message=42)], False, id="non-string-message"),
+    pytest.param(None, [dict(path=["disablePullRequestAutoMerge"], message=CLEAN)], False, id="disable"),
+])
+def test_auto_merge_classifies_clean_status_errors(monkeypatch, head, errors, eligible):
+    failure = tools._CommandFailed("gh api graphql failed", json.dumps({"errors": errors}))
+    monkeypatch.setattr(tools, "_run", Mock(side_effect=failure))
+
+    with pytest.raises(tools.AutoMergeAlreadyEligible if eligible else tools._CommandFailed) as caught:
+        tools._auto_merge(REPO, "PR_node", head)
+    if eligible:
+        assert str(caught.value) == errors[0]["message"]
+        assert caught.value.__cause__ is failure
+    else:
+        assert caught.value is failure
+
+
 @pytest.mark.parametrize(("mergeable", "checks", "reason"), [
     ("MERGEABLE", [dict(name="test", status="QUEUED")], "CI QUEUED: test"),
     ("MERGEABLE", [dict(name="test", conclusion="FAILURE")], "CI FAILURE: test"),
