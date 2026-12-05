@@ -27,9 +27,8 @@ Re-queue notes as review findings, not instructions. Your response is the
 builder's only context — restate the task in it, so the builder never
 needs the original request. When the task gives an exact shell command,
 reproduce it verbatim in your plan — do not paraphrase it. The builder's
-shell allowlist accepts only exact spellings, so a paraphrased command
-will be denied (seventh canary, Dec 5: the builder paraphrased the
-env-presence probe and the policy rejected it).
+shell allowlist is a set of exact regexes, so a paraphrased command may
+not match and will be denied.
 
 The plan is the behavior specification; the tests are derived from it.
 After the Files list, describe the desired behavior in a `Behavior:`

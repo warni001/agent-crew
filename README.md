@@ -3,12 +3,16 @@
 An autonomous multi-agent coding crew on Microsoft Agent Framework
 (`agent-framework` 1.26.0, pinned — never `latest`), running on Azure
 and burning the remaining Azure trial credit before it runs out
-~Dec 26, 2026 (then PAYG). No human review in the loop: agent review,
-tests, and CI are the gates. The crew's first task is to build v1 of
-itself in this repo.
+Dec 26, 2026 — when the credit goes, the work stops; PAYG keeps the
+subscription alive only and does not fund continued crew work. No human
+review in the loop: agent review, tests, and CI are the gates. The
+crew's first task is to build v1 of itself in this repo.
 
 **Status: v1 source is in this repo.** See [`crew/`](crew/) for the
-Planner → Builder → Reviewer → Merger workflow and GitHub issue loop,
+router-driven Planner → Builder → Reviewer → Merger workflow and
+GitHub issue loop (a state machine with a BDD plan gate, an audit
+turn, and loop detection — see
+[`docs/architecture.md`](docs/architecture.md)),
 [`tests/`](tests/) for offline checks, and
 [`docs/crew-instructions.md`](docs/crew-instructions.md) for operating instructions.
 
@@ -43,21 +47,24 @@ prints the deploy credential for manual copy).
 Four things need you before (or right after) the deploy:
 
 1. **Quota.** Check TPM quota in the portal (Foundry → Quotas) for
-   `gpt-5.4-mini` in westus3 (Data Zone Standard, 200K TPM),
+   `gpt-5.4-mini` in westus3 (Data Zone Standard, 200K TPM) and
    `gpt-6.2-sol` in westus3 (Global Standard, 1M TPM pool, verified
-   live Nov 27), and for `claude-sonnet-5-5` in eastus2. Quota is the likeliest deploy
+   live Nov 27). Quota is the likeliest deploy
    blocker: a model deployment fails when quota is zero. `deploy.sh`
    runs a warn-only quota pre-check; if a model has no quota, request
    it in the portal, or re-run with `deployModels=false` and add the
    models later.
-2. **Claude attestation.** The Claude deployment sends an organization
-   name, country code, and industry to Anthropic as the marketplace
-   attestation — it has to name the real organization. Set
-   `CLAUDE_ORGANIZATION_NAME` in a repo-root `.env` (never committed)
-   before deploying, or the Claude deployment is skipped with a
-   warning. Claude also needs an Enterprise or MCA-E subscription per
-   the Anthropic Commercial Terms; on any other subscription type the
-   Claude deployment is the most likely to fail.
+2. **Claude attestation — not planned, skip this.** The template
+   still declares a Claude deployment (`claude-sonnet-5-5` in
+   eastus2), but no Claude deployment exists and none is planned:
+   Claude is a third-party model that bills the card, not the credit
+   pool. With no `CLAUDE_ORGANIZATION_NAME` set, the Claude
+   deployment is skipped with a warning, and that is the intended
+   state. Do not set the attestation or request Claude quota. (If a
+   Claude deployment is ever wanted, it sends an organization name,
+   country code, and industry to Anthropic as the marketplace
+   attestation, and needs an Enterprise or MCA-E subscription per
+   the Anthropic Commercial Terms.)
 3. **GitHub token.** Create the crew's classic PAT in the GitHub
    web UI (Settings → Developer settings → Personal access tokens →
    Tokens (classic)) — there is no CLI command for this. Name it
@@ -185,20 +192,18 @@ Open questions, flagged in the template rather than guessed:
 
 ## Verification status
 
-Last checked live Dec 2, 2026 (the Nov 19 pre-push check is
-superseded — the template has deployed many times since):
-
 - `az bicep build` clean on the template. One warning remains:
   BCP037, `modelProviderData` not in the Bicep type for deployments.
   That property is required — it is how the marketplace offer gets
   auto-signed — and Microsoft's own starter kit emits the identical
   warning with the same Bicep version. The property is present in
   the compiled ARM JSON.
-- Compiled ARM JSON inspected: all 32 resources present (vault,
+- Compiled ARM JSON inspected: all 40 resources present (vault,
   Log Analytics, 2 Foundry accounts, 2 projects, 3 deployments,
-  Container Apps environment + app, 2 Jobs, 14 role assignments,
-  storage account + ledger container + ledger table, 2 diagnostic
-  settings).
+  Container Apps environment + app, 4 Jobs, 18 role assignments,
+  2 storage accounts + 2 blob containers + ledger table, 2 diagnostic
+  settings). The 4 Jobs are batch, builder sandbox, liveness, and
+  smoke; the second storage account holds the sandbox mailbox.
 - `bash -n` clean on `deploy.sh`.
 - The app runs event-driven at 0 replicas with ingress on; both
   Jobs exist; `deploy.sh` registers the repo webhook.
@@ -286,9 +291,11 @@ GHCR push never uses the crew token. The flow is:
    the app with a unique revision suffix — a push to main deploys
    automatically. The new revision cannot report ready at
    scale-to-zero (0 replicas, health None is the steady state), so
-   the smoke Job in the watch step is the proof the new image works;
-   the watch step runs once the workflow's verify step is fixed by
-   the human workflow diff. The deploy job updates the app image only — the four Jobs keep
+   the verify step only checks the revision exists, is active, and
+   runs the new image, and the smoke Job in the watch step is the
+   proof the new image works — a Succeeded smoke execution plus a
+   `smoke` ledger event means healthy, otherwise the watch rolls
+   back to the last good revision. The deploy job updates the app image only — the four Jobs keep
    the image `deploy.sh` last applied (updating them on merge needs
    the human workflow diff). Never deploy `:latest`: updating with an
    unchanged `:latest` string mints no new revision, and a `:latest`

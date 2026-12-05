@@ -35,10 +35,14 @@ without sign-off.
    checks that the diff was fetched, not how thoroughly you reviewed it.
    `record_sign_off` posts a formal review for the exact SHA returned with
    the diff, then records that SHA and verdict in the ledger.
-   `merge_pr` only arms auto-merge, and only for the current
+   `merge_pr` arms auto-merge, and only for the current
    head with a matching latest approval. A later rejection, moved head,
    missing or unreadable ledger, or legacy approval without a SHA blocks it.
-   GitHub separately enforces required reviews and CI.
+   If GitHub refuses to arm auto-merge specifically because the PR is
+   already eligible, the workflow rechecks approval, PR state, CI,
+   mergeability, and blocking bot feedback, then requests a direct merge
+   pinned to the approved head instead of stalling. GitHub separately
+   enforces required reviews and CI.
 3. **Ponytail check.** The Reviewer checks the PR against
    `ponytail.md`: first rung that works, no abstraction for later,
    one small test for non-trivial logic, shortcuts marked
@@ -95,10 +99,11 @@ all. The flow is:
    the app with a unique revision suffix — a push to main deploys
    automatically. The new revision cannot report ready at
    scale-to-zero (0 replicas, health None is the steady state), so
-   the smoke Job in the watch step is the proof the new image works;
-   the watch step runs once the workflow's verify step is fixed by
-   the human workflow diff (it currently polls for a ready revision
-   that never comes). Never deploy `:latest`: updating with an unchanged `:latest`
+   the verify step only checks the revision exists, is active, and
+   runs the new image, and the smoke Job in the watch step is the
+   proof the new image works — a Succeeded smoke execution plus a
+   `smoke` ledger event means healthy, otherwise the watch rolls
+   back to the last good revision. Never deploy `:latest`: updating with an unchanged `:latest`
    string mints no new revision, and a `:latest` pull can resolve to
    a stale cached manifest. A sha tag can only ever point at one
    digest. The image for a commit is
@@ -348,8 +353,11 @@ buckets showed no traffic. Both mapped runs ended despite throttling.
 That does not show that each logical request recovered or measure time
 spent sleeping before retries. All recorded crew usage was Sol, but the
 account counts do not prove every 429 was on Sol. Neither the available
-historical logs nor the clobbered ledger supports a per-role breakdown.
-The handover bucket cannot be assigned to either run or to the planner
+historical logs nor the ledger as it stood then supports a per-role
+breakdown for this window: per-role cost tracking (`by_role` in the
+spend snapshots) is live only for runs after the #294 deploy, and this
+export window predates it, so the Nov 29 runs have no role split. The
+handover bucket cannot be assigned to either run or to the planner
 alone, and does not establish overlap.
 
 **Diagnosis:** The evidence supports load-correlated Foundry throttling
@@ -686,7 +694,9 @@ and a new review. The reviewer does not update the task issue directly.
   (mark them `Plan fault:`); reviewer -> merger on approval. A
   stall issue is filed only when the per-task spend ($3.00) or time
   (59 min) cap is exhausted, the planner escalates a question
-  needing a human decision, or the router detects a loop. The plan gate requires a `Behavior:`
+  needing a human decision, the router detects a loop, the builder
+  exhausts its 3 invocations (`builder_failed`), or a grant names a
+  denylisted tool (`grant_denied`). The plan gate requires a `Behavior:`
   section (Given/When/Then scenarios with concrete values plus a
   negative case) — the behavior specification the tests are derived
   from — and a `Grants:` line declaring per-task tool grants, with
@@ -760,14 +770,23 @@ in the same PR.
   `crew.tools.assert_repo_allowed(repo)` raising `ValueError`.
 - `crew.tools.build_builder_shell_policy() -> ShellPolicy` — the
   builder's shell policy (framework `LocalShellTool`, stateless, one
-  per builder attempt): allowlist git/compileall/pip-list/ls/cat/pwd,
-  `git apply` denied outright, standalone shell operators refused
-  (quoting-aware, so a `|` inside a quoted regex is data), pytest
-  runs only through `run_pytest` (offline containment). The builder
-  edits files only with `view_file`/`create_file`/`edit_file`/
-  `insert_file` (exact-match, fail-loud on zero or multiple matches);
-  it reproduces the issue first and re-runs the reproduction plus the
-  relevant tests before submit.
+  per builder attempt): allowlist git, `python -m compileall`,
+  `python -m pip list`/`install`, general `python -c`, `npm install`/`ci`
+  and `node`, `grep`/`rg`, `ls`/`cat`/`head`/`tail`/`wc`,
+  `pwd`/`id`/`whoami`/`uname`/`which`, and `curl` GET-only (https-only,
+  stdout-only, small safe flag set); `git apply` denied outright, as
+  are custom package indexes, `env`/`printenv`, and credential files
+  (the denylist floor — no planner grant can widen it). Standalone
+  shell operators are refused (quoting-aware, so a `|` inside a
+  quoted regex is data), pytest runs only through `run_pytest`
+  (offline containment). The policy is a guardrail, not a security
+  boundary: the builder already writes and executes Python, so a
+  one-liner adds no capability, and the sandbox container is the
+  real boundary. The builder edits files only with
+  `view_file`/`create_file`/`edit_file`/`insert_file` (exact-match,
+  fail-loud on zero or multiple matches); it reproduces the issue
+  first and re-runs the reproduction plus the relevant tests before
+  submit.
 - `crew.clients.build_chat_client(endpoint, model, api_version=None,
   client_factory=None, litellm_api_base=None, litellm_api_key=None,
   litellm_completion_fn=None)` — factory injectable so tests stay
