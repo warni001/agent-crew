@@ -63,17 +63,32 @@ _MAX_OUTPUT = 20_000
 # whack-a-moleing each one. The boundary is read-only: nothing here
 # writes, executes arbitrary code, or prints a secret value. `echo`
 # stays out (it builds payloads); `env`/`printenv` stay out (they print
-# values). The env-presence check is the one `python -c` form allowed:
-# it prints only "present"/"absent" for one named var, never a value —
-# the backreference forces all three var names identical, and the
-# anchored full-command match blocks anything after the idiom. Any
-# other `python -c` (a value leak via os.environ[...] or os.getenv, or
-# arbitrary code) is denied.
+# values). The env-presence check is the `python -c` forms allowed
+# below: each prints only "present"/"absent" for one named var, never
+# a value. Three presence idioms are accepted — `in os.environ`,
+# `os.environ.get(...) is not None`, `os.getenv(...) is not None` —
+# because the builder paraphrases between them and the allowlist is a
+# brittle exact-match gate (seventh canary, Dec 5: the builder wrote a
+# semantically-equivalent form and the policy denied it). Each idiom
+# comes in two label forms: the var name itself (`VAR: present`), and
+# a code-word label (`checkN: present`, N 1-9) for the three token
+# vars, whose names would otherwise be redacted by the display layer
+# before the reading can be seen (source hunt, Dec 5: `GITHUB_TOKEN:
+# absent` displays as `GITHUB_TOKEN: <redacted>`). The backreference
+# forces the label identical in both branches, and the anchored
+# full-command match blocks anything after the idiom. Any other
+# `python -c` (a value leak via os.environ[...] or os.getenv, or
+# arbitrary code) is denied. `python3` is accepted alongside `python`.
 _SHELL_POLICY_ALLOWLIST = (
     r"^git ",
     r"^python -m compileall",
     r"^python -m pip list",
-    r"^python -c \"import os; print\('([A-Z0-9_]+): present' if '\1' in os\.environ else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if '\1' in os\.environ else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('(check[1-9]): present' if '([A-Z0-9_]+)' in os\.environ else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.environ\.get\('\1'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('(check[1-9]): present' if os\.environ\.get\('([A-Z0-9_]+)'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('([A-Z0-9_]+): present' if os\.getenv\('\1'\) is not None else '\1: absent'\)\"$",
+    r"^python3? -c \"import os; print\('(check[1-9]): present' if os\.getenv\('([A-Z0-9_]+)'\) is not None else '\1: absent'\)\"$",
     r"^ls ",
     r"^cat ",
     r"^head ",

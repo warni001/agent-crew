@@ -60,6 +60,17 @@ def _decide(tools_mod, command):
         "wc -l ponytail.md",
         "python -c \"import os; print('GITHUB_TOKEN: present' if 'GITHUB_TOKEN' in os.environ else 'GITHUB_TOKEN: absent')\"",
         "python -c \"import os; print('CREW_GITHUB_APP_ID: present' if 'CREW_GITHUB_APP_ID' in os.environ else 'CREW_GITHUB_APP_ID: absent')\"",
+        # Equivalent presence-only idioms (seventh canary, Dec 5): the
+        # builder paraphrases between `in`, `.get() is not None` and
+        # `os.getenv() is not None`, and the code-word label form
+        # (`checkN: present`) for the three token vars, whose names
+        # would otherwise be redacted by the display layer.
+        "python -c \"import os; print('GITHUB_TOKEN: present' if os.environ.get('GITHUB_TOKEN') is not None else 'GITHUB_TOKEN: absent')\"",
+        "python -c \"import os; print('GITHUB_TOKEN: present' if os.getenv('GITHUB_TOKEN') is not None else 'GITHUB_TOKEN: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent')\"",
+        "python -c \"import os; print('check1: present' if os.environ.get('GITHUB_TOKEN') is not None else 'check1: absent')\"",
+        "python -c \"import os; print('check1: present' if os.getenv('GITHUB_TOKEN') is not None else 'check1: absent')\"",
+        "python3 -c \"import os; print('GITHUB_TOKEN: present' if 'GITHUB_TOKEN' in os.environ else 'GITHUB_TOKEN: absent')\"",
     ],
 )
 def test_policy_allows_allowlisted_commands(tools_mod, command):
@@ -94,8 +105,12 @@ def test_policy_denies_git_apply_anywhere(tools_mod, command):
         "python -c \"import os; print(os.environ['GITHUB_TOKEN'])\"",
         "python -c \"import os; print(os.getenv('GITHUB_TOKEN'))\"",
         "python -c \"import os; print(os.environ.get('GITHUB_TOKEN'))\"",
+        "python -c \"import os; print(os.environ.get('GITHUB_TOKEN', 'x'))\"",
         "python -c \"import subprocess; subprocess.run(['id'])\"",
         "python -c \"import os; print('A: present' if 'B' in os.environ else 'C: absent')\"",
+        "python -c \"import os; print('A: present' if os.environ.get('B') is not None else 'C: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check2: absent')\"",
+        "python -c \"import os; print('check1: present' if 'GITHUB_TOKEN' in os.environ else 'check1: absent'); print('x')\"",
     ],
 )
 def test_policy_denies_outside_allowlist(tools_mod, command):
@@ -239,3 +254,24 @@ def test_inheriting_shell_sees_token_vars_when_set(
         assert asyncio.run(func.func(_probe(tools_mod, var))).strip().startswith(
             f"{var}: present"
         )
+
+
+def test_code_word_probe_returns_absent_without_redaction(
+    tools_mod, tmp_path
+):
+    # The code-word form (seventh canary, Dec 5): for the three token
+    # vars the probe prints `checkN: present/absent` instead of the var
+    # name, so the display layer's name-based redaction (which turns
+    # `GITHUB_TOKEN: absent` into `GITHUB_TOKEN: <redacted>`) cannot
+    # trigger. The reading survives intact.
+    shell = tools_mod.build_builder_shell(
+        workdir=str(tmp_path),
+        clean_env=True,
+        env={"PATH": _shell_path(), "HOME": str(tmp_path)},
+    )
+    func = shell.as_function()
+    cmd = (
+        'python -c "import os; print(\'check1: present\' '
+        "if 'GITHUB_TOKEN' in os.environ else 'check1: absent')\""
+    )
+    assert asyncio.run(func.func(cmd)).strip().startswith("check1: absent")
