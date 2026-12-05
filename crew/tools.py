@@ -28,6 +28,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -399,6 +402,25 @@ def _inside_repo(path: str) -> Path:
     if not target.is_relative_to(_repo_root()):
         raise ValueError(f"refusing path outside the repo checkout: {path!r}")
     return target
+
+
+def _refuse_protected_path(path: str) -> None:
+    """Refuse the paths the sandbox worker's execute guard refuses.
+
+    Absolute paths, any `..`, anything under `.github/workflows`,
+    and anything inside `.git`. `_inside_repo` already refuses paths
+    outside the checkout; this is the additional guard the worker
+    applies at its own layer (sandbox_worker.execute) for the file
+    mutations — create/edit/insert/delete. delete_file enforces it
+    here too, so the guard holds in both layers.
+    """
+    given = Path(path)
+    resolved = _inside_repo(path).relative_to(_repo_root())
+    if given.is_absolute() or ".." in given.parts or any(
+        p.is_relative_to(".github/workflows") or ".git" in p.parts
+        for p in (given, resolved)
+    ):
+        raise ValueError(f"refusing protected path {path!r}")
 
 
 # Cap for a single file read: ~100KB of source. Bounds a pathological
@@ -1113,6 +1135,176 @@ def insert_file(path: str, line: int, content: str) -> str:
     return f"inserted after line {line} in {path}"
 
 
+# RPC tools for common builder tasks (issue #301). Each is a small,
+# typed, single-purpose function in BUILD_FUNCTIONS; the worker builds
+# its operations dict from that tuple, so they ride the existing
+# blob-mailbox RPC with zero new processes. Each adds a schema to the
+# builder's prompt on every call — that is the cost, and why the list
+# is these six, not a bulk add. No tool here prints or returns a token.
+def search_files(pattern: str, path: str = ".", max_results: int = 50) -> str:
+    """Search the checkout for lines matching a regex, `file:line: text`.
+
+    Replaces `grep -r` / `git grep`. Read-only and deterministic.
+    `git grep --untracked` covers tracked files and new (untracked)
+    ones, and respects .gitignore, so the builder finds what it just
+    created too — the #289 gap (the builder investigating a failing
+    test could not search for where something is defined). The match
+    list is bounded at `max_results`; a truncated list says so.
+    """
+    if not pattern:
+        raise ValueError("search pattern must not be empty")
+    if max_results < 1:
+        raise ValueError(f"max_results must be at least 1, got {max_results}")
+    target = _inside_repo(path)
+    relative = target.relative_to(_repo_root())
+    pathspec = "." if relative == Path(".") else str(relative)
+    out = _run(
+        ["git", "grep", "-n", "-I", "-E", "--untracked", "-e", pattern, "--", pathspec],
+        max_output=200_000,
+        success_codes=(0, 1),
+    )
+    lines = out.splitlines()
+    if not lines:
+        return f"no matches for {pattern!r} in {pathspec}"
+    truncated = len(lines) > max_results
+    lines = lines[:max_results]
+    if truncated:
+        lines.append(f"... (truncated to {max_results} matches)")
+    return "\n".join(lines)
+
+
+def git_status() -> str:
+    """The checkout's branch, working-tree status, and recent log.
+
+    Replaces the step-1 shell calls the builder skill mandates on
+    every run (`git branch --show-current`, `git status`, `git log`
+    for work an earlier attempt left behind). Read-only and
+    deterministic — one call instead of three shell invocations.
+    """
+    branch = _run(["git", "branch", "--show-current"]) or "(detached HEAD)"
+    status = _run(["git", "status", "--short"])
+    log = _run(["git", "log", "--oneline", "-10"])
+    return (
+        f"branch: {branch}\n"
+        f"status:\n{status or '(clean)'}\n"
+        f"log:\n{log or '(no commits)'}"
+    )
+
+
+def fetch_url(url: str, max_bytes: int = 20000) -> str:
+    """GET a public https URL; the response body, bounded at max_bytes.
+
+    Replaces `curl -fsSL <https-url>` (GET only, stdout only, no auth
+    headers). The restrictions are enforced in code, not by regex:
+    https only, no credentials in the URL, no auth headers sent, and
+    a redirect that leaves https is refused. A response longer than
+    `max_bytes` is truncated and says so. The #270 need (Retail Prices
+    catalog fetch).
+    """
+    if max_bytes < 1:
+        raise ValueError(f"max_bytes must be at least 1, got {max_bytes}")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"fetch_url allows https only, got scheme {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError(f"fetch_url needs a host in {url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("fetch_url refuses credentials in the URL")
+    where = f"{parsed.hostname}{parsed.path}"
+    request = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if urllib.parse.urlparse(response.geturl()).scheme != "https":
+                raise ValueError(
+                    "fetch_url refuses a redirect away from https"
+                )
+            raw = response.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"fetch of {where} failed: HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise ValueError(f"fetch of {where} failed: {exc.reason}") from exc
+    truncated = len(raw) > max_bytes
+    text = raw[:max_bytes].decode("utf-8", errors="replace")
+    if truncated:
+        text += f"\n... (truncated to {max_bytes} bytes)"
+    return text
+
+
+# A package name is a bare name, optionally with extras or a version
+# specifier. Anything else — a URL, a local path, a flag — is refused:
+# the denylist's custom-index floor as a parameter check, not a regex.
+_BAD_PACKAGE_NAME = re.compile(r"[\s/\\;|&$`<>\"'\n\r]")
+
+
+def install_package(name: str, upgrade: bool = False) -> str:
+    """Install a package from default PyPI into the user site.
+
+    Replaces `python -m pip install --user <name>`. `--user` is baked
+    in (system site-packages is root-owned). This is about
+    auditability, not unblocking: `pip install` is already in the
+    shell allowlist, so the grant dance around `pip_install` is the
+    only thing this removes.
+    """
+    if not name or not isinstance(name, str) or not re.match(r"^[A-Za-z0-9]", name):
+        raise ValueError(f"refusing package name {name!r}: bare names only")
+    if name.startswith("-") or "://" in name or "@" in name or _BAD_PACKAGE_NAME.search(name):
+        raise ValueError(
+            f"refusing package name {name!r}: bare names only, no URL, path, or flag"
+        )
+    cmd = [sys.executable, "-m", "pip", "install", "--user"]
+    if upgrade:
+        cmd.append("--upgrade")
+    cmd.append(name)
+    return _run(cmd, timeout=300)
+
+
+def delete_file(path: str) -> str:
+    """Delete a file in the local checkout (must stay inside the repo).
+
+    Closes the gap create/edit/insert leave: the builder had no RPC
+    delete, so deletion went through `git rm` in the shell or a
+    `python -c` one-liner. The protected-path guard
+    (`_refuse_protected_path`) applies here and at the worker layer.
+    """
+    _refuse_protected_path(path)
+    target = _inside_repo(path)
+    if not target.exists():
+        raise FileNotFoundError(f"{path!r} does not exist")
+    if target.is_dir():
+        raise ValueError(
+            f"refusing to delete directory {path!r} — delete its files instead"
+        )
+    target.unlink()
+    return f"deleted {path}"
+
+
+def git_diff(ref: str | None = None, path: str | None = None, max_bytes: int = 20000) -> str:
+    """The worktree diff, optionally against a ref and/or under a path.
+
+    Replaces `git diff` when the builder checks what changed (syncing,
+    reviewing earlier-attempt work). Read-only and deterministic. The
+    output is bounded at `max_bytes` and says when it is truncated.
+    Kept separate from `git_status` rather than folded in: the status
+    call runs on every builder attempt and must stay small, while a
+    diff can be large — folding it in would bloat the every-run call.
+    """
+    if max_bytes < 1:
+        raise ValueError(f"max_bytes must be at least 1, got {max_bytes}")
+    cmd = ["git", "diff"]
+    if ref:
+        cmd.append(ref)
+    if path:
+        target = _inside_repo(path)
+        relative = target.relative_to(_repo_root())
+        cmd += ["--", "." if relative == Path(".") else str(relative)]
+    out = _run(cmd, max_output=max_bytes + 1)
+    if not out:
+        return "(no differences)"
+    if len(out) > max_bytes:
+        return out[:max_bytes] + f"\n... (truncated to {max_bytes} bytes)"
+    return out
+
+
 # The builder and its tool calls can run in separate asyncio tasks.
 # Share the set by reference, and bind it only during the builder attempt.
 _pytest_failures: ContextVar[set[str] | None] = ContextVar("pytest_failures", default=None)
@@ -1341,6 +1533,7 @@ READ_TOOLS = [tool(f) for f in (
 )]
 BUILD_FUNCTIONS = (
     read_repo_file, read_file, view_file, create_file, edit_file, insert_file,
+    search_files, git_status, fetch_url, install_package, delete_file, git_diff,
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
 )
 BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
@@ -1354,6 +1547,7 @@ MERGE_TOOLS = [tool(f) for f in (
 ALL_TOOLS = [tool(f) for f in (
     read_repo_file, open_pr, comment_on_pr,
     read_file, view_file, create_file, edit_file, insert_file, write_file,
+    search_files, git_status, fetch_url, install_package, delete_file, git_diff,
     run_pytest, record_sign_off, check_review_sign_off,
     list_branches, list_open_prs, list_repo_files, pr_checks, read_pr,
 )]
@@ -1361,6 +1555,8 @@ ALL_TOOLS = [tool(f) for f in (
 __all__ = [
     "read_repo_file", "open_pr", "comment_on_pr", "merge_pr",
     "read_file", "view_file", "create_file", "edit_file", "insert_file",
+    "search_files", "git_status", "fetch_url", "install_package",
+    "delete_file", "git_diff",
     "write_file", "run_pytest",
     "build_builder_shell_policy", "build_builder_shell",
     "GRANT_CAPABILITIES", "validate_grants", "parse_grants", "parse_grant_reasons",

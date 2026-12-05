@@ -203,13 +203,10 @@ async def execute(request, operations, branch):
             if name == 'open_pr' and (args.get('head') != branch or args.get('base', 'main') != 'main'
                                       or args.get('draft', True) is not True):
                 raise ValueError('open_pr requires a draft from the task branch to main')
-            if name in {'create_file', 'edit_file', 'insert_file'}:
-                path = Path(args['path'])
-                resolved = tools._inside_repo(args['path']).relative_to(tools._repo_root())
-                if path.is_absolute() or '..' in path.parts or any(
-                    p.is_relative_to('.github/workflows') or '.git' in p.parts for p in (path, resolved)
-                ):
-                    raise ValueError('refusing protected edit path')
+            if name in {'create_file', 'edit_file', 'insert_file', 'delete_file'}:
+                # One guard for every file mutation, in tools.py — the
+                # functions enforce it too, so it holds in both layers.
+                tools._refuse_protected_path(args['path'])
             text = operations[name](**args)
             if name == 'preserve':
                 text = json.dumps(text)

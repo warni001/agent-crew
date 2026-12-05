@@ -1,0 +1,429 @@
+"""Six RPC tools for common builder tasks (issue #301).
+
+search_files, git_status, fetch_url, install_package, delete_file,
+git_diff — each a small, typed, single-purpose function in
+BUILD_FUNCTIONS; the worker builds its operations dict from that
+tuple, so they ride the existing blob-mailbox RPC. Tests are offline:
+git repos are built in tmp_path, network and pip are stubbed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from conftest import require_crew
+
+
+@pytest.fixture
+def tools_mod():
+    return require_crew("tools")
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def _write(workdir: Path, name: str, text: str) -> Path:
+    path = workdir / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+@pytest.fixture
+def git_repo(workdir):
+    _git("init", "-b", "main")
+    _git("config", "user.name", "Offline Test")
+    _git("config", "user.email", "test@example.com")
+    _write(workdir, "a.py", 'def hello():\n    return "needle here"\n')
+    _write(workdir, "b.py", "nothing to see\n")
+    _git("add", "a.py", "b.py")
+    _git("commit", "-m", "start")
+    # Untracked files: search must find them too (git grep --untracked).
+    _write(workdir, "c.py", "needle again\nneedle twice\n")
+    _write(workdir, "u.py", "untracked needle\n")
+    return workdir
+
+
+def test_six_rpc_tools_in_build_functions(tools_mod):
+    names = [f.__name__ for f in tools_mod.BUILD_FUNCTIONS]
+    tool_names = [t.name for t in tools_mod.BUILD_TOOLS]
+    for name in (
+        "search_files", "git_status", "fetch_url",
+        "install_package", "delete_file", "git_diff",
+    ):
+        assert name in names, name
+        assert name in tool_names, name
+    assert "write_file" not in tool_names
+
+
+def test_search_files_finds_tracked_and_untracked(tools_mod, git_repo):
+    assert tools_mod.search_files("needle") == (
+        'a.py:2:    return "needle here"\n'
+        "c.py:1:needle again\n"
+        "c.py:2:needle twice\n"
+        "u.py:1:untracked needle"
+    )
+
+
+def test_search_files_bounds_results(tools_mod, git_repo):
+    assert tools_mod.search_files("needle", max_results=2) == (
+        'a.py:2:    return "needle here"\n'
+        "c.py:1:needle again\n"
+        "... (truncated to 2 matches)"
+    )
+
+
+def test_search_files_no_matches(tools_mod, git_repo):
+    assert tools_mod.search_files("zzz-no-such-string") == (
+        "no matches for 'zzz-no-such-string' in ."
+    )
+
+
+def test_search_files_scoped_to_path(tools_mod, git_repo):
+    assert tools_mod.search_files("needle", path="a.py") == (
+        'a.py:2:    return "needle here"'
+    )
+
+
+def test_search_files_rejects_outside_repo(tools_mod, git_repo):
+    with pytest.raises(ValueError, match="outside the repo"):
+        tools_mod.search_files("needle", path="../outside")
+
+
+def test_search_files_rejects_empty_pattern(tools_mod, git_repo):
+    with pytest.raises(ValueError, match="must not be empty"):
+        tools_mod.search_files("")
+
+
+def test_search_files_bad_regex_raises(tools_mod, git_repo):
+    with pytest.raises(RuntimeError, match="exit 128"):
+        tools_mod.search_files("(")
+
+
+def test_git_status_formats_branch_status_log(tools_mod, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["git", "branch"]:
+            return "crew/task-301"
+        if cmd[:2] == ["git", "status"]:
+            return " M crew/tools.py\n?? new.py"
+        if cmd[:2] == ["git", "log"]:
+            return "abc1234 first\ndef5678 second"
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    assert tools_mod.git_status() == (
+        "branch: crew/task-301\n"
+        "status:\n M crew/tools.py\n?? new.py\n"
+        "log:\nabc1234 first\ndef5678 second"
+    )
+    assert calls == [
+        ["git", "branch", "--show-current"],
+        ["git", "status", "--short"],
+        ["git", "log", "--oneline", "-10"],
+    ]
+
+
+def test_git_status_clean_and_detached(tools_mod, monkeypatch):
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["git", "branch"]:
+            return ""
+        if cmd[:2] == ["git", "status"]:
+            return ""
+        if cmd[:2] == ["git", "log"]:
+            return ""
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    assert tools_mod.git_status() == (
+        "branch: (detached HEAD)\nstatus:\n(clean)\nlog:\n(no commits)"
+    )
+
+
+def test_git_status_live_in_real_repo(tools_mod):
+    out = tools_mod.git_status()
+    branch = _git("branch", "--show-current").strip()
+    assert f"branch: {branch}" in out
+    assert "log:" in out
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, url: str):
+        self._body = body
+        self._url = url
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body[:n] if n >= 0 else self._body
+
+    def geturl(self) -> str:
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def fake_urlopen(monkeypatch):
+    seen = {}
+
+    def fake(request, timeout=None):
+        seen["request"] = request
+        seen["timeout"] = timeout
+        return seen["response"]
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    return seen
+
+
+def test_fetch_url_returns_body(tools_mod, fake_urlopen):
+    fake_urlopen["response"] = _FakeResponse(b'{"a": 1}', "https://example.com/x")
+    assert tools_mod.fetch_url("https://example.com/x") == '{"a": 1}'
+
+
+def test_fetch_url_sends_get_without_auth(tools_mod, fake_urlopen):
+    fake_urlopen["response"] = _FakeResponse(b"ok", "https://example.com/x")
+    tools_mod.fetch_url("https://example.com/x")
+    request = fake_urlopen["request"]
+    assert request.get_method() == "GET"
+    assert request.full_url == "https://example.com/x"
+    assert not request.has_header("Authorization")
+    assert fake_urlopen["timeout"] == 30
+
+
+def test_fetch_url_truncates(tools_mod, fake_urlopen):
+    fake_urlopen["response"] = _FakeResponse(b"x" * 30, "https://example.com/x")
+    assert tools_mod.fetch_url("https://example.com/x", max_bytes=10) == (
+        "x" * 10 + "\n... (truncated to 10 bytes)"
+    )
+
+
+def test_fetch_url_rejects_http(tools_mod):
+    with pytest.raises(ValueError, match="https only"):
+        tools_mod.fetch_url("http://example.com/")
+
+
+def test_fetch_url_rejects_credentials(tools_mod):
+    with pytest.raises(ValueError, match="credentials"):
+        tools_mod.fetch_url("https://user:pass@example.com/x")
+
+
+def test_fetch_url_rejects_missing_host(tools_mod):
+    with pytest.raises(ValueError, match="needs a host"):
+        tools_mod.fetch_url("https://")
+
+
+def test_fetch_url_rejects_redirect_to_http(tools_mod, fake_urlopen):
+    fake_urlopen["response"] = _FakeResponse(b"ok", "http://example.com/x")
+    with pytest.raises(ValueError, match="redirect away from https"):
+        tools_mod.fetch_url("https://example.com/x")
+
+
+def test_fetch_url_http_error(tools_mod, monkeypatch):
+    def failing(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing)
+    with pytest.raises(ValueError, match="HTTP 404"):
+        tools_mod.fetch_url("https://example.com/x")
+
+
+def test_fetch_url_network_error(tools_mod, monkeypatch):
+    def failing(request, timeout=None):
+        raise urllib.error.URLError("boom")
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing)
+    with pytest.raises(ValueError, match="boom"):
+        tools_mod.fetch_url("https://example.com/x")
+
+
+def test_install_package_command(tools_mod, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["timeout"] = kwargs.get("timeout")
+        return "installed"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    assert tools_mod.install_package("litellm") == "installed"
+    assert seen["cmd"] == [
+        sys.executable, "-m", "pip", "install", "--user", "litellm",
+    ]
+    assert seen["timeout"] == 300
+
+
+def test_install_package_upgrade_and_version(tools_mod, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return "installed"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    tools_mod.install_package("litellm==1.0.0", upgrade=True)
+    assert seen["cmd"] == [
+        sys.executable, "-m", "pip", "install", "--user", "--upgrade",
+        "litellm==1.0.0",
+    ]
+
+
+@pytest.mark.parametrize("bad", [
+    "",
+    "--index-url",
+    "--extra-index-url",
+    "https://example.com/pkg.tar.gz",
+    "git+https://github.com/x/y",
+    "foo/bar",
+    "foo@bar",
+    "foo bar",
+    "./foo",
+    "../foo",
+    "foo;rm",
+])
+def test_install_package_rejects(tools_mod, bad):
+    with pytest.raises(ValueError, match="bare names only"):
+        tools_mod.install_package(bad)
+
+
+def test_delete_file_removes_file(tools_mod, workdir):
+    _write(workdir, "victim.txt", "x")
+    assert tools_mod.delete_file("victim.txt") == "deleted victim.txt"
+    assert not (workdir / "victim.txt").exists()
+
+
+def test_delete_file_missing(tools_mod, workdir):
+    with pytest.raises(FileNotFoundError):
+        tools_mod.delete_file("nope.py")
+
+
+def test_delete_file_refuses_directory(tools_mod, workdir):
+    (workdir / "subdir").mkdir()
+    with pytest.raises(ValueError, match="refusing to delete directory"):
+        tools_mod.delete_file("subdir")
+
+
+def test_delete_file_refuses_absolute(tools_mod, workdir):
+    _write(workdir, "a.py", "x")
+    # Absolute, even inside the repo: the guard refuses absolute paths.
+    with pytest.raises(ValueError, match="refusing protected path"):
+        tools_mod.delete_file(str(workdir / "a.py"))
+
+
+def test_delete_file_refuses_dotdot(tools_mod, workdir):
+    with pytest.raises(ValueError, match="outside the repo"):
+        tools_mod.delete_file("../a.py")
+
+
+def test_delete_file_refuses_dotdot_inside(tools_mod, workdir):
+    _write(workdir, "sub/a.py", "x")
+    with pytest.raises(ValueError, match="refusing protected path"):
+        tools_mod.delete_file("sub/../a.py")
+
+
+def test_delete_file_refuses_workflow(tools_mod, workdir):
+    _write(workdir, ".github/workflows/ci.yml", "name: ci\n")
+    with pytest.raises(ValueError, match="refusing protected path"):
+        tools_mod.delete_file(".github/workflows/ci.yml")
+
+
+def test_delete_file_refuses_git(tools_mod, workdir):
+    with pytest.raises(ValueError, match="refusing protected path"):
+        tools_mod.delete_file(".git/config")
+
+
+def test_worker_refuses_protected_delete(tools_mod, workdir):
+    worker_mod = require_crew("sandbox_worker")
+    request = {
+        "operation": "delete_file",
+        "arguments": {"path": ".github/workflows/ci.yml"},
+    }
+    result = asyncio.run(
+        worker_mod.execute(
+            request, {"delete_file": tools_mod.delete_file}, "crew/task-301"
+        )
+    )
+    assert result["ok"] is False
+    assert "protected" in result["text"]
+
+
+def test_worker_allows_plain_delete(tools_mod, workdir):
+    worker_mod = require_crew("sandbox_worker")
+    _write(workdir, "victim.txt", "x")
+    request = {
+        "operation": "delete_file",
+        "arguments": {"path": "victim.txt"},
+    }
+    result = asyncio.run(
+        worker_mod.execute(
+            request, {"delete_file": tools_mod.delete_file}, "crew/task-301"
+        )
+    )
+    assert result["ok"] is True
+    assert result["text"] == "deleted victim.txt"
+    assert not (workdir / "victim.txt").exists()
+
+
+def test_git_diff_no_ref(tools_mod, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        # The real _run strips its output; the fake mirrors that.
+        return "diff --git a/x b/x\n+new line"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    assert tools_mod.git_diff() == "diff --git a/x b/x\n+new line"
+    assert seen["cmd"] == ["git", "diff"]
+
+
+def test_git_diff_with_ref_and_path(tools_mod, workdir, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return "diff output"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    (workdir / "crew").mkdir()
+    assert tools_mod.git_diff(ref="HEAD~1", path="crew") == "diff output"
+    assert seen["cmd"] == ["git", "diff", "HEAD~1", "--", "crew"]
+
+
+def test_git_diff_no_differences(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    assert tools_mod.git_diff() == "(no differences)"
+
+
+def test_git_diff_truncates(tools_mod, monkeypatch):
+    monkeypatch.setattr(
+        tools_mod, "_run", lambda cmd, **kwargs: "d" * 25
+    )
+    assert tools_mod.git_diff(max_bytes=10) == (
+        "d" * 10 + "\n... (truncated to 10 bytes)"
+    )
+
+
+def test_git_diff_rejects_outside_path(tools_mod, workdir):
+    with pytest.raises(ValueError, match="outside the repo"):
+        tools_mod.git_diff(path="../x")
