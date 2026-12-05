@@ -203,6 +203,23 @@ def test_worker_checkout_rejects_non_ghs_token(monkeypatch, tmp_path):
         _checkout_with_token(monkeypatch, tmp_path, 'abc123')
 
 
+def test_drop_token_env_vars_removes_them_from_the_worker_process(monkeypatch):
+    # The fifth canary found GITHUB_TOKEN, GH_TOKEN and
+    # REVIEWER_GITHUB_TOKEN present in the builder's shell from an
+    # unidentified source outside the crew code. clean_env hides them
+    # from the shell, but that alone would leave them in the worker
+    # process where other tools' child envs could carry them — so the
+    # worker drops them from its own environment outright.
+    for var in sandbox_worker._TOKEN_ENV_VARS:
+        monkeypatch.setenv(var, "ghs_" + "x" * 100)
+    # An unrelated var must survive the drop.
+    monkeypatch.setenv("GH_CONFIG_DIR", "/tmp/fake-gh")
+    sandbox_worker._drop_token_env_vars()
+    for var in sandbox_worker._TOKEN_ENV_VARS:
+        assert var not in os.environ
+    assert os.environ["GH_CONFIG_DIR"] == "/tmp/fake-gh"
+
+
 def _mock_github_token_mint(monkeypatch, token):
     monkeypatch.setenv('CREW_GITHUB_APP_PRIVATE_KEY', 'fake signing key')
     monkeypatch.setattr(sandbox.jwt, 'encode', Mock(return_value='fake.jwt'))

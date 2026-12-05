@@ -15,6 +15,30 @@ from . import tools
 from .sandbox import encode, read_message
 
 
+# Token env vars that must never be visible inside the builder Job.
+# The installation token reaches git/gh through the hosts.yml config
+# file, never through env vars. The fifth canary showed GITHUB_TOKEN,
+# GH_TOKEN and REVIEWER_GITHUB_TOKEN present in the builder's shell
+# (carrying the installation token) even though no crew code sets them
+# and the worker container starts with only the two mailbox URLs — the
+# source is outside the crew code and still unidentified. So the worker
+# removes them from its own environment outright (not just from the
+# shell): if they are set again later by whatever put them there, the
+# shell's clean_env is the second layer. The builder's tools do not
+# need them — gh falls back to hosts.yml, and the reviewer token is
+# never used by builder tools (record_sign_off is a reviewer tool).
+_TOKEN_ENV_VARS = (
+    "GITHUB_TOKEN", "GH_TOKEN", "REVIEWER_GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+    "GH_DEBUG", "DEBUG",
+)
+
+
+def _drop_token_env_vars() -> None:
+    for key in _TOKEN_ENV_VARS:
+        os.environ.pop(key, None)
+
+
 def checkout(root, bootstrap):
     repo, branch, commit, token = (bootstrap[k] for k in ('repo', 'branch', 'commit', 'token'))
     tools.assert_repo_allowed(repo)
@@ -95,6 +119,15 @@ async def serve(request_url, response_url):
         with tempfile.TemporaryDirectory(prefix='crew-builder-') as directory:
             branch, token = checkout(Path(directory), bootstrap)
             redactions = (token, request_url, response_url)
+            # Remove any token env vars from the worker process itself.
+            # The fifth canary found them present in the builder's shell
+            # from an unidentified source outside the crew code; hiding
+            # them from the shell alone (clean_env, below) would leave
+            # them in the worker process where other tools' child envs
+            # (via _child_env) could still carry them. Drop them here
+            # so they are gone from the process, and keep clean_env as
+            # the second layer in case something re-sets them later.
+            _drop_token_env_vars()
             operations = {func.__name__: func for func in tools.BUILD_FUNCTIONS}
             # Clean env: the builder's shell sees only the vars it needs
             # (PATH, HOME, GH_CONFIG_DIR, GH_HOST and the git/gh prompt
