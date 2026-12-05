@@ -165,6 +165,69 @@ def test_rates_for_deployments_honors_display_names(prices_mod):
     assert skipped == []
 
 
+# --- tiered rates -----------------------------------------------------
+
+LUNA_METERS = [
+    _item("6-luna ShortCo Inp Std Gl 1M Tokens", 0.10, unit="1M"),
+    _item("6-luna ShortCo Cd Inp Std Gl 1M Tokens", 0.01, unit="1M"),
+    _item("6-luna ShortCo Cd Wr Std Gl 1M Tokens", 0.125, unit="1M"),
+    _item("6-luna ShortCo Opt Std Gl 1M Tokens", 0.50, unit="1M"),
+    _item("6-luna ShortCo Inp Std DZ 1M Tokens", 0.12, unit="1M"),
+    _item("6-luna ShortCo Opt Std DZ 1M Tokens", 0.55, unit="1M"),
+    _item("6-luna ShortCo Inp Flex Gl 1M Tokens", 0.05, unit="1M"),
+    _item("6-luna LoCo Inp Std Gl 1M Tokens", 0.04, unit="1M"),
+    _item("6-luna LongCo Opt Std Gl 1M Tokens", 0.75, unit="1M"),
+]
+LUNA_RATES = {"input": 0.10, "cached_input": 0.01, "cache_write_input": 0.125, "output": 0.50}
+
+
+def test_fetch_luna_global_short_context_standard(prices_mod):
+    assert prices_mod.fetch_deployment_rates("gpt-6-luna", items=LUNA_METERS) == LUNA_RATES
+    assert prices_mod.fetch_deployment_rates("6-lun", items=LUNA_METERS) is None
+
+
+def test_tiered_rates_prefer_global_over_cheaper_data_zone(prices_mod):
+    items = LUNA_METERS + [
+        _item("6-luna ShortCo Inp Std DZ 1M Tokens", 0.08, unit="1M"),
+        _item("6-luna ShortCo Opt Std DZ 1M Tokens", 0.40, unit="1M"),
+    ]
+    assert prices_mod.rates_for_deployment(items, "gpt-6-luna") == LUNA_RATES
+
+
+def test_tiered_cache_write_falls_back_without_matching_zone(prices_mod):
+    items = [
+        _item("6-luna ShCo Inp Std Gl 1M Tokens", 0.10, unit="1M"),
+        _item("6-luna ShCo Opt Std Gl 1M Tokens", 0.50, unit="1M"),
+        _item("6-luna ShortCo Cd Wr Std DZ 1M Tokens", 0.1375, unit="1M"),
+    ]
+    assert prices_mod.rates_for_deployment(items, "gpt-6-luna") == {
+        "input": 0.10, "cached_input": 0.10, "cache_write_input": 0.10, "output": 0.50,
+    }
+
+
+@pytest.mark.parametrize("output_tier", ["ShortCo Opt Flex Gl", "LongCo Opt Std Gl", "ShortCo Opt Std DZ"])
+def test_tiered_rates_do_not_mix_tiers_or_zones(prices_mod, output_tier):
+    items = [LUNA_METERS[0], _item(f"6-luna {output_tier} 1M Tokens", 0.50, unit="1M")]
+    assert prices_mod.rates_for_deployment(items, "gpt-6-luna") is None
+
+
+@pytest.mark.parametrize(("price", "unit"), [(0.10, "1M"), (0.0001, "1K"), (0.01, "100K"), (0.00001, "100")])
+def test_dedup_compares_normalized_token_rates(prices_mod, price, unit):
+    name = "6-luna ShortCo Inp Std Gl 1M Tokens"
+    items = [_item(name, price, unit=unit), _item(name, 0.00015, unit="1K")]
+    assert prices_mod.dedup_meters(items) == {name: 0.10}
+
+
+@pytest.mark.parametrize("unit", ["1 Hour", None, "0", "0K"])
+def test_dedup_ignores_invalid_token_units(prices_mod, unit):
+    assert prices_mod.dedup_meters([_item("Model Inp Tokens", 0.1, unit=unit)]) == {}
+
+
+def test_rates_retain_small_prices(prices_mod):
+    items = [_item("Model Inp Tokens", 1e-10), _item("Model Opt Tokens", 1e-10)]
+    assert prices_mod.rates_for_deployment(items, "model")["input"] == pytest.approx(1e-7)
+
+
 # --- fetch_deployment_rates ------------------------------------------
 
 def test_fetch_deployment_rates_uses_injected_items(prices_mod):
