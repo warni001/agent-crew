@@ -430,7 +430,7 @@ def _record_sign_off(ledger_mod, path, verdict="approved", pr_number=1, notes=""
 def _run_task_recording_sign_off(ledger_mod, path, outputs, verdict="approved", **kw):
     """A mocked run_task that records a sign-off mid-run, like the
     real reviewer tool does, then returns the workflow outputs."""
-    async def _run(workflow, task, config, *, review, lessons, diagnose=None):
+    async def _run(workflow, task, config, *, review, lessons, diagnose=None, audit=None):
         try:
             _snapshot(review, ledger_mod.Ledger(path), kw.get("pr_number", 1))
         except OSError:
@@ -494,7 +494,7 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
         return mock.Mock()
 
     monkeypatch.setattr(main_mod, "build_roles", build_roles)
-    async def _run(workflow, task, config, *, review, lessons, diagnose=None):
+    async def _run(workflow, task, config, *, review, lessons, diagnose=None, audit=None):
         assert review.issue_number == 7 and review.branch == "crew/task-7"
         _snapshot(review, ledger)
         seen.append(task)
@@ -589,7 +589,7 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
 
-    async def _run(workflow, task, config, *, review, lessons, diagnose=None):
+    async def _run(workflow, task, config, *, review, lessons, diagnose=None, audit=None):
         _snapshot(review, ledger, 8)
         _record_sign_off(
             ledger_mod, path, verdict="changes_requested",
@@ -832,7 +832,7 @@ def test_rejection_requeues_original_issue(
     queued = [issue(42, "do the thing", "Original body")]
     head = "a" * 40
 
-    async def run(roles, task, config, *, review, lessons, diagnose=None):
+    async def run(roles, task, config, *, review, lessons, diagnose=None, audit=None):
         assert review.issue_number == 42
         assert "Work on branch: crew/task-42" in task
         if "Re-queue notes" in task:
@@ -1075,7 +1075,7 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     elif mismatch == "stale":
         ledger.record("review_sign_off", **fields)
 
-    async def run(roles, task, config, *, review, lessons, diagnose=None):
+    async def run(roles, task, config, *, review, lessons, diagnose=None, audit=None):
         _snapshot(review, ledger, 7)
         if mismatch != "stale":
             ledger.record("review_sign_off", **fields)

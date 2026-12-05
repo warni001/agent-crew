@@ -246,3 +246,93 @@ def test_gate_failed_listing_fails_fast():
     problem = orch_mod._plan_read_problem(response)
     assert problem is not None
     assert "list_repo_files" in problem
+
+
+def test_gate_rejections_carry_codes_and_targets():
+    """Every plan-gate rejection carries the code and target the gate
+    assigned from its own logic, so the router can sign the failure:
+    plan_no_files for an empty/missing Files list, plan_off_scope
+    for the wrong files or approach, plan_incomplete for a missing
+    or malformed required part. The target is the file or plan part
+    at fault."""
+    orch_mod = require_crew("orchestration")
+    check = orch_mod._plan_read_problem
+
+    # Empty Files list: nothing to change.
+    problem = check(_plan_response(files=[]))
+    assert problem.code == "plan_no_files" and problem.target == "Files"
+
+    # A file not in the repo listing: the wrong file.
+    problem = check(_plan_response(
+        listing="crew/roles.py\n", reads=("crew/roles.py",),
+        files=["crew/roles.py", "crew/tools.py"],
+    ))
+    assert problem.code == "plan_off_scope" and problem.target == "crew/tools.py"
+
+    # A file in the listing but never read: not verified.
+    problem = check(_plan_response(
+        listing="crew/roles.py\ncrew/tools.py\n", reads=("crew/roles.py",),
+        files=["crew/roles.py", "crew/tools.py"],
+    ))
+    assert problem.code == "plan_off_scope" and problem.target == "crew/tools.py"
+
+    # A malformed Files entry: not a path or a create object.
+    problem = check(_plan_response(listing="", files=[42]))
+    assert problem.code == "plan_incomplete" and problem.target == "Files"
+
+    # A human-only path: workflows are not the crew's to change.
+    problem = check(_plan_response(listing="", files=[{"create": ".github/workflows/new.yml"}]))
+    assert problem.code == "plan_off_scope" and problem.target == ".github/workflows/new.yml"
+
+    # A failed read: the plan is incomplete, and the target is the
+    # file that could not be read.
+    problem = check(_plan_response(
+        listing="crew/roles.py\n", reads=("crew/roles.py",),
+        files=["crew/roles.py"],
+        read_exceptions={"crew/roles.py": FileNotFoundError("no such file")},
+    ))
+    assert problem.code == "plan_incomplete" and problem.target == "crew/roles.py"
+
+
+def test_behavior_rejections_carry_plan_incomplete_and_behavior_target():
+    """A behavior description the audit cannot judge — missing,
+    too few scenarios, no negative case, or no concrete value —
+    is plan_incomplete with the target "Behavior", the plan part
+    at fault."""
+    orch_mod = require_crew("orchestration")
+    check = orch_mod._behavior_problem
+    problem = check("Files: [\"crew/roles.py\"]\nplan is ready\n")
+    assert problem is not None
+    assert problem.code == "plan_incomplete" and problem.target == "Behavior"
+    vague = (
+        "Behavior:\n"
+        "- Given the repo at main, When the crew runs the task, Then it handles failures gracefully.\n"
+        "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
+        "Negative:\n"
+        "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
+    )
+    problem = check(vague)
+    assert problem is not None
+    assert problem.code == "plan_incomplete" and problem.target == "Behavior"
+    assert "concrete value" in problem
+
+
+def test_grants_rejection_carries_plan_incomplete_and_grants_target():
+    """A malformed Grants or GrantReasons line is plan_incomplete
+    with the target "Grants" — the plan part at fault — so the
+    router can sign it and the planner re-plans."""
+    orch_mod = require_crew("orchestration")
+
+    def text_plan(text):
+        return AgentResponse(messages=[Message(role="assistant", contents=[
+            Content.from_text(text),
+        ])], response_id="resp-plan")
+
+    problem = orch_mod._plan_read_problem(
+        text_plan("Files: []\nGrants: not-json\n"), no_edit_ship=True)
+    assert problem is not None
+    assert problem.code == "plan_incomplete" and problem.target == "Grants"
+    problem = orch_mod._plan_read_problem(
+        text_plan("Files: []\nGrantReasons: not-json\n"), no_edit_ship=True)
+    assert problem is not None
+    assert problem.code == "plan_incomplete" and problem.target == "Grants"

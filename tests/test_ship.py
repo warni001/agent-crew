@@ -502,11 +502,20 @@ def test_issue_delivery_uses_original_title(
     if end == "already eligible":
         arm.side_effect = tools.AutoMergeAlreadyEligible()
 
+    calls = []
+
     async def review(**kwargs):
         # Record against the current target head: the repair moves it.
         head = tools._review_context.get().target.head
         ship_ledger.record("review_sign_off", issue_number=7, pr_number=42, verdict=verdict, head_sha=head)
-        return _text_response(f"{directive}{verdict}")
+        calls.append(1)
+        # The re-review names the repair outcome, so its finding text
+        # differs from the first review: a re-review that repeats the
+        # same finding verbatim is a loop (review_findings_unresolved,
+        # part 2), not a requeue. A real reviewer phrases the second
+        # rejection differently after seeing the repair.
+        suffix = " (still failing after repair)" if len(calls) > 1 else ""
+        return _text_response(f"{directive}{verdict}{suffix}")
 
     directive = "[ship] " if end == "prepare" else "[prepare] "
     roles = {"planner": FakeAgent([_text_response(directive + "plan")]),

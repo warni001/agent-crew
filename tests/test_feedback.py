@@ -483,3 +483,26 @@ def test_requeue_preserves_issue_after_bound_review(feedback_mod, monkeypatch, t
         f"## Re-queue notes\n\n- Verdict: CHANGES_REQUESTED\n- Reviewed at: {timestamp}\n"
         f"- PR: https://github.com/{repo}/pull/7\n- Head SHA: `{head}`\n\n{notes}\n\n{original}"
     )
+
+
+def test_stalled_payload_loop_and_builder_failed_reasons(feedback_mod):
+    """The part 2 stall reasons carry their own explanations: a loop
+    stall names the repeating pattern and says the run was going
+    around the loop instead of burning to the caps; a builder-failed
+    stall says the builder could not deliver a verified PR after
+    the maximum 3 attempts. Neither falls through to the generic
+    round/reset-cap message."""
+    loop = feedback_mod.stalled_issue_payload(
+        "Fix X", "Loop detected: the same failure repeated.",
+        reason="task_loop_detected",
+    )
+    assert "going around the loop" in loop["body"]
+    assert "not done" in loop["body"]
+    assert "round/reset cap" not in loop["body"]
+    failed = feedback_mod.stalled_issue_payload(
+        "Fix X", "Builder could not deliver a verified PR.",
+        reason="builder_failed",
+    )
+    assert "maximum 3 attempts" in failed["body"]
+    assert "not done" in failed["body"]
+    assert "round/reset cap" not in failed["body"]

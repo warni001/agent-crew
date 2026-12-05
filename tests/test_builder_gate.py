@@ -23,7 +23,7 @@ import pytest
 
 from test_sequential import _BEHAVIOR, _pair_response, _tool_response as _action_response
 
-from conftest import require_crew
+from conftest import null_audit, require_crew
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
 
@@ -111,7 +111,8 @@ def test_builder_no_action_replans_with_new_plan(monkeypatch):
         [_empty_response(), _tool_response()], monkeypatch,
         planner_replies=[_pair_response(), _pair_response("revised plan")],
     )
-    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
+    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config,
+                                            audit=null_audit))
     assert len(roles["planner"].calls) == 2
     assert len(roles["builder"].calls) == 2
     # The router records every role invocation, including the
@@ -140,7 +141,7 @@ def test_builder_gets_fresh_session_per_invocation(monkeypatch):
         [_empty_response(), _tool_response()], monkeypatch,
         planner_replies=[_pair_response(), _pair_response("revised plan")],
     )
-    asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
+    asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config, audit=null_audit))
     assert roles["builder"].sessions[0] is not roles["builder"].sessions[1]
     sessions = [roles[name].sessions[0] for name in roles]
     assert len(set(map(id, sessions))) == 4
@@ -254,11 +255,23 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
         _pair_response("revised plan"),
         question,
     ] if outcome != "recovered" else [_pair_response(), _pair_response("revised plan")]
-    attempt = orch.run_task(roles, "[prepare] do the thing", config)
+    attempt = orch.run_task(roles, "[prepare] do the thing", config, audit=null_audit)
     if outcome == "recovered":
         assert str(asyncio.run(attempt)[-1]) == "done"
         verify.assert_called_once()
         assert len(roles["reviewer"].calls) == 1
+    elif outcome == "targeted_pass":
+        # The builder never re-ran the full suite, so the failures
+        # persist identically across the retry — the same (transition,
+        # failure) pair fires a second time, and the run stalls as a
+        # loop (part 2) instead of reaching the planner's question.
+        # The loop stall carries the accumulation: the first
+        # occurrence's detail names the persistent failure and the
+        # decision recorded for it, so the trap cannot hide it.
+        with pytest.raises(orch.TaskStalled) as stalled:
+            asyncio.run(attempt)
+        assert stalled.value.reason == "task_loop_detected"
+        assert f"{first}: fix code — keep the regression assertion" in str(stalled.value)
     else:
         with pytest.raises(orch.TaskStalled) as stalled:
             asyncio.run(attempt)
@@ -268,10 +281,7 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
         # trap would have hidden.
         replan_input = roles["planner"].calls[2]
         replan_text = "\n".join(m.text or "" for m in replan_input)
-        if outcome == "partial_recovery":
-            assert first not in replan_text
-        else:
-            assert f"{first}: fix code — keep the regression assertion" in replan_text
+        assert first not in replan_text
         assert f"{second}: no decision recorded" in replan_text
         verify.assert_not_called()
         assert not roles["reviewer"].calls

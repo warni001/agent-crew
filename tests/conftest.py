@@ -167,6 +167,38 @@ def clean_env(monkeypatch):
     return monkeypatch
 
 
+async def null_audit(*args, **kwargs):
+    """A mock audit turn that returns no prescription.
+
+    The audit ran but produced nothing usable, so the router replans
+    on the failure evidence alone. Use this in tests that drive the
+    router through a builder failure WITHOUT testing the audit itself
+    (part 1 behavior). Tests of the audit turn pass a prescribing
+    audit instead (see ``prescribing_audit`` below).
+    """
+    return None
+
+
+def prescribing_audit(change: str = "fix the test", owner: str = "test"):
+    """Build a mock audit turn that returns a verdict + prescription.
+
+    Use this in tests of the reshaped builder retry (part 2): the
+    audit's prescription is what the planner folds into the amended
+    plan before the builder retries.
+    """
+    async def _audit(*args, **kwargs):
+        return {
+            "verdict": {
+                "test_follows_goal": False,
+                "behavior_concrete": True,
+                "summary": "the test asserts a mock side effect, not the goal",
+            },
+            "prescription": {"change": change, "owner": owner},
+        }
+
+    return _audit
+
+
 @pytest.fixture
 def mock_gh(monkeypatch):
     """Mock ``subprocess.Popen`` as the ``gh`` CLI: no network."""

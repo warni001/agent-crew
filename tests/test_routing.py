@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from conftest import null_audit, prescribing_audit
 from crew import orchestration as flow, tools
 from crew.config import CrewConfig
 from crew.ledger import Ledger
@@ -90,7 +91,8 @@ def test_builder_no_pr_replans_with_new_plan(monkeypatch, tmp_path):
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"), target]))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                        audit=null_audit))
     assert "left open" in str(outputs[-1])
     assert len(planner.calls) == 2
     assert len(builder.calls) == 2
@@ -115,7 +117,8 @@ def test_builder_no_action_replans(monkeypatch, tmp_path):
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                        audit=null_audit))
     assert "left open" in str(outputs[-1])
     assert len(planner.calls) == 2
     assert len(builder.calls) == 2
@@ -156,7 +159,8 @@ def test_tool_blocked_replans_with_grant(monkeypatch, tmp_path):
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                        audit=null_audit))
     assert "left open" in str(outputs[-1])
     assert len(builder.calls) == 2
     assert ("set_grants", [r"^npm (install|ci)\b"]) in granted
@@ -300,3 +304,225 @@ def test_cap_exceeded_stall_names_cap_and_node(monkeypatch, tmp_path):
     assert excinfo.value.reason == "task_cap_exceeded"
     assert "task_cost_limit" in str(excinfo.value)
     assert "Node: planner" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Part 2: loop detection, audit turn, reshaped retry, attempt bound
+# ---------------------------------------------------------------------------
+
+def test_loop_detection_stalls_on_repeated_failure(monkeypatch, tmp_path):
+    """The same (transition, failure) pair firing a second time stalls
+    as a loop instead of burning to the caps: the builder fails to
+    deliver a PR twice with the same signature, so the run stalls
+    with the pattern and transition history attached. The audit is
+    only called for the first failure — the loop check runs first,
+    so no audit call is spent on a failure already known to repeat."""
+    branch, head = "crew/task-278", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    planner = FakeAgent([_pair_response(_plan()), _pair_response(_plan("Do it differently."))])
+    builder = FakeAgent([_tool_response("pushed PR #42"), _tool_response("pushed PR #42")])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"),
+                                          flow.BuilderPRNotReady("no open task PR")]))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    audit = AsyncMock(return_value=None)
+    with pytest.raises(flow.TaskStalled) as stalled:
+        asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                  audit=audit))
+    assert stalled.value.reason == "task_loop_detected"
+    assert "Loop detected" in str(stalled.value)
+    assert "no_pr" in str(stalled.value)
+    assert "builder -> planner" in str(stalled.value)
+    assert len(builder.calls) == 2
+    # The audit ran once (the first failure); the second failure was
+    # recognised as a repeat before any audit call.
+    assert audit.await_count == 1
+
+
+def test_loop_detection_ignores_different_failures(monkeypatch, tmp_path):
+    """A run that fails a different way each time is not a loop: the
+    builder fails with no_pr, then with pr_no_changes — different
+    codes, different signatures — so the router re-plans again and
+    the third attempt succeeds."""
+    branch, head = "crew/task-278", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    planner = FakeAgent([_pair_response(_plan()),
+                         _pair_response(_plan("Do it differently.")),
+                         _pair_response(_plan("Do it a third way."))])
+    builder = FakeAgent([_tool_response("pushed PR #42"), _tool_response("pushed PR #42"),
+                         _tool_response("pushed PR #42")])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"),
+                                          flow.BuilderPRNotReady("No task commit"),
+                                          target]))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                        audit=null_audit))
+    assert "left open" in str(outputs[-1])
+    assert len(builder.calls) == 3
+    assert len(planner.calls) == 3
+
+
+def test_unclassified_failures_do_not_loop(monkeypatch, tmp_path):
+    """Two failures the router cannot classify do not stall as a
+    loop: `unclassified` never matches anything, including another
+    `unclassified`, so the router re-plans instead of killing a run
+    that could still succeed. (The plan gate is forced to emit an
+    unclassified problem here; the planner then produces a valid
+    plan on its third reply, so the run proceeds — the part 1
+    escape hatch, a question, is not needed because the plan
+    eventually verifies.)"""
+    branch = "crew/task-278"
+    problem = flow.PlanProblem("Files list could not be read", code="unclassified", target="Files")
+    planner = FakeAgent([_pair_response(_plan()), _pair_response(_plan("Do it differently.")),
+                         _pair_response(_plan("Do it a third way."))])
+    builder = FakeAgent([_tool_response("pushed PR #42")])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+    roles = _roles(planner, builder)
+    monkeypatch.setattr(flow, "_plan_read_problem",
+                        Mock(side_effect=[problem, problem, None]))
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(return_value=tools.TaskPR(branch, 42, "a" * 40)))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                        audit=null_audit))
+    assert len(planner.calls) == 3
+    assert len(builder.calls) == 1
+    assert "left open" in str(outputs[-1])
+
+
+def test_audit_message_reaches_planner_before_retry(monkeypatch, tmp_path):
+    """The reshaped retry: the builder fails, the router invokes the
+    audit turn first, the audit's verdict plus prescription reaches
+    the planner as its next input, the planner folds it into a new
+    (amended) plan, and the builder retries with the amended plan —
+    not the original."""
+    branch, head = "crew/task-278", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    planner = FakeAgent([_pair_response(_plan()), _pair_response(_plan("Do it differently."))])
+    builder = FakeAgent([_tool_response("no PR yet"), _tool_response("pushed PR #42")])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"), target]))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    audit = AsyncMock(side_effect=prescribing_audit(change="fix the test", owner="test"))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                        audit=audit))
+    assert "left open" in str(outputs[-1])
+    assert len(builder.calls) == 2
+    assert audit.await_count == 1
+    # The audit's prescription is in the planner's re-plan input, and
+    # the builder's retry carries the amended plan, not the original.
+    replan_text = "\n".join(m.text or "" for m in planner.calls[1])
+    assert "fix the test" in replan_text
+    assert "the test asserts a mock side effect" in replan_text
+    assert any("Do it differently." in (m.text or "") for m in builder.calls[1])
+    assert ("builder", "planner", "builder_not_ready: no open task PR") in review.transitions
+
+
+def test_no_audit_means_no_builder_retry(monkeypatch, tmp_path):
+    """A retry that has not been through an audit is not a retry —
+    it is a repeat, and the router does not do it. With no audit
+    function, a builder failure stalls instead of re-running the
+    builder with the same plan and no new information."""
+    branch, head = "crew/task-278", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    planner = FakeAgent([_pair_response(_plan()), _pair_response(_plan("Do it differently."))])
+    builder = FakeAgent([_tool_response("no PR yet"), _tool_response("pushed PR #42")])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"), target]))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    with pytest.raises(flow.TaskStalled) as stalled:
+        asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review))
+    assert stalled.value.reason == "builder_no_pr"
+    assert len(builder.calls) == 1
+    assert len(planner.calls) == 1
+
+
+def test_builder_attempt_bound_is_three(monkeypatch, tmp_path):
+    """The builder is invoked at most 3 times per task — first
+    attempt plus up to 2 retries, each preceded by an audit and a
+    planner re-plan. Three failures with different signatures do not
+    loop, so the bound is what stops the run: after the 3rd
+    attempt the run stalls and the builder is never called again."""
+    branch, head = "crew/task-278", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    planner = FakeAgent([_pair_response(_plan()),
+                         _pair_response(_plan("Do it differently.")),
+                         _pair_response(_plan("Do it a third way."))])
+    builder = FakeAgent([_tool_response("pushed PR #42"), _tool_response("pushed PR #42"),
+                         _blocked_response()])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"),
+                                          flow.BuilderPRNotReady("No task commit"),
+                                          target]))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    audit = AsyncMock(return_value=None)
+    with pytest.raises(flow.TaskStalled) as stalled:
+        asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                  audit=audit))
+    assert stalled.value.reason == "builder_failed"
+    assert len(builder.calls) == 3
+    assert len(planner.calls) == 3
+    # The audit ran for the first two failures; the third failure
+    # hit the attempt bound before any audit call.
+    assert audit.await_count == 2
+
+
+def test_reviewer_same_finding_on_re_review_is_a_loop(monkeypatch, tmp_path):
+    """The same finding text raised again on re-review after a repair
+    round is `review_findings_unresolved`, and the second identical
+    rejection stalls the run as a loop — the repair did not resolve
+    it, and the run is going around the loop instead of making
+    progress."""
+    branch, head = "crew/task-278", "a" * 40
+    target = tools.TaskPR(branch, 42, head)
+    planner = FakeAgent([_pair_response(_plan())])
+    builder = FakeAgent([_tool_response("pushed PR #42")])
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(branch)
+
+    async def reject_twice(**kwargs):
+        ledger.record("review_sign_off", pr_number=42, head_sha=head,
+                      verdict="changes_requested", notes="fix the test")
+        return _text_response("changes requested: fix the test")
+
+    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(flow, "_repair_pr", AsyncMock(return_value=_tool_response("repaired")))
+    roles = _roles(planner, builder, reviewer=Mock(run=reject_twice))
+    with pytest.raises(flow.TaskStalled) as stalled:
+        asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
+                                  audit=null_audit))
+    assert stalled.value.reason == "task_loop_detected"
+    assert "review_findings_unresolved" in str(stalled.value)
+    assert "reviewer -> builder" in str(stalled.value)

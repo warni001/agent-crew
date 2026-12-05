@@ -32,7 +32,7 @@ import pytest
 from crew.config import CrewConfig
 from crew.ledger import Ledger
 
-from conftest import require_crew
+from conftest import null_audit, require_crew
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
 
@@ -314,7 +314,8 @@ def test_builder_pr_failure_replans(monkeypatch, tmp_path):
                         Mock(side_effect=[RuntimeError("no open task PR"), target]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] change the repo", config, review=review))
+    outputs = asyncio.run(flow.run_task(roles, "[prepare] change the repo", config, review=review,
+                                        audit=null_audit))
     assert "left open" in str(outputs[-1])
     assert len(planner.calls) == 2
     assert len(builder.calls) == 2
