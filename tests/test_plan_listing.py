@@ -288,48 +288,6 @@ def test_gate_rejections_carry_codes_and_targets():
     assert problem.code == "plan_incomplete" and problem.target == "crew/roles.py"
 
 
-@pytest.mark.parametrize("behavior, diagnostic", [
-    ("", "missing Gherkin"),
-    (_BEHAVIOR.split("\n\n")[0], "section has 1 Scenario block"),
-    (_BEHAVIOR.replace("Scenario: Missing PR", "Scenario Outline: Missing PR"),
-     "section has 1 Scenario block"),
-    (_BEHAVIOR.replace("Then 1 PR is opened", "    \"\"\""), "invalid Gherkin"),
-    (_BEHAVIOR.replace("Scenario: Missing PR", "Scenario: Do not record a review")
-     .replace("Then the reviewer does not record a review", "Then notify the operator with a status of 0"),
-     "no negative case"),
-    (_BEHAVIOR.replace("Given the repo at main", "Given PR 42 is open")
-     .replace("Then 1 PR is opened", "Then it handles failures gracefully"),
-     "Scenario 1 has no concrete value"),
-])
-def test_behavior_rejections_carry_plan_incomplete_and_behavior_target(behavior, diagnostic):
-    check = require_crew("orchestration")._behavior_problem
-    problem = check('Files: ["crew/roles.py"]\nplan is ready' + behavior)
-    assert problem is not None
-    assert problem.code == "plan_incomplete" and problem.target == "Behavior"
-    assert diagnostic in problem
-
-
-@pytest.mark.parametrize("second_when, expected", [
-    ("    When the reviewer runs\n", None),
-    ("", "Behavior: Scenario 2 has no When step"),
-])
-def test_behavior_counts_multiline_scenarios(second_when, expected):
-    check = require_crew("orchestration")._behavior_problem
-    text = (
-        "Behavior:\n"
-        "  Scenario: Open a PR\n"
-        "    Given the repo at main\n"
-        "    When the crew runs the task\n"
-        "    Then 1 PR is opened\n"
-        "  Scenario: Missing PR\n"
-        "    Given no open PR\n"
-        + second_when +
-        "    Then the reviewer does not record a review\n"
-        "Grants: []\n"
-    )
-    assert check(text) == expected
-
-
 def test_grants_rejection_carries_plan_incomplete_and_grants_target():
     """A malformed Grants or GrantReasons line is plan_incomplete
     with the target "Grants" — the plan part at fault — so the

@@ -1,0 +1,316 @@
+import asyncio
+from dataclasses import dataclass, field
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from pytest_bdd import given, parsers, scenarios, then, when
+
+from conftest import null_audit, prescribing_audit
+from crew import orchestration as flow, tools
+from crew.config import CrewConfig
+from crew.ledger import Ledger
+from test_routing import _denied_response, _plan
+from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
+
+scenarios("features/router_transitions.feature")
+
+BRANCH = "crew/task-331"
+HEAD = tools.TaskPR(BRANCH, 42, "a" * 40)
+REPAIRED = tools.TaskPR(BRANCH, 42, "b" * 40)
+FINDING = "Fix the missing assertion"
+SUCCESS = [("planner", "builder", "plan verified"),
+           ("builder", "reviewer", "PR verified"),
+           ("reviewer", "merger", "approved")]
+
+
+def text(messages):
+    return "\n".join(message.text or "" for message in messages)
+
+
+@dataclass
+class Script:
+    plans: list = field(default_factory=lambda: [_pair_response("original plan")])
+    builds: list = field(default_factory=lambda: ["delivered"])
+    verdicts: list = field(default_factory=lambda: [("approved", "")])
+    audit: object = null_audit
+    error: flow.TaskStalled | None = None
+    planner_inputs: list = field(default_factory=list)
+    builder_inputs: list = field(default_factory=list)
+
+
+@pytest.fixture
+def script():
+    return Script()
+
+
+@given("the planner supplies a verified plan and the builder delivers a verified PR")
+def verified(script):
+    script.plans = [_pair_response("verified plan")]
+    script.builds = ["delivered"]
+
+
+@given(parsers.parse('the planner first submits a plan with "{defect}"'))
+def unverified(script, defect):
+    if defect == "missing scenarios":
+        first = _pair_response()
+        first.messages[-1].contents[0].text = 'Files: ["crew/roles.py"]'
+    elif defect == "failed read result":
+        first = _pair_response(path="README.md", result="Error: Function failed.")
+    elif defect == "read exception":
+        first = _pair_response(path="missing.py", result=None, exception=FileNotFoundError("missing file"))
+    else:
+        assert defect == "wrong file read"
+        first = _pair_response(path="README.md")
+    script.plans = [first, _pair_response("amended plan")]
+
+
+@given(parsers.parse('the builder first reports "{failure}" and then delivers a verified PR'))
+def audited(script, failure):
+    script.builds = [failure, "delivered"]
+    script.plans.append(_pair_response("amended plan: verify the delivery evidence"))
+    script.audit = prescribing_audit(change="verify the delivery evidence", owner="planner")
+    if failure == "blocked tool":
+        script.plans[-1] = _pair_response(_plan("amended plan: verify the delivery evidence",
+                                               grants=["npm_install"]))
+
+
+@given("a missing PR and no audit available")
+def no_audit(script):
+    script.builds = ["no PR"]
+    script.audit = None
+
+
+@given(parsers.parse('the builder outcomes are "{outcomes}"'))
+def build_outcomes(script, outcomes):
+    script.builds = outcomes.split(", ")
+    script.plans.extend(_pair_response(f"amended plan {i}") for i in range(2, len(script.builds) + 1))
+
+
+@given("the plan gate returns two unclassified failures and then accepts the plan")
+def unclassified(script, monkeypatch):
+    script.plans.extend([_pair_response("second plan"), _pair_response("third plan")])
+    check = flow._plan_read_problem
+    problems = iter(["Unknown problem A", "Unknown problem B"])
+
+    def plan_gate(response, **kwargs):
+        if issue := next(problems, None):
+            return flow.PlanProblem(issue, code="unclassified", target="Files")
+        return check(response, **kwargs)
+
+    monkeypatch.setattr(flow, "_plan_read_problem", plan_gate)
+
+
+@given("the reviewer requests changes and approves the repaired head")
+def changes(script):
+    script.verdicts.insert(0, ("changes_requested", FINDING))
+
+
+@given("the reviewer repeats the finding on the repaired head")
+def repeated_review(script):
+    script.verdicts = [("changes_requested", FINDING)] * 2
+
+
+@given("the reviewer finds fault with the plan rather than the build")
+def plan_fault(script):
+    script.verdicts.insert(0, ("changes_requested", "Plan fault: wrong files"))
+    script.plans.append(_pair_response("amended plan"))
+    script.builds.append("delivered")
+
+
+@given("the planner asks a question with options and a recommendation")
+def question(script):
+    script.plans = [_pair_response(_plan(question="Which approach?"))]
+
+
+@given(parsers.parse('the planner requests the denied grant "{grant}"'))
+def denied(script, grant):
+    script.plans = [_pair_response(_plan(grants=[grant]))]
+
+
+@when("the router processes the task", target_fixture="review")
+def process(script, monkeypatch, tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
+    review = flow.ReviewAttempt(BRANCH)
+    targets = iter([HEAD, REPAIRED])
+    outcome = None
+
+    class Planner(FakeAgent):
+        async def run(self, messages, *, session):
+            script.planner_inputs.append(text(messages))
+            response = await super().run(messages, session=session)
+            response.messages[-1].author_name = "planner"
+            return response
+
+    class Builder(FakeAgent):
+        async def run(self, messages, *, session):
+            nonlocal outcome
+            if messages[0].text and messages[0].text.startswith("Repair PR"):
+                outcome = "repaired"
+                response = _tool_response("repaired PR #42")
+            else:
+                script.builder_inputs.append(text(messages))
+                outcome = self.replies.pop(0)
+                if outcome == "no action":
+                    response = _text_response("no action")
+                elif outcome == "blocked tool":
+                    response = _denied_response("run_shell", '{"command": "node --version"}',
+                                                "Command rejected by policy: not allowed")
+                else:
+                    response = _tool_response(outcome)
+            response.messages[-1].author_name = "builder"
+            return response
+
+    def verify(repo, branch):
+        if outcome == "no PR":
+            raise flow.BuilderPRNotReady("no open task PR")
+        if outcome == "no commit":
+            raise flow.BuilderPRNotReady("No task commit")
+        if outcome == "verification":
+            raise RuntimeError("pushed head does not match")
+        assert outcome in ("delivered", "repaired")
+        return next(targets)
+
+    verdicts = iter(script.verdicts)
+
+    async def review_pr(messages, *, session):
+        verdict, notes = next(verdicts)
+        target = review.target
+        assert f"at head {target.head}" in text(messages)
+        ledger.record("review_sign_off", pr_number=target.number, head_sha=target.head,
+                      verdict=verdict, notes=notes)
+        response = _text_response(f"{verdict} at {target.head}")
+        response.messages[-1].author_name = "reviewer"
+        return response
+
+    monkeypatch.setattr(flow, "_verify_builder_pr", verify)
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
+    roles = dict(planner=Planner(script.plans), builder=Builder(script.builds),
+                 reviewer=Mock(run=review_pr), merger=FakeAgent([_text_response("left open")], "merger"))
+    try:
+        asyncio.run(flow.run_task(roles, "[prepare] Update docs", config, review=review, audit=script.audit))
+    except flow.TaskStalled as exc:
+        script.error = exc
+    return review
+
+
+@then("the trace shows plan verification, PR verification, and approval in order")
+def success(review, script):
+    assert script.error is None
+    assert review.transitions == SUCCESS
+    assert str(review.outputs[-1]) == "left open"
+
+
+@then(parsers.parse('the planner receives "{diagnostic}" before an amended plan reaches the builder'))
+def plan_rejected(review, script, diagnostic):
+    assert "Plan gate rejected the plan" in script.planner_inputs[1]
+    assert diagnostic in script.planner_inputs[1]
+    assert "amended plan" in script.builder_inputs[0]
+    assert review.transitions[0][:2] == ("planner", "planner")
+    assert review.transitions[1:] == SUCCESS
+
+
+@then(parsers.parse('the planner receives "{evidence}" and the audit prescription before the builder receives the amended plan'))
+def audit_handoff(review, script, evidence):
+    revised_input = script.planner_inputs[1]
+    assert evidence in revised_input
+    assert "Audit verdict: the test asserts a mock side effect" in revised_input
+    assert "Prescription (planner): verify the delivery evidence" in revised_input
+    assert "amended plan: verify the delivery evidence" in script.builder_inputs[1]
+    assert "original plan" not in script.builder_inputs[1]
+    assert "Audit verdict:" not in script.builder_inputs[1]
+    assert review.transitions[1][:2] == ("builder", "planner")
+    assert evidence in review.transitions[1][2]
+    assert review.transitions[-2:] == SUCCESS[-2:]
+    assert str(review.outputs[-1]) == "left open"
+    if "denied command" in evidence:
+        assert "npm_install" in script.builder_inputs[1]
+        assert review.grant_records[0]["tool"] == "npm_install"
+    assert [role for role, _ in flow.agent_summaries(review.outputs)][:5] == [
+        "planner", "builder", "planner", "builder", "reviewer",
+    ]
+
+
+@then(parsers.parse('the run stalls as "{reason}" with "{detail}"'))
+def stalled(script, reason, detail):
+    assert script.error is not None
+    assert script.error.reason == reason
+    assert detail in str(script.error)
+
+
+@then("the trace contains no retry")
+def no_retry(review):
+    assert review.transitions == SUCCESS[:1]
+    assert [name for name, _ in flow.agent_summaries(review.outputs)] == ["planner", "builder"]
+
+
+@then(parsers.parse('the run ends with "{result}" after {attempts:d} builder attempts'))
+def attempt_bound(review, script, result, attempts):
+    assert sum(name == "builder" for name, _ in flow.agent_summaries(review.outputs)) == attempts
+    if result == "left open":
+        assert script.error is None
+        assert str(review.outputs[-1]) == result
+        assert "no open task PR" in review.transitions[1][2]
+        assert "No task commit" in review.transitions[3][2]
+        assert review.transitions[-3:] == SUCCESS
+    else:
+        assert script.error is not None and script.error.reason == result
+        evidence = str(script.error)
+        if result == "task_loop_detected":
+            assert "Pattern:" in evidence and "no_pr" in evidence
+            assert "builder -> planner" in evidence
+            assert evidence.count("no open task PR") >= 2
+        else:
+            assert "after 3 attempt(s) (outcome: tool_blocked)" in evidence
+            assert "denied command: node --version" in evidence
+
+
+@then("both rejections appear in the trace before the PR is reviewed")
+def unclassified_trace(review):
+    assert review.transitions[:2] == [
+        ("planner", "planner", "plan_unverified: Unknown problem A"),
+        ("planner", "planner", "plan_unverified: Unknown problem B"),
+    ]
+    assert review.transitions[2:] == SUCCESS
+
+
+@then("the trace shows repair followed by approval of the new head")
+def repair(review):
+    assert review.target == REPAIRED
+    assert review.transitions == [*SUCCESS[:2], ("reviewer", "builder", "changes_requested: repair"), SUCCESS[-1]]
+    assert [output for role, output in flow.agent_summaries(review.outputs) if role == "reviewer"] == [
+        f"changes_requested at {HEAD.head}", f"approved at {REPAIRED.head}",
+    ]
+    assert str(review.outputs[-1]) == "left open"
+
+
+@then("the evidence includes the reviewer to builder transition and both findings")
+def reviewer_loop(script, review):
+    evidence = str(script.error)
+    assert "reviewer -> builder" in evidence
+    assert f"First occurrence:\n{FINDING}" in evidence
+    assert f"Second occurrence:\nReviewer raised the same finding again on re-review:\n{FINDING}" in evidence
+    assert review.transitions[-1] == ("reviewer", "builder", "changes_requested: repair")
+
+
+@then("the planner receives the review finding and the amended plan goes to the builder")
+def reviewer_replan(script, review):
+    assert "Plan fault: wrong files" in script.planner_inputs[1]
+    assert "amended plan" in script.builder_inputs[1]
+    assert review.transitions == [*SUCCESS[:2],
+                                  ("reviewer", "planner", "reviewer_plan_fault: Plan fault: wrong files"),
+                                  *SUCCESS]
+
+
+@then("the stall contains the options and recommendation before any build")
+def question_evidence(script, review):
+    assert "Options: do it; skip it" in str(script.error)
+    assert "Recommendation: do it, because it is the task" in str(script.error)
+    no_build(review)
+
+
+@then("no builder or reviewer output is recorded")
+def no_build(review):
+    assert review.transitions == []
+    assert [role for role, _ in flow.agent_summaries(review.outputs)] == ["planner"]

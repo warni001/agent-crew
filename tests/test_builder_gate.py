@@ -21,7 +21,7 @@ from agent_framework import AgentResponse, Content, Message
 
 import pytest
 
-from test_sequential import _BEHAVIOR, _pair_response, _tool_response as _action_response
+from test_sequential import _pair_response, _tool_response as _action_response
 
 from conftest import null_audit, require_crew
 
@@ -84,10 +84,6 @@ def _tool_response():
     )
 
 
-def _contents(messages):
-    return [c for m in messages for c in m.contents]
-
-
 def _roles(builder_replies, monkeypatch, planner_replies=None):
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
@@ -101,36 +97,6 @@ def _roles(builder_replies, monkeypatch, planner_replies=None):
     monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     return orch_mod, roles, config
-
-
-def test_builder_no_action_replans_with_new_plan(monkeypatch):
-    """An empty first turn routes to the planner for a re-plan, and
-    the builder's second turn (with the new plan) is the response
-    the reviewer sees."""
-    orch_mod, roles, config = _roles(
-        [_empty_response(), _tool_response()], monkeypatch,
-        planner_replies=[_pair_response(), _pair_response("revised plan")],
-    )
-    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config,
-                                            audit=null_audit))
-    assert len(roles["planner"].calls) == 2
-    assert len(roles["builder"].calls) == 2
-    # The router records every role invocation, including the
-    # empty first builder turn and the re-plan.
-    assert [str(o) for o in outputs] == [
-        'Files: ["crew/roles.py"]\nplan is ready' + _BEHAVIOR,
-        "",
-        'Files: ["crew/roles.py"]\nrevised plan' + _BEHAVIOR,
-        "implemented it", "ok", "done",
-    ]
-    # The re-plan input names the no-action failure; the second
-    # builder turn gets the revised plan.
-    assert any("no tool calls" in (m.text or "") for m in roles["planner"].calls[1])
-    assert any("revised plan" in (m.text or "") for m in roles["builder"].calls[1])
-    # The reviewer receives the acting response's messages, not the empty one.
-    received = _contents(roles["reviewer"].calls[0])
-    assert {c.call_id for c in received if c.type == "function_call"} == {"call_1"}
-    assert {c.call_id for c in received if c.type == "function_result"} == {"call_1"}
 
 
 def test_builder_gets_fresh_session_per_invocation(monkeypatch):

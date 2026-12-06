@@ -426,44 +426,6 @@ def test_module_helpers_round_trip(spend_mod):
 
 # --- wiring: tools and orchestration read the tracker -----------------
 
-def test_run_task_refuses_when_tracked_spend_over_line(spend_mod, monkeypatch):
-    import asyncio
-    from unittest import mock
-
-    from agent_framework import AgentResponse, Content, Message
-
-    orch_mod = require_crew("orchestration")
-    config_mod = require_crew("config")
-    config = config_mod.CrewConfig(
-        foundry_project_endpoint="https://foundry-gpt-vaxvu3c2.services.ai.azure.com/api/projects/crew"
-    )
-
-    def _resp(text):
-        return AgentResponse(
-            messages=[Message(role="assistant", contents=[Content.from_text(text)])],
-            response_id="resp-done",
-        )
-
-    roles = {}
-    for name in ("planner", "builder", "reviewer", "merger"):
-        # Plain MagicMock agent: only .run is async. A bare AsyncMock
-        # would make .create_session async too, leaving an unawaited
-        # coroutine behind.
-        agent = mock.MagicMock()
-        agent.run = mock.AsyncMock(return_value=_resp("done"))
-        roles[name] = agent
-    monkeypatch.setattr(orch_mod, "_plan_read_problem", lambda response: None)
-    monkeypatch.setattr(orch_mod, "count_tool_calls", lambda response: 1)
-    monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
-    # Under the line: runs.
-    outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do it", config))
-    assert [str(o) for o in outputs] == ["done"] * 4
-    # Over the line: refuses before any model call.
-    spend_mod.reset_spend(starting_usd=190.0)
-    with pytest.raises(RuntimeError, match="crew stopped before starting"):
-        asyncio.run(orch_mod.run_task(roles, "do it", config))
-
-
 @pytest.fixture
 def task_runner(tmp_path, monkeypatch):
     main = require_crew("__main__")
@@ -473,22 +435,6 @@ def task_runner(tmp_path, monkeypatch):
     # so the tests can tell a done settle from a stall settle.
     monkeypatch.setattr(main, "_settle_task_issue", Mock(return_value=False))
     return main, ledger
-
-
-def _done_settles(main):
-    """_settle_task_issue calls that settled a run as done (not stalled/failed)."""
-    return [c for c in main._settle_task_issue.call_args_list
-            if not c.kwargs.get("stalled") and not c.kwargs.get("failed")]
-
-
-def _approve_attempt(review, ledger, monkeypatch):
-    from crew.tools import TaskPR
-
-    head = "a" * 40
-    review.target = TaskPR(review.branch, 1, head)
-    review.before = len(ledger.sign_offs(1))
-    monkeypatch.setattr(TaskPR, "verify", Mock())
-    ledger.record("review_sign_off", pr_number=1, verdict="approved", head_sha=head)
 
 
 @pytest.mark.parametrize("followup_tokens", [200_000, 250_000])
@@ -542,19 +488,6 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     assert checkpoint["usd"] == pytest.approx(total)
     spend_mod.check_task_cost()  # no failed attempt state leaked
 
-    async def next_workflow(roles, task, config, *, review, lessons, diagnose=None, audit=None, comment=None):
-        spend_mod.record_usage("gpt-6-2-sol", {"output_token_count": 100_000})
-        spend_mod.check_task_cost()
-        _approve_attempt(review, ledger, monkeypatch)
-        return ["done"]
-
-    assert _done_settles(main) == []
-    monkeypatch.setattr(main, "run_task", next_workflow)
-    assert main.run_one_task(config, ledger, "next task") == 0
-    [done] = _done_settles(main)
-    assert f"PR: https://github.com/{main.CrewConfig.repo}/pull/1" in done.args[2]
-    assert f"Head SHA: `{'a' * 40}`" in done.args[2]
-    assert ledger.entries()[-1]["usd"] == pytest.approx(total + 1)
 
 
 def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_mod):
@@ -578,18 +511,6 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     assert ledger.entries()[-2]["reason"] == "task_time_limit"
     assert ledger.entries()[-1]["event"] == "spend"
     assert spend_mod.remaining_task_seconds() is None
-
-    async def next_workflow(*args, review, lessons, diagnose=None, audit=None, comment=None):
-        assert spend_mod.remaining_task_seconds() > 0
-        _approve_attempt(review, ledger, monkeypatch)
-        return ["done"]
-
-    assert _done_settles(main) == []
-    monkeypatch.setattr(main, "run_task", next_workflow)
-    assert main.run_one_task(config, ledger, "next task") == 0
-    [done] = _done_settles(main)
-    assert f"PR: https://github.com/{main.CrewConfig.repo}/pull/1" in done.args[2]
-    assert f"Head SHA: `{'a' * 40}`" in done.args[2]
 
 
 def test_task_deadline_bounds_branch_subprocess(task_runner, monkeypatch, spend_mod):

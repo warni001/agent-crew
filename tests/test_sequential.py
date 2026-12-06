@@ -29,10 +29,7 @@ from unittest.mock import AsyncMock, Mock
 from agent_framework import AgentResponse, Content, Message
 import pytest
 
-from crew.config import CrewConfig
-from crew.ledger import Ledger
-
-from conftest import null_audit, require_crew
+from conftest import require_crew
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
 
@@ -246,85 +243,6 @@ def test_roles_are_four_chained_agents_no_manager():
     assert set(roles) == {"planner", "builder", "reviewer", "merger"}
     for name, agent in roles.items():
         assert agent.default_options.get("store") is not False, name
-
-
-@pytest.mark.parametrize("planner_reply, detail", [
-    (_pair_response(result="Error: Function failed.", path="README.md"), "README.md"),
-    (_pair_response(result=None, path="missing.py", exception=FileNotFoundError("missing file")),
-     "read_file('missing.py'): missing file"),
-    (_pair_response(path="README.md"), "crew/roles.py"),
-])
-def test_gate_replans_unverified_plan(
-    monkeypatch, tmp_path, planner_reply, detail,
-):
-    """An unverified plan re-plans instead of stalling: the router
-    routes to the planner with the gate problem, the planner's
-    second reply is a verified plan, and the builder runs once.
-    The re-plan input names the gate problem, and the trace shows
-    planner -> planner."""
-    flow = require_crew("orchestration")
-    tools = require_crew("tools")
-    branch, head = "crew/task-126", "a" * 40
-    target = tools.TaskPR(branch, 42, head)
-    ledger = Ledger(tmp_path / "ledger.jsonl")
-    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
-    review = flow.ReviewAttempt(branch)
-
-    async def approve(**kwargs):
-        ledger.record("review_sign_off", pr_number=42, head_sha=head, verdict="approved")
-        return _text_response("approved")
-
-    planner = FakeAgent([planner_reply, _pair_response("plan is ready")])
-    builder = FakeAgent([_tool_response("pushed PR #42")])
-    roles = {
-        "planner": planner, "builder": builder,
-        "reviewer": Mock(run=approve), "merger": FakeAgent([_text_response("left open")]),
-    }
-    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
-    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
-    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] change the repo", config, review=review))
-    assert "left open" in str(outputs[-1])
-    assert len(planner.calls) == 2
-    assert len(builder.calls) == 1
-    assert any(detail in (m.text or "") for m in planner.calls[1])
-    assert any(t[0] == "planner" and t[1] == "planner" and "plan_unverified" in t[2]
-               for t in review.transitions)
-
-
-def test_builder_pr_failure_replans(monkeypatch, tmp_path):
-    """A builder PR verification failure re-plans: the first
-    _verify_builder_pr raises, the planner re-plans, and the
-    builder runs again with the new plan."""
-    flow = require_crew("orchestration")
-    tools = require_crew("tools")
-    branch, head = "crew/task-126", "a" * 40
-    target = tools.TaskPR(branch, 42, head)
-    ledger = Ledger(tmp_path / "ledger.jsonl")
-    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
-    review = flow.ReviewAttempt(branch)
-
-    async def approve(**kwargs):
-        ledger.record("review_sign_off", pr_number=42, head_sha=head, verdict="approved")
-        return _text_response("approved")
-
-    planner = FakeAgent([_pair_response("plan is ready"), _pair_response("revised plan")])
-    builder = FakeAgent([_tool_response("pushed PR #42"), _tool_response("pushed PR #42")])
-    roles = {
-        "planner": planner, "builder": builder,
-        "reviewer": Mock(run=approve), "merger": FakeAgent([_text_response("left open")]),
-    }
-    monkeypatch.setattr(flow, "_verify_builder_pr",
-                        Mock(side_effect=[RuntimeError("no open task PR"), target]))
-    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
-    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] change the repo", config, review=review,
-                                        audit=null_audit))
-    assert "left open" in str(outputs[-1])
-    assert len(planner.calls) == 2
-    assert len(builder.calls) == 2
-    assert any(t[0] == "builder" and t[1] == "planner" and "failed" in t[2]
-               for t in review.transitions)
 
 
 def test_builder_gate_checks_open_pr_matches_committed_head(monkeypatch):
