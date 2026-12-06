@@ -1,0 +1,57 @@
+from pytest_bdd import given, parsers, scenarios, then, when
+
+from crew.orchestration import _plan_read_problem
+from test_sequential import _BEHAVIOR, _pair_response
+
+scenarios("features/plan_gate.feature")
+
+
+@given("a verified file plan with two complete multiline scenarios", target_fixture="plan")
+@given(parsers.parse('a verified file plan with "{defect}"'), target_fixture="plan")
+def file_plan(defect=None):
+    behavior = _BEHAVIOR
+    positive = "Then 1 PR is opened"
+    negative = "Then the reviewer does not record a review"
+    if defect == "no behavior section":
+        behavior = ""
+    elif defect == "one scenario":
+        behavior = behavior.split("\n\n")[0]
+    elif defect == "one scenario and one outline":
+        behavior = behavior.replace("Scenario: Missing PR", "Scenario Outline: Missing PR")
+    elif defect == "malformed Gherkin":
+        behavior = behavior.replace(positive, '    """')
+    elif defect and defect.startswith("missing "):
+        step = defect.removeprefix("missing ")
+        first, second = behavior.split("\n\n")
+        behavior = first + "\n\n" + "\n".join(
+            line for line in second.splitlines() if not line.lstrip().startswith(step + " ")
+        )
+    elif defect in ("no negative case", "negation only in a title"):
+        behavior = behavior.replace(negative, "Then 0 reviews are recorded")
+        if defect == "negation only in a title":
+            behavior = behavior.replace("Missing PR", "Do not record a review")
+    elif defect == "a literal only in setup":
+        behavior = behavior.replace("Given the repo at main", "Given PR 42 is open")
+        behavior = behavior.replace(positive, "Then delivery is handled")
+    elif defect is not None:
+        raise ValueError(defect)
+    plan = _pair_response()
+    plan.messages[-1].contents[0].text = str(plan).removesuffix(_BEHAVIOR) + behavior + "\nGrants: []"
+    return plan
+
+
+@when("the plan gate checks the plan", target_fixture="problem")
+def check(plan):
+    return _plan_read_problem(plan)
+
+
+@then("the plan is accepted")
+def accepted(problem):
+    assert problem is None
+
+
+@then(parsers.parse('the gate rejects Behavior as "{code}" with "{diagnostic}"'))
+def rejected(problem, code, diagnostic):
+    assert problem is not None
+    assert (problem.code, problem.target) == (code, "Behavior")
+    assert diagnostic in problem
