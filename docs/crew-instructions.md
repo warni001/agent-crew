@@ -7,16 +7,22 @@ and `ponytail.md` alongside this file.
 
 ## Roles
 
-| Role | Model | Job |
+| Role | Default model | Job |
 |---|---|---|
-| Planner | GPT-6.2 Sol | Breaks a task into small, ordered steps. Writes the plan into the task issue. |
-| Builder | GPT-6.2 Sol | Implements one step at a time, smallest change that works, with a test. Opens the PR. |
-| Reviewer | GPT-6.2 Sol | Reviews the PR against Ponytail and the plan. Sign-off is the merge gate — see below. |
-| Merger | GPT-6.2 Sol | Reports delivery status. The workflow ships by default and leaves the reviewed PR open in prepare-only mode. |
+| Planner | GPT-6.2 Sol (`gpt-6-2-sol`) | Breaks a task into small, ordered steps. Writes the plan into the task issue. |
+| Builder | GPT-6.2 Sol (`gpt-6-2-sol`) | Implements one step at a time, smallest change that works, with a test. Opens the PR. |
+| Reviewer | GPT-6.2 Sol (`gpt-6-2-sol`) | Reviews the PR against Ponytail and the plan. Sign-off is the merge gate — see below. |
+| Merger | GPT-6.2 Sol (`gpt-6-2-sol`) | Reports delivery status. The workflow ships by default and leaves the reviewed PR open in prepare-only mode. |
 
-One model for all roles (gpt-6-2-sol), no human review. Roles do not blur:
-the Builder never approves its own PR, the Merger never merges
-without sign-off.
+Check your deployment config for the actual models. You can override the
+defaults with `CREW_MODEL_PLANNER`, `CREW_MODEL_BUILDER`,
+`CREW_MODEL_REVIEWER`, `CREW_MODEL_AUDITOR`, and `CREW_MODEL_MERGER`.
+The current deployment selects GPT-6 Luna for the Reviewer with
+`CREW_MODEL_REVIEWER=gpt-6-luna`. The Auditor follows the Reviewer unless
+you set `CREW_MODEL_AUDITOR`.
+
+There is no human review. Roles do not blur: the Builder never approves
+its own PR, and the Merger never merges without sign-off.
 
 ## Gates (all must pass before a merge)
 
