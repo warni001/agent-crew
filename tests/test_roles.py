@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -43,6 +44,55 @@ def test_builder_instructions_use_ponytail_fallback(roles_mod, tmp_path, monkeyp
 def test_merger_instructions_do_not_include_ponytail(roles_mod, ponytail_file):
     assert ponytail_file not in roles_mod._role_instructions("merger")
     assert roles_mod.PONYTAIL_CHECKLIST not in roles_mod._role_instructions("merger")
+
+
+@pytest.mark.parametrize("role", ["auditor", "diagnosis"])
+@pytest.mark.parametrize("reply_kind", ["valid", "non-JSON", "invalid fields"])
+def test_diagnostic_turn_loads_skill_and_validates_reply(
+    roles_mod, tmp_path, monkeypatch, role, reply_kind
+):
+    monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "absent-image")
+    config = roles_mod.CrewConfig()
+    if role == "auditor":
+        reply = {
+            "verdict": {"test_follows_goal": True, "behavior_concrete": True, "summary": "Test matches goal"},
+            "prescription": {"change": "Fix the implementation", "owner": "builder"},
+        }
+        if reply_kind == "invalid fields":
+            reply["prescription"]["owner"] = "unknown"
+        turn = roles_mod.audit_builder_failure(
+            config, task="Fix X", behavior="Expected behavior", failing_test="test_x", evidence="Failure"
+        )
+    else:
+        monkeypatch.setattr(roles_mod, "list_repo_files", lambda: "crew/orchestration.py")
+        reply = {
+            "title": "Fix the loop",
+            "evidence": "Failure",
+            "enforcing_code": {"file": "crew/orchestration.py", "function": "run_task"},
+            "mechanism": "The gate rejects valid input",
+            "candidates": [
+                {"name": "Fix gate", "tradeoff": "Changes validation"},
+                {"name": "Fix parser", "tradeoff": "Changes parsing"},
+            ],
+            "chosen": "Fix gate",
+            "rationale": "Keeps the parser unchanged",
+            "files": ["crew/orchestration.py"],
+        }
+        if reply_kind == "invalid fields":
+            reply["candidates"][1]["name"] = "fix gate"
+        turn = roles_mod.diagnose_stall(config, "task_loop_detected", "Failure", task="Fix X")
+    raw = "not JSON" if reply_kind == "non-JSON" else json.dumps(reply)
+    agent = mock.Mock(run=mock.AsyncMock(return_value=raw))
+    factory = mock.Mock(return_value=agent)
+    monkeypatch.setattr(roles_mod, "Agent", factory)
+    monkeypatch.setattr(roles_mod, "make_chat_client", mock.Mock())
+
+    assert asyncio.run(turn) == (reply if reply_kind == "valid" else None)
+    instructions = roles_mod._role_instructions(role)
+    skill = Path(__file__).resolve().parents[1] / "skills" / role / "SKILL.md"
+    assert instructions.startswith(skill.read_text(encoding="utf-8").rstrip())
+    assert "Scope lock: work only in warni001/agent-crew." in instructions
+    assert factory.call_args.kwargs["instructions"] == instructions
 
 
 def test_reasoning_options_none_is_no_option(roles_mod):
@@ -95,7 +145,8 @@ def test_reviewer_agent_without_effort_has_no_reasoning_option(
     assert "reasoning" not in reviewer.default_options
 
 
-def test_audit_uses_auditor_model_and_effort(roles_mod, clean_env, monkeypatch):
+def test_audit_uses_auditor_model_and_effort(roles_mod, clean_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "absent-image")
     config = _luna_config(monkeypatch)
     verdict = {
         "verdict": {
