@@ -31,7 +31,17 @@ import time
 import urllib.request
 from decimal import Decimal
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import quote
+
+
+class ContextPriceRow(TypedDict):
+    input_token_threshold: int
+    shortco: dict[str, float]
+    longco: dict[str, float]
+
+
+PriceRow = dict[str, float] | ContextPriceRow
 
 log = logging.getLogger(__name__)
 
@@ -156,7 +166,7 @@ def row_from_kinds(kinds: dict[str, float]) -> dict[str, float] | None:
 
 def rates_for_deployments(
     meters: dict[str, float], deployments: dict[str, str]
-) -> tuple[dict[str, dict[str, float]], list[str]]:
+) -> tuple[dict[str, PriceRow], list[str]]:
     """USD-per-1M rate rows for the requested deployments.
 
     ``meters`` is the deduped {meterName: price_per_1M} dict.
@@ -170,6 +180,8 @@ def rates_for_deployments(
     that are not recognizable chat-token meters.
     """
     by_model: dict[str, dict[str, dict[str, float]]] = {}
+    luna_display = deployments.get("gpt-6-luna")
+    luna_model = normalize_name(luna_display) if luna_display else None
     skipped: list[str] = []
     for meter_name, price_per_1m in meters.items():
         parsed = _parse_meter(meter_name)
@@ -178,30 +190,34 @@ def rates_for_deployments(
             continue
         model, kind, context, service, zone = parsed
         if context or service:
-            # shortcut: Luna LongCo applies above 272K input tokens and can
-            # cost up to 2×. Use ShortCo Std; add per-request pricing if you
-            # need to account for long-context usage.
-            if (context, service) != ("short", "std") or zone not in ("gl", "dz"):
+            if model != luna_model or not context or (service, zone) != ("std", "gl"):
                 continue
-        else:
-            zone = "legacy"  # Preserve un-tiered meters' cross-zone dedup.
-        entry = by_model.setdefault(model, {}).setdefault(zone, {})
+        # Empty context preserves untiered meters' cross-zone dedup.
+        entry = by_model.setdefault(model, {}).setdefault(context, {})
         if price_per_1m < entry.get(kind, float("inf")):
             entry[kind] = price_per_1m
-    rates: dict[str, dict[str, float]] = {}
+    rates: dict[str, PriceRow] = {}
     for deployment, display in deployments.items():
-        zones = by_model.get(normalize_name(display), {})
-        for zone in ("gl", "dz", "legacy"):
-            row = row_from_kinds(zones.get(zone, {}))
+        contexts = by_model.get(normalize_name(display), {})
+        if deployment == "gpt-6-luna":
+            shortco = row_from_kinds(contexts.get("short", {}))
+            longco = row_from_kinds(contexts.get("long", {}))
+            if shortco is not None and longco is not None:
+                rates[deployment] = {
+                    "input_token_threshold": 272_000,
+                    "shortco": shortco,
+                    "longco": longco,
+                }
+        else:
+            row = row_from_kinds(contexts.get("", {}))
             if row is not None:
                 rates[deployment] = row
-                break
     return rates, sorted(skipped)
 
 
 def rates_for_deployment(
     items: list[dict], deployment: str
-) -> dict[str, float] | None:
+) -> PriceRow | None:
     """USD-per-1M rate row for one deployment, from catalog items.
 
     None when the deployment's meters are not in the catalog, or
@@ -251,7 +267,7 @@ def fetch_deployment_rates(
     deployment: str,
     *,
     items: list[dict] | None = None,
-) -> dict[str, float] | None:
+) -> PriceRow | None:
     """USD-per-1M rate row for one deployment, fetched on demand.
 
     ``items`` injects the catalog items in tests; None fetches the

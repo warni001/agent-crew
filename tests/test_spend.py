@@ -96,6 +96,20 @@ def test_versioned_model_name_maps(spend_mod):
     assert spend_mod.price_usd("gpt-5.4-mini-2026-03-17", MINI_IN) == pytest.approx(0.83)
 
 
+@pytest.mark.parametrize(
+    ("total_input", "expected"),
+    [(271_999, 0.1694499), (272_000, 0.16945), (272_001, 0.2639002)],
+)
+def test_luna_prices_whole_call_by_total_input(spend_mod, total_input, expected):
+    usage = {
+        "input_token_count": total_input,
+        "cache_read_input_token_count": 100_000,
+        "cache_creation_input_token_count": 50_000,
+        "output_token_count": 300_000,
+    }
+    assert spend_mod.price_usd("gpt-6-luna", usage) == pytest.approx(expected, abs=1e-10, rel=0)
+
+
 SOL_IN = {"input_token_count": 1_000_000}
 SOL_OUT = {"output_token_count": 1_000_000}
 
@@ -228,7 +242,7 @@ def test_failed_lookup_is_cached_for_the_process(spend_mod, monkeypatch):
 
 
 def test_existing_models_keep_their_rates(spend_mod, monkeypatch):
-    # The 4 bundled models are never overwritten by a fetch: the
+    # Bundled models are never overwritten by a fetch: the
     # lookup hits the table first and never calls the catalog.
     calls: list = []
     monkeypatch.setattr(spend_mod._prices, "fetch_deployment_rates",

@@ -38,6 +38,7 @@ Price rules:
   in most regions and 0.00193 in some — the longer value is the true
   price and matches the Foundry pricing page).
 - Meter prices are normalized to USD per 1M tokens before deduplication.
+- Luna keeps separate ShortCo and LongCo rates from Std Global meters.
 - If the selected row has no cache-write meter, cache_write_input
   falls back to the input rate.
 - No cached-input meter for a deployment means cached_input falls
@@ -93,7 +94,7 @@ def dedup_meters(items: list[dict]) -> dict[str, float]:
 
 def collect_rates(
     meters: dict[str, float], deployments: dict[str, str]
-) -> tuple[dict[str, dict[str, float]], list[str]]:
+) -> tuple[dict[str, _prices.PriceRow], list[str]]:
     """Derive rate rows for the requested deployments from deduped meters.
 
     ``meters`` is {meterName: price_per_1M}. ``deployments`` maps each
@@ -127,7 +128,7 @@ def _parse_model_spec(spec: str) -> tuple[str, str]:
 
 def refresh(
     table_path: str | Path, items: list[dict], deployments: dict[str, str] | None = None
-) -> dict[str, dict[str, float]]:
+) -> dict[str, _prices.PriceRow]:
     """Update the table file from fetched API items; return what changed.
 
     Only the requested deployments are written. deployments=None
@@ -149,7 +150,7 @@ def refresh(
     if deployments is None:
         deployments = {d: catalog_names.get(d, d) for d in rows}
     rates, _skipped = collect_rates(dedup_meters(items), deployments)
-    changed: dict[str, dict[str, float]] = {}
+    changed: dict[str, _prices.PriceRow] = {}
     for deployment, row in rates.items():
         if rows.get(deployment) != row:
             rows[deployment] = row

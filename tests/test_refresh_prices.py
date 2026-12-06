@@ -335,7 +335,7 @@ def test_refresh_luna_uses_bundled_mapping_and_preserves_other_rows(
     table = tmp_path / "model_prices.json"
     bundled = json.loads((ROOT / "crew" / "model_prices.json").read_text())
     starting = json.loads(json.dumps(bundled))
-    starting["usd_per_million_tokens"]["gpt-6-luna"]["output"] = 0.99
+    starting["usd_per_million_tokens"]["gpt-6-luna"] = LUNA_RATES["shortco"]
     table.write_text(json.dumps(starting))
     items = LUNA_METERS + [
         _item("FW DeepSeek-V4-Pro Inp DZ Tokens", 0.001925),
