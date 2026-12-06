@@ -807,18 +807,24 @@ in the same PR.
 - `crew.tools.build_builder_shell_policy() -> ShellPolicy` — the
   builder's shell policy (framework `LocalShellTool`, stateless, one
   per builder attempt): allowlist git, `python -m compileall`,
-  `python -m pip list`/`install`, general `python -c`, `npm install`/`ci`
-  and `node`, `grep`/`rg`, `ls`/`cat`/`head`/`tail`/`wc`,
-  `pwd`/`id`/`whoami`/`uname`/`which`, and `curl` GET-only (https-only,
-  stdout-only, small safe flag set); `git apply` denied outright, as
-  are custom package indexes, `env`/`printenv`, and credential files
-  (the denylist floor — no planner grant can widen it). Standalone
-  shell operators are refused (quoting-aware, so a `|` inside a
-  quoted regex is data), pytest runs only through `run_pytest`
-  (offline containment). The policy is a guardrail, not a security
-  boundary: the builder already writes and executes Python, so a
-  one-liner adds no capability, and the sandbox container is the
-  real boundary. The builder edits files only with
+  `python -m pip list`/`install`/`index versions`/`show`/`download`,
+  general `python -c`, `npm install`/`ci` and `node`, `npm view`/`list`,
+  `grep`/`rg`, read-only inspection
+  (`find`, `diff`, `stat`, `du`, `md5sum`/`sha256sum`, `od`, `file`),
+  text processing (`sort`, `uniq`, `awk`, `sed -n`, `cut`, `tr`),
+  `ls`/`cat`/`head`/`tail`/`wc`, `pwd`/`id`/`whoami`/`uname`/`which`,
+  and `curl` GET-only (https-only, stdout-only, small safe flag set);
+  pipelines of allowlisted commands (`|` and `&&`) are allowed, each
+  segment checked. `git apply` denied outright, as are custom package
+  indexes, `env`/`printenv`, credential files and `hosts.yml` (the
+  denylist floor — no planner grant can widen it); `find -exec` /
+  `-delete` and `sed -i` are denied too. Standalone shell operators
+  are refused (quoting-aware, so a `|` inside a quoted regex is
+  data), pytest runs only through `run_pytest` (offline containment).
+  The policy is a guardrail, not a security boundary: the builder
+  already writes and executes Python, so a one-liner adds no
+  capability, and the sandbox container is the real boundary. The
+  builder edits files only with
   `view_file`/`create_file`/`edit_file`/`insert_file` (exact-match,
   fail-loud on zero or multiple matches); it reproduces the issue
   first and re-runs the reproduction plus the relevant tests before
