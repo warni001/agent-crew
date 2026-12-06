@@ -266,6 +266,17 @@ def test_planner_skill_names_grant_reasons_and_audit(repo_root):
     assert "single decision point" in text
 
 
+def test_documented_behavior_examples_pass_the_plan_gate(repo_root):
+    from conftest import require_crew
+
+    check = require_crew("orchestration")._behavior_problem
+    for path in ("docs/crew-instructions.md", "skills/planner/SKILL.md"):
+        text = (repo_root / path).read_text()
+        examples = re.findall(r"^```gherkin\n(Behavior:\n.*?)^```$", text, re.M | re.S)
+        assert len(examples) == 1, path
+        assert check(examples[0]) is None, path
+
+
 def test_reviewer_skill_names_first_failure_audit(repo_root):
     """The reviewer skill carries the part 2 BDD check: on a failing
     test it states what the test asserts and whether that follows

@@ -702,10 +702,10 @@ and a new review. The reviewer does not update the task issue directly.
   needing a human decision, the router detects a loop, the builder
   exhausts its 3 invocations (`builder_failed`), or a grant names a
   denylisted tool (`grant_denied`). The plan gate requires a `Behavior:`
-  section (Given/When/Then scenarios with concrete values plus a
-  negative case) — the behavior specification the tests are derived
-  from — and a `Grants:` line declaring per-task tool grants, with
-  a `GrantReasons:` line giving a reason code for each grant.
+  section in [Gherkin format](#plan-behavior-format) — the behavior
+  specification the tests are derived from — and a `Grants:` line
+  declaring per-task tool grants, with a `GrantReasons:` line giving
+  a reason code for each grant.
 - Failure codes and loop detection (part 2): every failure the
   router sees carries a structured signature — (gate, target,
   reason code) — from one shared registry in `crew/codes.py`
@@ -748,6 +748,37 @@ and a new review. The reviewer does not update the task issue directly.
 - Agents are `agent_framework.Agent(client, instructions, ...)` —
   the chat client is the first positional argument. There is no
   `ChatAgent` in 1.26.0; do not use that name.
+
+### Plan Behavior format
+
+Write at least two plain Gherkin `Scenario:` blocks under `Behavior:`,
+each with explicit `Given`, `When`, and `Then` steps on separate lines.
+The gate parses these blocks with the same Gherkin parser used by
+pytest-bdd; it does not execute the plan. Include a negative case saying
+what must not happen. The gate looks for whole words in step text
+(`not`, `never`, `no`, `without`, `fails`, `rejects`, `refuses`, `cannot`),
+ignoring case. Every other scenario needs a digit, double quote, or
+backtick in a `Then` step to name a concrete outcome. These checks are
+heuristics, not verification of the behavior.
+
+In a plan, emit the example's contents without the Markdown fence. Do not
+add bullets, a `Feature:` header, or a separate `Negative:` heading. Put
+explanatory prose outside `Behavior:`; the section ends at the next
+`Files:`, `Grants:`, `GrantReasons:`, `Question:`, `Options:`, or
+`Recommendation:` line, or at the end of the plan.
+
+```gherkin
+Behavior:
+  Scenario: Deliver a change
+    Given the repo at main
+    When the crew runs the task
+    Then 1 draft PR is opened
+
+  Scenario: Review without a PR
+    Given an empty list of open PRs
+    When the reviewer runs
+    Then the reviewer does not record a review
+```
 
 ## Module contract (what the tests expect)
 

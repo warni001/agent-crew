@@ -22,6 +22,7 @@ from agent_framework import AgentResponse, Content, Message
 import pytest
 
 from conftest import require_crew
+from test_sequential import _BEHAVIOR
 
 
 @pytest.fixture
@@ -62,14 +63,7 @@ def _plan_response(*, listing=None, reads=(), files, list_exception=None,
         messages.append(msg)
         messages.append(result(cid, None if exc is not None else "file contents", exc))
     messages.append(Message(role="assistant", contents=[
-        Content.from_text(
-            f"Files: {json.dumps(files)}\nplan is ready\n"
-            "Behavior:\n"
-            "- Given the repo at main, When the crew runs the task, Then 1 PR is opened.\n"
-            "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
-            "Negative:\n"
-            "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
-        ),
+        Content.from_text(f"Files: {json.dumps(files)}\nplan is ready{_BEHAVIOR}"),
     ]))
     return AgentResponse(messages=messages, response_id="resp-plan")
 
@@ -294,27 +288,46 @@ def test_gate_rejections_carry_codes_and_targets():
     assert problem.code == "plan_incomplete" and problem.target == "crew/roles.py"
 
 
-def test_behavior_rejections_carry_plan_incomplete_and_behavior_target():
-    """A behavior description the audit cannot judge — missing,
-    too few scenarios, no negative case, or no concrete value —
-    is plan_incomplete with the target "Behavior", the plan part
-    at fault."""
-    orch_mod = require_crew("orchestration")
-    check = orch_mod._behavior_problem
-    problem = check("Files: [\"crew/roles.py\"]\nplan is ready\n")
+@pytest.mark.parametrize("behavior, diagnostic", [
+    ("", "missing Gherkin"),
+    (_BEHAVIOR.split("\n\n")[0], "section has 1 Scenario block"),
+    (_BEHAVIOR.replace("Scenario: Missing PR", "Scenario Outline: Missing PR"),
+     "section has 1 Scenario block"),
+    (_BEHAVIOR.replace("Then 1 PR is opened", "    \"\"\""), "invalid Gherkin"),
+    (_BEHAVIOR.replace("Scenario: Missing PR", "Scenario: Do not record a review")
+     .replace("Then the reviewer does not record a review", "Then notify the operator with a status of 0"),
+     "no negative case"),
+    (_BEHAVIOR.replace("Given the repo at main", "Given PR 42 is open")
+     .replace("Then 1 PR is opened", "Then it handles failures gracefully"),
+     "Scenario 1 has no concrete value"),
+])
+def test_behavior_rejections_carry_plan_incomplete_and_behavior_target(behavior, diagnostic):
+    check = require_crew("orchestration")._behavior_problem
+    problem = check('Files: ["crew/roles.py"]\nplan is ready' + behavior)
     assert problem is not None
     assert problem.code == "plan_incomplete" and problem.target == "Behavior"
-    vague = (
+    assert diagnostic in problem
+
+
+@pytest.mark.parametrize("second_when, expected", [
+    ("    When the reviewer runs\n", None),
+    ("", "Behavior: Scenario 2 has no When step"),
+])
+def test_behavior_counts_multiline_scenarios(second_when, expected):
+    check = require_crew("orchestration")._behavior_problem
+    text = (
         "Behavior:\n"
-        "- Given the repo at main, When the crew runs the task, Then it handles failures gracefully.\n"
-        "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
-        "Negative:\n"
-        "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
+        "  Scenario: Open a PR\n"
+        "    Given the repo at main\n"
+        "    When the crew runs the task\n"
+        "    Then 1 PR is opened\n"
+        "  Scenario: Missing PR\n"
+        "    Given no open PR\n"
+        + second_when +
+        "    Then the reviewer does not record a review\n"
+        "Grants: []\n"
     )
-    problem = check(vague)
-    assert problem is not None
-    assert problem.code == "plan_incomplete" and problem.target == "Behavior"
-    assert "concrete value" in problem
+    assert check(text) == expected
 
 
 def test_grants_rejection_carries_plan_incomplete_and_grants_target():

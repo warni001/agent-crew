@@ -60,13 +60,17 @@ class FakeAgent:
         return self.replies.pop(0)
 
 
-_BEHAVIOR = (
-    "\nBehavior:\n"
-    "- Given the repo at main, When the crew runs the task, Then 1 PR is opened.\n"
-    "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
-    "Negative:\n"
-    "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
-)
+_BEHAVIOR = """
+Behavior:
+  Scenario: Deliver a PR
+    Given the repo at main
+    When the crew runs the task
+    Then 1 PR is opened
+
+  Scenario: Missing PR
+    Given an empty list of open PRs
+    When the reviewer runs
+    Then the reviewer does not record a review"""
 
 
 def _pair_response(text="plan is ready", *, result="file contents", path="crew/roles.py", exception=None):

@@ -115,10 +115,8 @@ _REPAIR_ROUNDS_MAX = 1
 # derived from; part 2's audit reads them.
 _BEHAVIOR_SCENARIOS_MIN = 2
 
-# Words that mark a scenario as a negative case (the behavior that
-# must NOT happen). A plan with no negative case has not said what
-# failure looks like, so the gate rejects it.
-_NEGATION_WORDS = ("not", "never", "no ", "without", "fails", "rejects", "refuses", "does not", "cannot")
+# Heuristic for a negative case: match whole words in parsed step text.
+_NEGATION = re.compile(r"\b(?:not|never|no|without|fails|rejects|refuses|cannot)\b", re.IGNORECASE)
 
 # Builder attempt bound (part 2): the builder is invoked at most
 # this many times per task — the first attempt plus up to 2 retries,
@@ -238,52 +236,46 @@ def _behavior_section(text: str) -> str:
 
 
 def _behavior_problem(text: str) -> PlanProblem | None:
-    """The BDD gate: the plan must describe the desired behavior in
-    Given/When/Then scenarios with concrete values, plus a negative
-    case. A vague outcome ("handles failures gracefully") is not a
-    behavior description — the gate rejects it and the router
-    re-routes to the planner. Returns None when the description is
-    concrete enough for part 2's audit to judge the tests against
-    it, else the problem. The concrete-value check is a heuristic
-    (a number, a quoted string, or a backticked literal in the
-    Then); it forces the planner to name an observable value rather
-    than an aspiration. Every rejection carries the code
-    `plan_incomplete` and the target "Behavior" — the plan part at
-    fault — so the router can sign the failure.
-    """
+    """Parse Gherkin scenarios and apply the crew's behavior heuristics."""
+    def problem(detail: str) -> PlanProblem:
+        return PlanProblem(f"Behavior: {detail}", "plan_incomplete", "Behavior")
+
     section = _behavior_section(text)
     if not section:
-        return PlanProblem(
-            "Planner did not describe the behavior in a Behavior: section "
-            "(Given/When/Then scenarios with concrete values plus a negative case).",
-            "plan_incomplete", "Behavior")
-    lines = section.splitlines()
-    scenarios = [line for line in lines
-                 if "Given" in line and "When" in line and "Then" in line]
+        return problem("missing Gherkin Scenario blocks with Given, When, and Then steps.")
+
+    # Only plan validation needs the parser; other CLI modes do not parse Gherkin.
+    from gherkin.errors import CompositeParserException
+    from gherkin.parser import Parser
+
+    try:
+        feature = Parser().parse(f"Feature: Plan behavior\n{section}")["feature"]
+    except CompositeParserException as exc:
+        return problem(f"invalid Gherkin (line 1 is the generated Feature header): {exc}")
+
+    scenarios = [child["scenario"] for child in feature["children"]
+                 if "scenario" in child and child["scenario"]["keyword"] == "Scenario"
+                 and not child["scenario"]["examples"]]
+    for index, scenario in enumerate(scenarios, 1):
+        keywords = {step["keyword"].strip() for step in scenario["steps"]}
+        for keyword in ("Given", "When", "Then"):
+            if keyword not in keywords:
+                return problem(f"Scenario {index} has no {keyword} step")
     if len(scenarios) < _BEHAVIOR_SCENARIOS_MIN:
-        return PlanProblem(
-            f"Behavior: section has {len(scenarios)} Given/When/Then scenario(s); "
-            f"at least {_BEHAVIOR_SCENARIOS_MIN} are required.",
-            "plan_incomplete", "Behavior")
-    negatives = [line for line in scenarios
-                 if any(word in line.lower() for word in _NEGATION_WORDS)]
+        return problem(f"section has {len(scenarios)} Scenario block(s); "
+                       f"at least {_BEHAVIOR_SCENARIOS_MIN} are required.")
+    negatives = {index for index, scenario in enumerate(scenarios, 1)
+                 if any(_NEGATION.search(step["text"]) for step in scenario["steps"])}
     if not negatives:
-        return PlanProblem(
-            "Behavior: section has no negative case (a scenario saying what must NOT happen).",
-            "plan_incomplete", "Behavior")
-    # A negative case's outcome is an absence ("no review is
-    # recorded") — the absence is the value, so it is exempt from
-    # the concrete-value check below.
-    for line in scenarios:
-        if line in negatives:
-            continue
-        then = line.partition("Then")[2]
-        if not (re.search(r"\d", then) or '"' in then or "`" in then):
-            return PlanProblem(
-                "Behavior: scenario has no concrete value in its Then "
-                "(a number, a quoted string, or a backticked literal): "
-                f"{line.strip()}",
-                "plan_incomplete", "Behavior")
+        return problem("section has no negative case (a scenario saying what must NOT happen).")
+    # Absence is itself an observable outcome, so negative cases need no literal.
+    for index, scenario in enumerate(scenarios, 1):
+        if index not in negatives and not any(
+            re.search(r'[\d"`]', step["text"]) for step in scenario["steps"]
+            if step["keyword"].strip() == "Then"
+        ):
+            return problem(f"Scenario {index} has no concrete value in its Then steps "
+                           "(use a digit, double quote, or backtick).")
     return None
 
 

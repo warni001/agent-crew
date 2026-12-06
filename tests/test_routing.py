@@ -23,15 +23,6 @@ from crew.ledger import Ledger
 from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
 
 
-_BEHAVIOR = (
-    "\nBehavior:\n"
-    "- Given the repo at main, When the crew runs the task, Then 1 PR is opened.\n"
-    "- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.\n"
-    "Negative:\n"
-    "- Given no open PR, When the reviewer runs, Then 0 reviews are recorded."
-)
-
-
 def _plan(text="Do the task.", grants=None, question=None):
     plan = f'Files: ["crew/tools.py"]\n{text}'
     if grants is not None:
@@ -40,7 +31,7 @@ def _plan(text="Do the task.", grants=None, question=None):
         plan += (f"\nQuestion: {question}\n"
                  "Options: do it; skip it\n"
                  "Recommendation: do it, because it is the task")
-    return plan + _BEHAVIOR
+    return plan
 
 
 def _blocked_response(text="builder was blocked"):
