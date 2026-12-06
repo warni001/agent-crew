@@ -25,10 +25,19 @@
       "output": 3.828
     },
     "gpt-6-luna": {
-      "input": 0.1,
-      "cached_input": 0.01,
-      "cache_write_input": 0.125,
-      "output": 0.5
+      "input_token_threshold": 272000,
+      "shortco": {
+        "input": 0.1,
+        "cached_input": 0.01,
+        "cache_write_input": 0.125,
+        "output": 0.5
+      },
+      "longco": {
+        "input": 0.2,
+        "cached_input": 0.02,
+        "cache_write_input": 0.25,
+        "output": 0.75
+      }
     }
   },
   "catalog_names": {

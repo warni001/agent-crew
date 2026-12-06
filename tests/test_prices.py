@@ -175,13 +175,19 @@ LUNA_METERS = [
     _item("6-luna ShortCo Inp Std DZ 1M Tokens", 0.12, unit="1M"),
     _item("6-luna ShortCo Opt Std DZ 1M Tokens", 0.55, unit="1M"),
     _item("6-luna ShortCo Inp Flex Gl 1M Tokens", 0.05, unit="1M"),
-    _item("6-luna LoCo Inp Std Gl 1M Tokens", 0.04, unit="1M"),
+    _item("6-luna LoCo Inp Std Gl 1M Tokens", 0.20, unit="1M"),
+    _item("6-luna LongCo Cd Inp Std Gl 1M Tokens", 0.02, unit="1M"),
+    _item("6-luna LongCo Cd Wr Std Gl 1M Tokens", 0.25, unit="1M"),
     _item("6-luna LongCo Opt Std Gl 1M Tokens", 0.75, unit="1M"),
 ]
-LUNA_RATES = {"input": 0.10, "cached_input": 0.01, "cache_write_input": 0.125, "output": 0.50}
+LUNA_RATES = {
+    "input_token_threshold": 272_000,
+    "shortco": {"input": 0.10, "cached_input": 0.01, "cache_write_input": 0.125, "output": 0.50},
+    "longco": {"input": 0.20, "cached_input": 0.02, "cache_write_input": 0.25, "output": 0.75},
+}
 
 
-def test_fetch_luna_global_short_context_standard(prices_mod):
+def test_fetch_luna_global_standard_both_context_tiers(prices_mod):
     assert prices_mod.fetch_deployment_rates("gpt-6-luna", items=LUNA_METERS) == LUNA_RATES
     assert prices_mod.fetch_deployment_rates("6-lun", items=LUNA_METERS) is None
 
@@ -196,19 +202,38 @@ def test_tiered_rates_prefer_global_over_cheaper_data_zone(prices_mod):
 
 def test_tiered_cache_write_falls_back_without_matching_zone(prices_mod):
     items = [
-        _item("6-luna ShCo Inp Std Gl 1M Tokens", 0.10, unit="1M"),
-        _item("6-luna ShCo Opt Std Gl 1M Tokens", 0.50, unit="1M"),
-        _item("6-luna ShortCo Cd Wr Std DZ 1M Tokens", 0.1375, unit="1M"),
+        {**item, "meterName": item["meterName"].replace("ShortCo", "ShCo")}
+        for item in LUNA_METERS
+        if item["meterName"] not in {
+            "6-luna ShortCo Cd Inp Std Gl 1M Tokens",
+            "6-luna ShortCo Cd Wr Std Gl 1M Tokens",
+        }
     ]
+    items.append(_item("6-luna ShortCo Cd Wr Std DZ 1M Tokens", 0.1375, unit="1M"))
     assert prices_mod.rates_for_deployment(items, "gpt-6-luna") == {
-        "input": 0.10, "cached_input": 0.10, "cache_write_input": 0.10, "output": 0.50,
+        **LUNA_RATES,
+        "shortco": {"input": 0.10, "cached_input": 0.10, "cache_write_input": 0.10, "output": 0.50},
     }
 
 
-@pytest.mark.parametrize("output_tier", ["ShortCo Opt Flex Gl", "LongCo Opt Std Gl", "ShortCo Opt Std DZ"])
-def test_tiered_rates_do_not_mix_tiers_or_zones(prices_mod, output_tier):
-    items = [LUNA_METERS[0], _item(f"6-luna {output_tier} 1M Tokens", 0.50, unit="1M")]
+@pytest.mark.parametrize("meter", ["ShortCo Inp", "ShortCo Opt", "LoCo Inp", "LongCo Opt"])
+def test_tiered_rates_do_not_mix_tiers_or_zones(prices_mod, meter):
+    items = [item for item in LUNA_METERS if item["meterName"] != f"6-luna {meter} Std Gl 1M Tokens"]
+    items += [
+        _item(f"6-luna {meter} Flex Gl 1M Tokens", 0.05, unit="1M"),
+        _item(f"6-luna {meter} Std DZ 1M Tokens", 0.06, unit="1M"),
+    ]
     assert prices_mod.rates_for_deployment(items, "gpt-6-luna") is None
+
+
+def test_context_only_meters_do_not_price_other_deployments(prices_mod):
+    for deployment, model in [("gpt-6-sol", "6-sol"), ("gpt-6-astra", "6-astra"), ("6-luna", "6-luna")]:
+        items = [
+            {**item, "meterName": item["meterName"].replace("6-luna", model)}
+            for item in LUNA_METERS
+        ]
+        rates, _ = prices_mod.rates_for_deployments(prices_mod.dedup_meters(items), {deployment: model})
+        assert rates == {}
 
 
 @pytest.mark.parametrize(("price", "unit"), [(0.10, "1M"), (0.0001, "1K"), (0.01, "100K"), (0.00001, "100")])

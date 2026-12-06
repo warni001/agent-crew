@@ -127,7 +127,7 @@ def check_task_cost() -> None:
         )
 
 
-def deployment_prices(model: str | None) -> dict[str, float]:
+def deployment_prices(model: str | None) -> _prices.PriceRow:
     """Return the bundled USD-per-million rate row for a configured deployment.
 
     On a miss, the filter widens (issue #292): the deployment's rates
@@ -137,8 +137,8 @@ def deployment_prices(model: str | None) -> dict[str, float]:
     fetch happens at most once per unknown deployment per process —
     the catalog sweep takes ~1 minute — and a deployment the catalog
     does not know still raises ValueError. An existing row is never
-    overwritten by a fetch: the bundled rates for the 4 models
-    already in the table are the authority for those deployments.
+    overwritten by a fetch: the bundled rates are the authority for
+    the deployments already in the table.
     """
     key = _ALIASES.get(model, model)
     try:
@@ -167,10 +167,15 @@ def price_usd(model: str | None, usage: Mapping[str, Any] | None) -> float:
     output_token_count. Missing counts are zero; reads are capped at
     total input, and writes at the input remaining after reads.
     """
-    prices = deployment_prices(model)
+    row = deployment_prices(model)
     if not usage:
         return 0.0
     total_in = int(usage.get("input_token_count") or 0)
+    if "input_token_threshold" in row:
+        # Luna uses ShortCo through 272,000 input tokens and LongCo for the entire call above it.
+        prices = row["longco"] if total_in > row["input_token_threshold"] else row["shortco"]
+    else:
+        prices = row
     cached = int(usage.get("cache_read_input_token_count") or 0)
     cached = min(max(cached, 0), total_in)
     uncached = total_in - cached
