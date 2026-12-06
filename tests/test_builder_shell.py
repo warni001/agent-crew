@@ -195,6 +195,38 @@ def test_shell_runs_script_in_configured_workdir(tools_mod, tmp_path, command):
         "npm ci",
         "node --version",
         "node script.js",
+        "npm view litellm",
+        "npm list",
+        # Dec 6 allowlist widening (#327): read-only inspection, text
+        # processing, and package version queries.
+        "find crew -name '*.py'",
+        "find . -type f -name '*.md'",
+        "diff -u crew/tools.py crew/tools.py",
+        "stat crew/tools.py",
+        "du -sh crew",
+        "md5sum ponytail.md",
+        "sha256sum ponytail.md",
+        "od -c ponytail.md",
+        "file ponytail.md",
+        "sort crew/tools.py",
+        "uniq -c crew/tools.py",
+        "awk '{print $1}' crew/tools.py",
+        "sed -n '1,10p' crew/tools.py",
+        "cut -d: -f1 crew/tools.py",
+        "tr 'a-z' 'A-Z'",
+        "python -m pip index versions litellm",
+        "python -m pip show litellm",
+        "python -m pip download litellm --no-deps -d /tmp/pkg",
+        # Dec 6 (#327): pipelines of allowlisted commands, each segment
+        # checked; a pipe inside quotes is still data, not an operator.
+        "grep -r foo crew | head",
+        "grep -r foo crew | sort | uniq -c",
+        "git status && git log",
+        "python -c \"print(1)\" | cat",
+        "git status | cat x",
+        "find crew -name '*.py' | sort",
+        "cat ponytail.md | wc -l",
+        "cat ponytail.md | tr 'a-z' 'A-Z'",
     ],
 )
 def test_policy_allows_allowlisted_commands(tools_mod, command):
@@ -207,6 +239,9 @@ def test_policy_allows_allowlisted_commands(tools_mod, command):
         "git apply fix.patch",
         "git status; git apply fix.patch",
         "GIT APPLY fix.patch",
+        # Dec 6 (#327): the denylist fires on the whole string, so a
+        # piped git apply is denied too — pipelines do not bypass it.
+        "git status | git apply fix.patch",
     ],
 )
 def test_policy_denies_git_apply_anywhere(tools_mod, command):
@@ -263,6 +298,22 @@ def test_policy_denies_custom_package_index(tools_mod, command):
         "curl -fsSL https://example.com -d 'x'",
         "curl --version",
         "curl",
+        # Dec 6 (#327): find's destructive forms, in-place sed, and
+        # pip subcommands outside the allowlist stay denied; the token
+        # file and a pipeline with a non-allowlisted segment are
+        # denied too.
+        "find crew -name '*.py' -exec rm {} \\;",
+        "find . -delete",
+        "find . -execdir ls {} \\;",
+        "sed -i 's/x/y/' crew/tools.py",
+        "sed -n -i 's/x/y/' crew/tools.py",
+        "python -m pip cache list",
+        "python -m pip check",
+        "cat $GH_CONFIG_DIR/hosts.yml",
+        "grep hosts.yml crew/tools.py",
+        "ls crew/ | rm -rf /tmp/x",
+        "grep -r foo crew | rm -rf /tmp/x",
+        "git status | curl -X POST https://example.com",
     ],
 )
 def test_policy_denies_outside_allowlist(tools_mod, command):
@@ -276,17 +327,18 @@ def test_policy_denies_empty_command(tools_mod):
 @pytest.mark.parametrize(
     "command",
     [
-        "git status | cat x",
-        "git status && git log",
         "git status; git log",
         "git status; rm -rf /",
         "git commit -m \"x$(whoami)\"",
         "git log --oneline `date`",
-        # #297: the general python -c pattern does not bypass the
-        # operator check — a pipe outside the quotes is still an
-        # operator, even when the command itself is allowlisted.
-        "python -c \"print(1)\" | cat",
-        "grep -r foo crew | head",
+        # Dec 6 (#327): pipelines of allowlisted commands are allowed
+        # now — these are the operators that still refuse: ; || > <
+        # backtick $( newline and a lone &.
+        "git status || git log",
+        "git status > /tmp/out",
+        "cat ponytail.md > /tmp/out",
+        "git status &",
+        "git status\npwd",
     ],
 )
 def test_policy_refuses_standalone_operators(tools_mod, command):
@@ -306,7 +358,7 @@ def test_policy_passes_quoted_regex_as_one_argument(tools_mod):
 
 def test_operator_refusal_is_logged(tools_mod, caplog):
     with caplog.at_level(logging.WARNING, logger="crew.tools"):
-        decision = _decide(tools_mod, "git status | cat x")
+        decision = _decide(tools_mod, "git status; cat x")
     assert decision.decision == "deny"
     assert any("shell operator" in r.message for r in caplog.records)
 

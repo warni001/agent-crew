@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from unittest import mock
 
+import pytest
+
 from conftest import require_crew
 
 
@@ -74,3 +76,82 @@ def test_read_pr_is_in_reviewer_toolset():
     assert "read_pr" in names
     all_names = [t.name for t in tools_mod.ALL_TOOLS]
     assert "read_pr" in all_names
+
+
+def test_read_issue_returns_title_body_state_labels_and_comments(monkeypatch):
+    tools_mod = require_crew("tools")
+    calls: list[list[str]] = []
+    _fake_run(monkeypatch, calls, [
+        json.dumps(dict(
+            title="Spike pytest-bdd on the next crew task",
+            body="Point: ...\n\nAcceptance criteria: ...",
+            state="CLOSED",
+            labels=[{"name": "crew-task"}],
+            comments=[
+                {"author": {"login": "muse-code-agent"},
+                 "body": "Recommendation: adopt narrowly."},
+            ],
+        )),
+    ])
+    out = tools_mod.read_issue("warni001/agent-crew", 318)
+    assert calls == [
+        [
+            "gh", "issue", "view", "318", "--repo", "warni001/agent-crew",
+            "--json", "title,body,state,labels,comments",
+        ],
+    ]
+    assert "Title: Spike pytest-bdd on the next crew task" in out
+    assert "State: CLOSED" in out
+    assert "Labels: crew-task" in out
+    assert "Point: ..." in out
+    assert "Comment by muse-code-agent:" in out
+    assert "Recommendation: adopt narrowly." in out
+
+
+def test_read_issue_refuses_other_repos(monkeypatch):
+    tools_mod = require_crew("tools")
+    calls: list[list[str]] = []
+    _fake_run(monkeypatch, calls, [""])
+    try:
+        tools_mod.read_issue("someone-else/other-repo", 1)
+    except ValueError as exc:
+        assert "scope lock" in str(exc)
+    else:  # pragma: no cover - the call must raise
+        raise AssertionError("read_issue did not refuse the other repo")
+    assert calls == []
+
+
+def test_read_issue_rejects_non_positive_number(monkeypatch):
+    tools_mod = require_crew("tools")
+    calls: list[list[str]] = []
+    _fake_run(monkeypatch, calls, [""])
+    with pytest.raises(ValueError, match="positive integer"):
+        tools_mod.read_issue("warni001/agent-crew", 0)
+    assert calls == []
+
+
+def test_read_issue_truncates_long_content(monkeypatch):
+    tools_mod = require_crew("tools")
+    calls: list[list[str]] = []
+    _fake_run(monkeypatch, calls, [
+        json.dumps(dict(
+            title="Long issue",
+            body="x" * 25_000,
+            state="OPEN",
+            labels=[],
+            comments=[],
+        )),
+    ])
+    out = tools_mod.read_issue("warni001/agent-crew", 1)
+    assert "[truncated: issue content exceeds the 20KB read bound]" in out
+    assert len(out) <= 20_000 + len("\n\n[truncated: issue content exceeds the 20KB read bound]")
+
+
+def test_read_issue_is_in_builder_toolset():
+    """The builder is the one that reads another issue's decision
+    (the #322 fix); the reviewer reads PRs, not issues."""
+    tools_mod = require_crew("tools")
+    names = [t.name for t in tools_mod.BUILD_TOOLS]
+    assert "read_issue" in names
+    all_names = [t.name for t in tools_mod.ALL_TOOLS]
+    assert "read_issue" in all_names

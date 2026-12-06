@@ -125,9 +125,11 @@ def test_shell_policy_refusal_is_logged(caplog):
     tools_mod = require_crew("tools")
     policy = tools_mod.build_builder_shell_policy()
     with caplog.at_level(logging.WARNING, logger="crew.tools"):
-        decision = policy.evaluate(ShellRequest(command="git status | cat x"))
+        # Dec 6 (#327): a pipeline of allowlisted commands is allowed
+        # now, so the logged operator refusal uses a semicolon.
+        decision = policy.evaluate(ShellRequest(command="git status; cat x"))
     assert decision.decision == "deny"
-    assert "git status | cat x" in caplog.text
+    assert "git status; cat x" in caplog.text
     denied = policy.evaluate(ShellRequest(command="rm -rf /"))
     assert denied.decision == "deny"
     assert "allowlist" in denied.reason

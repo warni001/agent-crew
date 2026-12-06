@@ -130,11 +130,47 @@ _SHELL_POLICY_ALLOWLIST = (
     r"^python -m compileall",
     r"^python -m pip list",
     r"^python -m pip install",
+    # Dec 6 allowlist widening (#327): package version queries — the
+    # builder could install a package but not ask what versions exist
+    # (#318). Read-only PyPI queries; the denylist's --index-url floor
+    # still applies, so no custom index.
+    r"^python -m pip index versions\b",
+    r"^python -m pip show\b",
+    r"^python -m pip download\b",
     r"^python3? -c ",
+    # Dec 6 (#327): package version queries — npm view/list are the
+    # read-only counterparts of pip index/show. npm/node were
+    # allowlisted in #297; they resolve in the image (nodejs and npm
+    # are in the Dockerfile's apt step) and stay.
     r"^npm (install|ci)\b",
     r"^node\b",
+    r"^npm view\b",
+    r"^npm list\b",
     r"^grep ",
     r"^rg ",
+    # Dec 6 (#327): read-only inspection — find, diff, stat, du,
+    # checksums, od, file. These are diagnostics; the denylist gains
+    # find's destructive forms (-exec, -delete, ...) so find cannot
+    # execute or delete. `file` needs the file package in the image
+    # (Dockerfile); find/diff need findutils/diffutils.
+    r"^find\b",
+    r"^diff\b",
+    r"^stat\b",
+    r"^du\b",
+    r"^md5sum\b",
+    r"^sha256sum\b",
+    r"^od\b",
+    r"^file\b",
+    # Dec 6 (#327): text processing — the standard toolkit. sort/uniq/
+    # awk/cut/tr compose with pipelines (see _builder_shell_decision);
+    # sed is -n only (print a range) — in-place edits go through the
+    # edit tool, and sed -i is denied below.
+    r"^sort\b",
+    r"^uniq\b",
+    r"^awk\b",
+    r"^sed -n\b",
+    r"^cut\b",
+    r"^tr\b",
     r"^ls ",
     r"^cat ",
     r"^head ",
@@ -163,6 +199,20 @@ _SHELL_POLICY_DENYLIST = (
     r"^env\b",
     r"^printenv\b",
     r"\.ssh/|id_ed25519|id_rsa|\.pem\b|\.env\b",
+    # Dec 6 (#327): find must not execute or delete — the -exec /
+    # -delete forms turn a read-only locator into an action.
+    r"\s-(exec|execdir|ok|delete|fls|fprint)\b",
+    # Dec 6 (#327): sed -i edits in place through the shell — edits go
+    # through the edit tool. The match stays inside the sed invocation
+    # (no crossing | or &) so a later segment's -i flag is not caught.
+    r"\bsed\b[^|&]*\s-i\b",
+    # Dec 6 (#327): the gh token file — readable from the builder shell
+    # today (mode 0600, same uid, GH_CONFIG_DIR in the clean env, cat
+    # and grep allowlisted). A text filter stops the casual read, not a
+    # builder constructing the path in Python; the deeper fix
+    # (separating the token from the builder-readable filesystem) is a
+    # separate hardening item.
+    r"hosts\.yml",
 )
 
 
@@ -777,6 +827,41 @@ def read_pr(repo: str, pr_number: int) -> str:
         # Tool calls may run in separate asyncio tasks sharing this context value.
         review.diff_read = True
     return result
+
+
+def read_issue(repo: str, number: int) -> str:
+    """Read an issue's title, body, state, labels, and comments.
+
+    The builder's read route for another issue's decision (the #322
+    fix: the builder needed #318's recommendation and its only route
+    was fetch_url to the API, blocked by policy). Scope-locked to the
+    crew repo; the rendered text is bounded at 20KB like fetch_url.
+    """
+    _check_repo(repo)
+    if type(number) is not int or number <= 0:
+        raise ValueError("expected a positive integer issue number")
+    issue = json.loads(_run([
+        "gh", "issue", "view", str(number), "--repo", repo,
+        "--json", "title,body,state,labels,comments",
+    ], raw_stdout=True))
+    labels = ", ".join(label["name"] for label in issue.get("labels", []))
+    body = issue.get("body") or ""
+    text = (
+        f"Title: {issue.get('title', '')}\n"
+        f"State: {issue.get('state', '')}\n"
+        f"Labels: {labels}\n\n{body}"
+    )
+    comments = issue.get("comments", [])
+    if comments:
+        rendered = "\n\n".join(
+            f"Comment by {comment.get('author', {}).get('login', '?')}:\n"
+            f"{comment.get('body', '')}"
+            for comment in comments
+        )
+        text += f"\n\nComments:\n{rendered}"
+    if len(text) > 20_000:
+        text = text[:20_000] + "\n\n[truncated: issue content exceeds the 20KB read bound]"
+    return text
 
 
 def _require_pr_footer(body: str) -> None:
@@ -1406,21 +1491,25 @@ def run_pytest(extra_args: str = "") -> str:
                                full_suite=args in ([], ["-q"]))
 
 
-def _shell_operator_positions(command: str) -> str | None:
-    """Return the first shell operator found outside quotes, or None.
+def _split_pipeline(command: str) -> tuple[list[str], str | None]:
+    """Split a command on pipeline operators, quote-aware.
 
-    Walks the command tracking quote state: inside single quotes
-    everything is literal; inside double quotes only ` and $( are
-    active; outside quotes ; | & > < ` $( and a newline all separate,
-    redirect, background, or substitute a command. A backslash escapes
-    the next character (outside single quotes). This is what the
-    framework's regex policy cannot see — regex cannot tell quoted
-    data from operators — and what a token check misses: `git status;
-    rm` has the `;` glued to `status;`, so no token equals `;`, yet a
-    real shell runs both commands. The old argv runner made that
-    harmless (no shell interpreted the string); the framework tool
-    runs a real shell, so the check must read the string like one.
+    Returns (segments, refused): segments is the list of commands
+    joined by `|` or `&&` (one element when there is no pipeline);
+    refused is the first non-pipeline operator found outside quotes
+    (`;`, `||`, `>`, `<`, backtick, `$(`, a newline, or a lone `&`),
+    or None. Single quotes are literal; inside double quotes only `
+    and $( are active; a backslash escapes the next character outside
+    single quotes. This is what the framework's regex policy cannot
+    see — regex cannot tell quoted data from operators — and what a
+    token check misses: `git status; rm` has the `;` glued to
+    `status;`, so no token equals `;`, yet a real shell runs both
+    commands. The old argv runner made that harmless (no shell
+    interpreted the string); the framework tool runs a real shell, so
+    the check must read the string like one.
     """
+    segments: list[str] = []
+    current: list[str] = []
     state = "plain"  # plain | single | double
     i = 0
     while i < len(command):
@@ -1428,63 +1517,132 @@ def _shell_operator_positions(command: str) -> str | None:
         if state == "single":
             if ch == "'":
                 state = "plain"
+            current.append(ch)
             i += 1
             continue
         if ch == "\\" and state in ("plain", "double"):
-            i += 2  # escaped character is literal
+            current.append(command[i:i + 2])
+            i += 2
             continue
         if state == "double":
             if ch == '"':
                 state = "plain"
             elif ch == "`":
-                return "`"
+                return [], "`"
             elif ch == "$" and i + 1 < len(command) and command[i + 1] == "(":
-                return "$("
+                return [], "$("
+            current.append(ch)
             i += 1
             continue
         # plain state
         if ch == "'":
             state = "single"
+            current.append(ch)
         elif ch == '"':
             state = "double"
-        elif ch in ";|&><\n\r":
-            return ch
+            current.append(ch)
+        elif ch == "|":
+            if i + 1 < len(command) and command[i + 1] == "|":
+                return [], "||"
+            segments.append("".join(current))
+            current = []
+        elif ch == "&":
+            if i + 1 < len(command) and command[i + 1] == "&":
+                segments.append("".join(current))
+                current = []
+                i += 1
+            else:
+                return [], "&"
+        elif ch in ";><\n\r":
+            return [], ch
         elif ch == "`":
-            return "`"
+            return [], "`"
         elif ch == "$" and i + 1 < len(command) and command[i + 1] == "(":
-            return "$("
+            return [], "$("
+        else:
+            current.append(ch)
         i += 1
-    return None
+    segments.append("".join(current))
+    return segments, None
+
+
+def _script_denial(command: str, workdir: str | None) -> ShellDecision | None:
+    """Deny a script invocation that is not an eligible repo script.
+
+    Returns None when the command is not a script invocation, or when
+    it is an eligible script (under scripts/, a regular file, and
+    executable for direct invocation). A script path must not contain
+    parent traversal.
+    """
+    python_script = re.match(_PYTHON_SCRIPT, command)
+    script = python_script or re.match(_DIRECT_SCRIPT, command)
+    if not script:
+        return None
+    path = Path(script["path"])
+    if ".." in path.parts:
+        return ShellDecision("deny", "script path must not contain parent traversal")
+    try:
+        base = Path(workdir or Path.cwd()).resolve()
+        target = (base / path).resolve(strict=True)
+        if target.is_relative_to(base / "scripts") and target.is_file():
+            if python_script or os.access(target, os.X_OK):
+                return None
+    except (OSError, RuntimeError):
+        pass  # An unresolvable path is not eligible.
+    return ShellDecision("deny", "expected a regular script under scripts/ (executable for direct invocation)")
 
 
 def _builder_shell_decision(request: ShellRequest) -> ShellDecision | None:
-    """Veto shell operators and ineligible script paths after the allowlist."""
-    operator = _shell_operator_positions(request.command)
-    if operator is not None:
+    """Veto shell operators and ineligible script paths after the allowlist.
+
+    Pipelines (`|` and `&&`) are allowed when every segment is
+    allowlisted; `;`, `||`, `>`, `<`, backtick, `$(`, newlines, and a
+    lone `&` are still refused. A pipeline segment that matches a
+    script pattern must pass the same path eligibility as a
+    standalone script invocation. The segment check uses the same
+    allowlist patterns (case-insensitive, like the framework's own
+    evaluation) so a pipeline cannot smuggle a denied command past
+    the first segment.
+    """
+    segments, refused = _split_pipeline(request.command)
+    if refused is not None:
         logging.getLogger("crew.tools").warning(
             "builder shell refused command with shell operator %r: %r",
-            operator, request.command,
+            refused, request.command,
         )
         return ShellDecision(
             "deny",
-            f"refusing command with shell operator {operator!r}: {request.command!r}",
+            f"refusing command with shell operator {refused!r}: {request.command!r}",
         )
-    command = request.command.strip()
-    python_script = re.match(_PYTHON_SCRIPT, command)
-    script = python_script or re.match(_DIRECT_SCRIPT, command)
-    if script:
-        path = Path(script["path"])
-        if ".." in path.parts:
-            return ShellDecision("deny", "script path must not contain parent traversal")
-        try:
-            workdir = Path(request.workdir or Path.cwd()).resolve()
-            target = (workdir / path).resolve(strict=True)
-            if target.is_relative_to(workdir / "scripts") and target.is_file():
-                if python_script or os.access(target, os.X_OK):
-                    return None
-        except (OSError, RuntimeError):
-            pass  # An unresolvable path is not eligible.
-        return ShellDecision("deny", "expected a regular script under scripts/ (executable for direct invocation)")
+    if len(segments) == 1:
+        return _script_denial(request.command.strip(), request.workdir)
+    for segment in segments:
+        seg = segment.strip()
+        if not seg:
+            return ShellDecision(
+                "deny",
+                f"refusing pipeline with an empty segment: {request.command!r}",
+            )
+        # A pipeline segment is often a bare command (e.g. `| head`,
+        # `| cat`) — the allowlist patterns that require a trailing
+        # space (`^head `) would not match it. Check the segment with
+        # a trailing space appended too, so a bare command matches the
+        # same pattern its argument form does. This does not widen
+        # `^git ` to `git-apply` (the char after `git` is `-`, not a
+        # space), so the git-apply ban still holds; and `$`-anchored
+        # patterns (curl) still match on the un-spaced form.
+        if not any(
+            re.search(pattern, seg, re.IGNORECASE)
+            or re.search(pattern, seg + " ", re.IGNORECASE)
+            for pattern in _SHELL_POLICY_ALLOWLIST
+        ):
+            return ShellDecision(
+                "deny",
+                f"refusing pipeline segment that is not allowlisted: {seg!r}",
+            )
+        denial = _script_denial(seg, request.workdir)
+        if denial is not None:
+            return denial
     return None
 
 
@@ -1494,8 +1652,10 @@ def build_builder_shell_policy(grants=()) -> ShellPolicy:
     Evaluation order is the framework's (denylist, allowlist, custom):
     `git apply` is denied even though it starts with `git `, a command
     outside the allowlist is denied, and the custom callback refuses
-    standalone shell operators. pytest is not in the allowlist (see
-    _SHELL_POLICY_ALLOWLIST) — tests run only through run_pytest.
+    standalone shell operators and pipelines with a non-allowlisted
+    segment (a pipeline of allowlisted commands is allowed). pytest is
+    not in the allowlist (see _SHELL_POLICY_ALLOWLIST) — tests run only
+    through run_pytest.
     `grants` is the tuple of allowlist regexes the planner granted for
     this task (validate_grants): they extend the allowlist for this
     task only and are checked against the denylist before they get
@@ -1585,6 +1745,7 @@ BUILD_FUNCTIONS = (
     search_files, git_status, fetch_url, install_package, delete_file, git_diff,
     move_file, copy_file,
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
+    read_issue,
 )
 BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
 REVIEW_TOOLS = [tool(f) for f in (
@@ -1600,6 +1761,7 @@ ALL_TOOLS = [tool(f) for f in (
     search_files, git_status, fetch_url, install_package, delete_file, git_diff,
     run_pytest, record_sign_off, check_review_sign_off,
     list_branches, list_open_prs, list_repo_files, pr_checks, read_pr,
+    read_issue,
 )]
 
 __all__ = [
@@ -1612,6 +1774,7 @@ __all__ = [
     "GRANT_CAPABILITIES", "validate_grants", "parse_grants", "parse_grant_reasons",
     "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
+    "read_issue",
     "task_branch_name", "ensure_task_branch",
     "ALLOWED_REPOS", "GHCR_IMAGE", "image_for_commit", "assert_repo_allowed",
     "READ_TOOLS", "BUILD_TOOLS", "REVIEW_TOOLS", "MERGE_TOOLS", "ALL_TOOLS",

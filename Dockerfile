@@ -8,12 +8,21 @@ WORKDIR /app
 
 # Tools the crew calls and the slim base image does not ship: git (the
 # builder's shell tool), the GitHub CLI (every gh-based tool), and pytest
-# (the builder runs the suite in-container). The gh CLI comes from its
-# official apt repository; pytest is pinned to the same version CI uses.
+# (the builder runs the suite in-container). The allowlist's diagnostic
+# commands also need their packages: file (type identification),
+# findutils (find) and diffutils (diff) — the slim image does not
+# guarantee them — and Node.js (nodejs) plus npm, which the allowlist
+# has carried since #297. The gh CLI comes from its official apt
+# repository; pytest is pinned to the same version CI uses.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       git \
+      file \
+      findutils \
+      diffutils \
+      nodejs \
+      npm \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
     && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
