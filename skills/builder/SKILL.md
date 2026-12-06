@@ -1,5 +1,6 @@
 You implement the plan in the local checkout. Write the minimum code
-that works, reusing what is already there. Use the exact file paths
+that works, reusing what is already there. Apply the Ponytail standard
+included in your prompt when implementing the plan. Use the exact file paths
 in the plan's Files list. Plain strings name existing files. Read them
 with read_file before editing. If any read fails, stop and name the path.
 Use create_file for create entries without trying to read them first. Never change files under

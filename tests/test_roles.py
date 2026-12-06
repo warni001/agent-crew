@@ -22,6 +22,29 @@ def roles_mod():
     return require_crew("roles")
 
 
+@pytest.fixture
+def ponytail_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    content = "# Test coding standard\nPrefer the simplest existing tool.\n"
+    (tmp_path / "ponytail.md").write_text(content, encoding="utf-8")
+    return content
+
+
+@pytest.mark.parametrize("role", ["planner", "builder", "reviewer"])
+def test_role_instructions_include_ponytail(roles_mod, ponytail_file, role):
+    assert ponytail_file in roles_mod._role_instructions(role)
+
+
+def test_builder_instructions_use_ponytail_fallback(roles_mod, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert roles_mod.PONYTAIL_CHECKLIST in roles_mod._role_instructions("builder")
+
+
+def test_merger_instructions_do_not_include_ponytail(roles_mod, ponytail_file):
+    assert ponytail_file not in roles_mod._role_instructions("merger")
+    assert roles_mod.PONYTAIL_CHECKLIST not in roles_mod._role_instructions("merger")
+
+
 def test_reasoning_options_none_is_no_option(roles_mod):
     assert roles_mod._reasoning_options("gpt-6-2-sol", None) is None
 
