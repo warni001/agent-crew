@@ -1317,13 +1317,15 @@ def test_issue_with_new_blocker_is_not_runnable(main_mod, blocked_queue):
     pytest.param({"rationale": " "}, id="missing-rationale"),
     pytest.param({"evidence": "Not an observed error"}, id="unsupported-evidence"),
 ])
-def test_planner_stall_diagnosis_filing(main_mod, feedback_mod, blocked_queue, monkeypatch, overrides):
+def test_planner_stall_diagnosis_filing(main_mod, feedback_mod, blocked_queue, monkeypatch, tmp_path, overrides):
     config, ledger, source, _, _, _, settings, _ = blocked_queue
     settings["linked"] = False
     source.update(title="[ship] Split role instructions into skills",
                   body="Create skills/planner/SKILL.md for the planner procedure.")
     original = source["body"]
     roles = require_crew("roles")
+    # The builder image may predate the diagnosis skill in the checkout.
+    monkeypatch.setattr(roles, "_IMAGE_ASSETS", tmp_path / "absent-image")
     # Decision tail from 41aa723^: #204's gate had no create representation.
     old_gate = '''\
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):

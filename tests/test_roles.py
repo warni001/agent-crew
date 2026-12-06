@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -49,7 +48,7 @@ def test_merger_instructions_do_not_include_ponytail(roles_mod, ponytail_file):
 @pytest.mark.parametrize("role", ["auditor", "diagnosis"])
 @pytest.mark.parametrize("reply_kind", ["valid", "non-JSON", "invalid fields"])
 def test_diagnostic_turn_loads_skill_and_validates_reply(
-    roles_mod, tmp_path, monkeypatch, role, reply_kind
+    roles_mod, repo_root, tmp_path, monkeypatch, role, reply_kind
 ):
     monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "absent-image")
     config = roles_mod.CrewConfig()
@@ -64,7 +63,7 @@ def test_diagnostic_turn_loads_skill_and_validates_reply(
             config, task="Fix X", behavior="Expected behavior", failing_test="test_x", evidence="Failure"
         )
     else:
-        monkeypatch.setattr(roles_mod, "list_repo_files", lambda: "crew/orchestration.py")
+        monkeypatch.setattr(roles_mod, "list_repo_files", lambda: "crew/orchestration.py\n")
         reply = {
             "title": "Fix the loop",
             "evidence": "Failure",
@@ -88,9 +87,10 @@ def test_diagnostic_turn_loads_skill_and_validates_reply(
     monkeypatch.setattr(roles_mod, "make_chat_client", mock.Mock())
 
     assert asyncio.run(turn) == (reply if reply_kind == "valid" else None)
+    agent.run.assert_awaited_once()
     instructions = roles_mod._role_instructions(role)
-    skill = Path(__file__).resolve().parents[1] / "skills" / role / "SKILL.md"
-    assert instructions.startswith(skill.read_text(encoding="utf-8").rstrip())
+    skill = (repo_root / "skills" / role / "SKILL.md").read_text(encoding="utf-8").rstrip()
+    assert skill and instructions.startswith(skill)
     assert "Scope lock: work only in warni001/agent-crew." in instructions
     assert factory.call_args.kwargs["instructions"] == instructions
 
