@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 import urllib.error
@@ -531,3 +532,152 @@ def test_git_diff_truncates(tools_mod, monkeypatch):
 def test_git_diff_rejects_outside_path(tools_mod, workdir):
     with pytest.raises(ValueError, match="outside the repo"):
         tools_mod.git_diff(path="../x")
+
+
+# --- GitHub RPC tools (#325; read_issue landed in #328) ---
+
+
+def test_open_issue_creates_issue_and_returns_url(tools_mod, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return "https://github.com/warni001/agent-crew/issues/400"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    url = tools_mod.open_issue(
+        "warni001/agent-crew", "Need a human decision", "The planner is stuck on X."
+    )
+    assert url == "https://github.com/warni001/agent-crew/issues/400"
+    assert calls == [
+        ["gh", "issue", "create", "--repo", "warni001/agent-crew",
+         "--title", "Need a human decision", "--body", "The planner is stuck on X."],
+    ]
+
+
+def test_open_issue_refuses_other_repos(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="scope lock"):
+        tools_mod.open_issue("someone-else/other-repo", "T", "B")
+
+
+def test_list_issues_defaults_to_open(tools_mod, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return '[{"number": 325, "title": "GitHub RPC tools", "labels": []}]'
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    out = tools_mod.list_issues("warni001/agent-crew")
+    assert "325" in out
+    assert calls == [
+        ["gh", "issue", "list", "--repo", "warni001/agent-crew",
+         "--state", "open", "--json", "number,title,labels"],
+    ]
+
+
+def test_list_issues_filters_by_label_and_search(tools_mod, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return "[]"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    tools_mod.list_issues("warni001/agent-crew", label="crew-task", query="allowlist")
+    assert calls == [
+        ["gh", "issue", "list", "--repo", "warni001/agent-crew",
+         "--state", "open", "--json", "number,title,labels",
+         "--label", "crew-task", "--search", "allowlist"],
+    ]
+
+
+def test_list_issues_rejects_bad_state(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="open, closed, or all"):
+        tools_mod.list_issues("warni001/agent-crew", state="bogus")
+
+
+def test_list_issues_refuses_other_repos(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="scope lock"):
+        tools_mod.list_issues("someone-else/other-repo")
+
+
+def test_pr_comments_returns_reviews_and_comments(tools_mod, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return json.dumps(dict(
+            reviews=[
+                {"author": {"login": "muse-code-agent"}, "state": "CHANGES_REQUESTED",
+                 "body": "The tests are correct; only the CI prerequisite blocks."},
+            ],
+            comments=[
+                {"author": {"login": "warni001"}, "body": "Rebased onto main."},
+            ],
+        ))
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    out = tools_mod.pr_comments("warni001/agent-crew", 319)
+    assert calls == [
+        ["gh", "pr", "view", "319", "--repo", "warni001/agent-crew",
+         "--json", "reviews,comments"],
+    ]
+    assert "Review by muse-code-agent (CHANGES_REQUESTED):" in out
+    assert "The tests are correct" in out
+    assert "Comment by warni001:" in out
+    assert "Rebased onto main." in out
+
+
+def test_pr_comments_rejects_bad_number(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="positive integer"):
+        tools_mod.pr_comments("warni001/agent-crew", 0)
+
+
+def test_pr_comments_refuses_other_repos(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="scope lock"):
+        tools_mod.pr_comments("someone-else/other-repo", 1)
+
+
+def test_comment_on_issue_posts_and_returns_url(tools_mod, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return "https://github.com/warni001/agent-crew/issues/325#issuecomment-1"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    out = tools_mod.comment_on_issue(
+        "warni001/agent-crew", 325, "Question: which order should these land in?"
+    )
+    assert "issuecomment-1" in out
+    assert calls == [
+        ["gh", "issue", "comment", "325", "--repo", "warni001/agent-crew",
+         "--body", "Question: which order should these land in?"],
+    ]
+
+
+def test_comment_on_issue_rejects_bad_number(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="positive integer"):
+        tools_mod.comment_on_issue("warni001/agent-crew", -1, "x")
+
+
+def test_comment_on_issue_refuses_other_repos(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "")
+    with pytest.raises(ValueError, match="scope lock"):
+        tools_mod.comment_on_issue("someone-else/other-repo", 1, "x")
+
+
+def test_github_rpc_tools_are_in_builder_toolset(tools_mod):
+    names = [t.name for t in tools_mod.BUILD_TOOLS]
+    for name in ("open_issue", "list_issues", "pr_comments", "comment_on_issue"):
+        assert name in names
+    all_names = [t.name for t in tools_mod.ALL_TOOLS]
+    for name in ("open_issue", "list_issues", "pr_comments", "comment_on_issue"):
+        assert name in all_names
