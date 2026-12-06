@@ -32,18 +32,28 @@ not match and will be denied.
 
 The plan is the behavior specification; the tests are derived from it.
 After the Files list, describe the desired behavior in a `Behavior:`
-section: at least two Given/When/Then scenarios, each naming a
-starting state, one action, and an observable outcome with a concrete
-value (a number, a quoted string, or a backticked literal), plus at
-least one negative case (a scenario saying what must NOT happen).
-A vague outcome ("handles failures gracefully") is not a behavior
-description — the plan gate rejects it and you are asked to re-plan.
-Example:
+section with at least two plain Gherkin `Scenario:` blocks, each with
+explicit `Given`, `When`, and `Then` steps on separate lines. At least
+one scenario must show what must not happen. The gate detects negative
+cases by whole words in step text (`not`, `never`, `no`, `without`,
+`fails`, `rejects`, `refuses`, `cannot`), ignoring case. Each other
+scenario needs a digit, double quote, or backtick in its `Then` text
+for a concrete outcome. Put explanatory prose outside the section.
+Do not include fences, bullets, a `Feature:` header, or a separate
+`Negative:` heading in the plan. `Grants:` starts the next section.
+
+```gherkin
 Behavior:
-- Given the repo at main, When the crew runs the task, Then 1 PR is opened with a draft.
-- Given a failing test, When the builder runs the suite, Then the failure is reported, not hidden.
-Negative:
-- Given no open PR, When the reviewer runs, Then 0 reviews are recorded.
+  Scenario: Deliver a change
+    Given the repo at main
+    When the crew runs the task
+    Then 1 draft PR is opened
+
+  Scenario: Review without a PR
+    Given an empty list of open PRs
+    When the reviewer runs
+    Then the reviewer does not record a review
+```
 
 Declare per-task tool grants on a `Grants:` line (a JSON array of
 capability names), for example `Grants: ["pip_install", "curl_get"]`.

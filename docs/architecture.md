@@ -13,7 +13,7 @@ flowchart TD
     DISP["Dispatch Table<br/>CrewLedgerEvents, partition 'dispatch'"]
     BATCH["Batch Job<br/>python -m crew --run-batch<br/>one-shot, then exits"]
     ROUTER["Router: _run_task state machine<br/>named, logged transitions<br/>over planner, builder, reviewer, merger"]
-    PLAN["Planner - GPT-6.2 Sol<br/>BDD Behavior: Given/When/Then<br/>concrete values + negative case<br/>Grants: + GrantReasons: per task"]
+    PLAN["Planner - GPT-6.2 Sol<br/>Behavior: Gherkin Scenario blocks<br/>concrete values + negative case<br/>Grants: + GrantReasons: per task"]
     GATE["Plan gate: verified plan<br/>or re-plan; a question escalates<br/>to a stall (planner_question)"]
     BUILD["Builder - GPT-6.2 Sol<br/>sandboxed (diagram 2)<br/>implements, tests, opens the PR<br/>at most 3 invocations"]
     AUDIT["Audit turn - tool-free<br/>planner's model, strict JSON<br/>verdict + prescription<br/>always routes to the planner"]
@@ -56,7 +56,7 @@ Notes:
 - The webhook is a wake-up ping, not delivery. A cold start loses the payload, and the startup-pull recovers the work — that is the guarantee underneath.
 - The `crew-task` label is the authorization. The crew never tags its own fix issues.
 - The router is a state machine, not a chain: a failure re-runs only the failed role (with an audit and a re-plan first for the builder), never the whole run. Each agent runs on its own fresh session and receives only the previous agent's response messages.
-- The plan gate requires a `Behavior:` section (Given/When/Then with concrete values plus a negative case) and a `Grants:` line with a `GrantReasons:` line. The planner grants tools per task; the hard denylist (env/printenv, git apply, credential access, custom package indexes) wins over any grant, and a grant for a denylisted tool stalls as `grant_denied`.
+- The plan gate parses Gherkin `Scenario:` blocks in `Behavior:` and checks for concrete outcomes and a negative case. See the [plan Behavior format](crew-instructions.md#plan-behavior-format) for an example. Plans also declare `Grants:` and `GrantReasons:`. The planner grants tools per task; the hard denylist (env/printenv, git apply, credential access, custom package indexes) wins over any grant, and a grant for a denylisted tool stalls as `grant_denied`.
 - Every failure carries a structured signature — (gate, target, reason code) — from one shared registry in `crew/codes.py`. A failure no code covers is `unclassified`, and `unclassified` never matches anything, so it cannot false-positive a loop. The audit turn judges the failing test against the behavior in the plan (BDD, not TDD) and always routes to the planner; a retry without an audit and a re-plan is a repeat, and the router does not do it.
 - A run stalls only when the per-task spend ($3.00) or time (59 min) cap is exhausted, the planner escalates a question, the router detects a loop, the builder exhausts its 3 invocations (`builder_failed`), or a grant is denied. On a stall the debugger turn runs, and the diagnostic carries the failing excerpt itself — bounded at 4 KB, truncated, secrets-redacted. A shell-policy denial names the exact denied command in the stall evidence (#298).
 - Every step writes ledger events to `CrewLedgerEvents` (`task_started`, `task_finished`, `spend`, `review_sign_off`, `smoke`). The ledger is the real-time cost source. Spend snapshots carry `by_model` and, for runs after the #294 deploy, `by_role` — the per-role cost breakdown, forward-only.
