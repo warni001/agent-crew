@@ -37,6 +37,87 @@ def _decide(tools_mod, command):
     )
 
 
+def test_policy_allows_model_price_refresh(tools_mod, repo_root, monkeypatch):
+    monkeypatch.chdir(repo_root)
+    command = "python3 scripts/refresh-model-prices.py --dry-run --model gpt-6-luna"
+    assert _decide(tools_mod, command).decision == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python scripts/rollback_watch.py --help",
+        "./scripts/crew-diag.sh",
+        "scripts/crew-diag.sh",
+    ],
+)
+def test_policy_allows_repo_scripts(tools_mod, repo_root, command):
+    policy = tools_mod.build_builder_shell_policy()
+    assert policy.evaluate(ShellRequest(command=command, workdir=str(repo_root))).decision == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "./deploy.sh",
+        "bash deploy.sh",
+        "./infra/deploy.sh",
+        "python3 crew/__main__.py --help",
+        "python3 other.py",
+        "python3 scripts/../other.py",
+        "python3 scripts/linked.py",
+        "python3 scripts/missing.py",
+        "python3 scripts/task.py/",
+        "python3 scripts/task.py'other'",
+        "python3 scripts/task.py*.py",
+        "./scripts/task.py",  # not executable
+    ],
+)
+def test_policy_denies_ineligible_scripts(tools_mod, tmp_path, command):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "task.py").touch(mode=0o600)
+    outside = tmp_path / "other.py"
+    outside.touch()
+    (scripts / "linked.py").symlink_to(outside)
+    policy = tools_mod.build_builder_shell_policy()
+    assert policy.evaluate(ShellRequest(command=command, workdir=str(tmp_path))).decision == "deny"
+
+
+def test_policy_denies_symlinked_scripts_root(tools_mod, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "task.py").touch()
+    (tmp_path / "scripts").symlink_to(other, target_is_directory=True)
+    policy = tools_mod.build_builder_shell_policy()
+    request = ShellRequest(command="python3 scripts/task.py", workdir=str(tmp_path))
+    assert policy.evaluate(request).decision == "deny"
+
+
+@pytest.mark.parametrize(
+    "args, reason",
+    [("--file .env", "denylist"), ("; pwd", "operator")],
+)
+def test_script_commands_keep_policy_checks(tools_mod, repo_root, args, reason):
+    policy = tools_mod.build_builder_shell_policy()
+    request = ShellRequest(command=f"./scripts/crew-diag.sh {args}", workdir=str(repo_root))
+    decision = policy.evaluate(request)
+    assert decision.decision == "deny"
+    assert reason in decision.reason
+
+
+@pytest.mark.parametrize("command", ["python3 scripts/task.py", "./scripts/task.py"])
+def test_shell_runs_script_in_configured_workdir(tools_mod, tmp_path, command):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    script = scripts / "task.py"
+    script.write_text("#!/usr/bin/env python3\nprint('script ran')\n", encoding="utf-8")
+    script.chmod(0o700)
+    shell = tools_mod.build_builder_shell(workdir=str(tmp_path), env={"PATH": _shell_path()})
+    result = asyncio.run(shell.as_function().func(command))
+    assert result.splitlines()[0] == "script ran"
+
+
 @pytest.mark.parametrize(
     "command",
     [
