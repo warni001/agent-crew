@@ -1507,6 +1507,113 @@ def git_diff(ref: str | None = None, path: str | None = None, max_bytes: int = 2
     return out
 
 
+def commit_and_push(message: str) -> str:
+    """Stage all changes, commit, push to the task branch, verify the push.
+
+    Replaces the three shell calls the builder ends every task with
+    (`git add -A`, `git commit -m`, `git push`), with validation the
+    shell calls never had: the message must not be empty, and the
+    checkout must be on a task branch (`crew/task-*`). The builder
+    never implements on main and never creates a branch, so main and
+    any non-task branch are refused. After the push, the local head
+    SHA is compared against the remote head for the branch — the push
+    is only reported as done when they match.
+    """
+    if not message or not message.strip():
+        raise ValueError("commit message must not be empty")
+    branch = _run(["git", "branch", "--show-current"])
+    if not branch:
+        raise ValueError("refusing to commit from a detached HEAD")
+    if branch == "main" or not _BRANCH_RE.fullmatch(branch):
+        raise ValueError(
+            f"refusing to commit and push from {branch!r} — task branches only"
+        )
+    if not _run(["git", "status", "--short"]):
+        raise ValueError(f"nothing to commit on {branch}")
+    _run(["git", "add", "-A"])
+    _run(["git", "commit", "-m", message])
+    _run(["git", "push", "origin", branch])
+    head = _run(["git", "rev-parse", "HEAD"])
+    remote = _run(["git", "ls-remote", "origin", branch])
+    remote_sha = remote.split()[0] if remote.split() else ""
+    if remote_sha != head:
+        raise RuntimeError(
+            f"push verification failed on {branch}: local head {head} "
+            f"does not match origin {remote_sha or '(no ref)'}"
+        )
+    return f"committed and pushed {head} on {branch}"
+
+
+def git_show(ref: str, path: str | None = None, max_bytes: int = 20000) -> str:
+    """A single commit's diff, optionally limited to one path.
+
+    Replaces `git show <ref>` when the builder investigates an
+    earlier attempt's commit. Read-only and deterministic. The output
+    is bounded at `max_bytes` and says when it is truncated, like
+    git_diff. `git_diff` covers worktree-vs-ref; this covers a
+    commit's own changes.
+    """
+    if not ref or not ref.strip():
+        raise ValueError("git_show needs a ref")
+    if max_bytes < 1:
+        raise ValueError(f"max_bytes must be at least 1, got {max_bytes}")
+    cmd = ["git", "show", ref]
+    if path:
+        target = _inside_repo(path)
+        relative = target.relative_to(_repo_root())
+        cmd += ["--", "." if relative == Path(".") else str(relative)]
+    out = _run(cmd, max_output=max_bytes + 1)
+    if not out:
+        return "(no differences)"
+    if len(out) > max_bytes:
+        return out[:max_bytes] + f"\n... (truncated to {max_bytes} bytes)"
+    return out
+
+
+def git_blame(path: str, start_line: int, end_line: int) -> str:
+    """Who last touched a line range — failure archaeology.
+
+    Replaces `git blame -L <start>,<end> -- <path>` when the builder
+    investigates a failing line. Read-only and deterministic. The
+    output is bounded by the tool's default output cap.
+    """
+    if type(start_line) is not int or type(end_line) is not int:
+        raise ValueError("blame lines must be integers")
+    if start_line < 1 or end_line < start_line:
+        raise ValueError(
+            "blame range must start at 1 or later and end at or after "
+            f"the start, got {start_line}-{end_line}"
+        )
+    target = _inside_repo(path)
+    if not target.is_file():
+        raise ValueError(f"git_blame needs a file, got {path!r}")
+    relative = target.relative_to(_repo_root())
+    return _run([
+        "git", "blame", "-L", f"{start_line},{end_line}", "--",
+        str(relative),
+    ])
+
+
+def git_restore(path: str) -> str:
+    """Discard local changes to a file, restoring it from HEAD.
+
+    Replaces `git restore --source=HEAD --staged --worktree -- <path>`
+    when an edit leaves a file in a broken state — recover without
+    re-reading and re-creating it. The protected-path guard
+    (`_refuse_protected_path`) applies here and at the worker layer.
+    Untracked files have no HEAD version to restore; use delete_file
+    for those.
+    """
+    _refuse_protected_path(path)
+    target = _inside_repo(path)
+    relative = target.relative_to(_repo_root())
+    _run([
+        "git", "restore", "--source=HEAD", "--staged", "--worktree",
+        "--", str(relative),
+    ])
+    return f"restored {path} from HEAD"
+
+
 # The builder and its tool calls can run in separate asyncio tasks.
 # Share the set by reference, and bind it only during the builder attempt.
 _pytest_failures: ContextVar[set[str] | None] = ContextVar("pytest_failures", default=None)
@@ -1822,6 +1929,7 @@ BUILD_FUNCTIONS = (
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
     read_issue,
     open_issue, list_issues, pr_comments, comment_on_issue,
+    commit_and_push, git_show, git_blame, git_restore, list_repo_files,
 )
 BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
 REVIEW_TOOLS = [tool(f) for f in (
@@ -1839,6 +1947,7 @@ ALL_TOOLS = [tool(f) for f in (
     list_branches, list_open_prs, list_repo_files, pr_checks, read_pr,
     read_issue,
     open_issue, list_issues, pr_comments, comment_on_issue,
+    commit_and_push, git_show, git_blame, git_restore,
 )]
 
 __all__ = [
@@ -1853,6 +1962,7 @@ __all__ = [
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "read_issue",
     "open_issue", "list_issues", "pr_comments", "comment_on_issue",
+    "commit_and_push", "git_show", "git_blame", "git_restore",
     "task_branch_name", "ensure_task_branch",
     "ALLOWED_REPOS", "GHCR_IMAGE", "image_for_commit", "assert_repo_allowed",
     "READ_TOOLS", "BUILD_TOOLS", "REVIEW_TOOLS", "MERGE_TOOLS", "ALL_TOOLS",
