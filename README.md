@@ -220,7 +220,7 @@ may need network access to download packages.
 
 ```bash
 python3.14 -m venv .venv
-.venv/bin/pip install -r requirements.txt pytest==9.2.0
+.venv/bin/pip install -r requirements.txt -r requirements-test.txt
 ```
 
 Run the tests offline from the repo root. You do not need Azure or GitHub
