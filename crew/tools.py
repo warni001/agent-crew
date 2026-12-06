@@ -117,7 +117,15 @@ _MAX_OUTPUT = 20_000
 # diagnostic needs behind it buys no security — it only creates
 # stalls (the #289 loop, where the builder was denied while
 # investigating a file it had already edited).
+# shortcut: accept literal shell words only; use argv-based execution if
+# script filenames must include spaces or shell metacharacters.
+# The framework compiles string patterns case-insensitively by default.
+_SCRIPT_PATH = r"(?:\./)?scripts/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+"
+_PYTHON_SCRIPT = rf"^(?-i:python3?[ \t]+(?P<path>{_SCRIPT_PATH}\.py))(?=[ \t]|\Z)"
+_DIRECT_SCRIPT = rf"^(?-i:(?P<path>{_SCRIPT_PATH}))(?=[ \t]|\Z)"
 _SHELL_POLICY_ALLOWLIST = (
+    _PYTHON_SCRIPT,
+    _DIRECT_SCRIPT,
     r"^git ",
     r"^python -m compileall",
     r"^python -m pip list",
@@ -1449,17 +1457,8 @@ def _shell_operator_positions(command: str) -> str | None:
     return None
 
 
-def _shell_operator_decision(request: ShellRequest) -> ShellDecision | None:
-    """Quoting-aware operator check, run as the policy's custom callback.
-
-    Refuses any command containing a shell operator outside quotes
-    (see _shell_operator_positions). A `|` inside 'a|b' or a `;`
-    inside a quoted commit message is data, not an operator (the
-    Nov 28 #158 fix — a pipe alternation in a regex is data).
-    Returns None to let the allowlist decide. Refusals are logged,
-    not just returned: a refusal is a failed tool call too, and the
-    framework's result line for it carries no detail.
-    """
+def _builder_shell_decision(request: ShellRequest) -> ShellDecision | None:
+    """Veto shell operators and ineligible script paths after the allowlist."""
     operator = _shell_operator_positions(request.command)
     if operator is not None:
         logging.getLogger("crew.tools").warning(
@@ -1470,11 +1469,27 @@ def _shell_operator_decision(request: ShellRequest) -> ShellDecision | None:
             "deny",
             f"refusing command with shell operator {operator!r}: {request.command!r}",
         )
+    command = request.command.strip()
+    python_script = re.match(_PYTHON_SCRIPT, command)
+    script = python_script or re.match(_DIRECT_SCRIPT, command)
+    if script:
+        path = Path(script["path"])
+        if ".." in path.parts:
+            return ShellDecision("deny", "script path must not contain parent traversal")
+        try:
+            workdir = Path(request.workdir or Path.cwd()).resolve()
+            target = (workdir / path).resolve(strict=True)
+            if target.is_relative_to(workdir / "scripts") and target.is_file():
+                if python_script or os.access(target, os.X_OK):
+                    return None
+        except (OSError, RuntimeError):
+            pass  # An unresolvable path is not eligible.
+        return ShellDecision("deny", "expected a regular script under scripts/ (executable for direct invocation)")
     return None
 
 
 def build_builder_shell_policy(grants=()) -> ShellPolicy:
-    """The builder's shell policy: git-apply deny, allowlist, operator check.
+    """The builder's shell policy: denylist, allowlist, operator and path checks.
 
     Evaluation order is the framework's (denylist, allowlist, custom):
     `git apply` is denied even though it starts with `git `, a command
@@ -1489,7 +1504,7 @@ def build_builder_shell_policy(grants=()) -> ShellPolicy:
     return ShellPolicy(
         denylist=_SHELL_POLICY_DENYLIST,
         allowlist=_SHELL_POLICY_ALLOWLIST + tuple(grants),
-        custom=_shell_operator_decision,
+        custom=_builder_shell_decision,
     )
 
 
