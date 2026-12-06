@@ -570,6 +570,29 @@ def list_open_prs(repo: str, head: str = "") -> str:
     return _run(cmd)
 
 
+def list_issues(repo: str, label: str = "", state: str = "open", query: str = "") -> str:
+    """List issues as JSON (number, title, labels).
+
+    With `label`, only issues carrying it; with `query`, a `gh issue
+    list --search` query. The builder uses this to find related work
+    before starting a task. `gh` is not in the builder shell policy's
+    allowlist, so this check cannot be done with the shell — it needs
+    a tool.
+    """
+    _check_repo(repo)
+    if state not in ("open", "closed", "all"):
+        raise ValueError(f"issue state must be open, closed, or all, got {state!r}")
+    cmd = [
+        "gh", "issue", "list", "--repo", repo, "--state", state,
+        "--json", "number,title,labels",
+    ]
+    if label:
+        cmd += ["--label", label]
+    if query:
+        cmd += ["--search", query]
+    return _run(cmd)
+
+
 def list_repo_files() -> str:
     """List the repo-relative tracked files in the local checkout, one per line.
 
@@ -864,6 +887,33 @@ def read_issue(repo: str, number: int) -> str:
     return text
 
 
+def pr_comments(repo: str, pr_number: int) -> str:
+    """Read the reviews and comments on a PR.
+
+    read_pr returns title/body/diff only. The builder needs the
+    review threads the batch did not carry as text: earlier-attempt
+    PRs, CI bot threads. Scope-locked to the crew repo.
+    """
+    _check_repo(repo)
+    if type(pr_number) is not int or pr_number <= 0:
+        raise ValueError("expected a positive integer PR number")
+    pr = json.loads(_run([
+        "gh", "pr", "view", str(pr_number), "--repo", repo,
+        "--json", "reviews,comments",
+    ], raw_stdout=True))
+    parts: list[str] = []
+    for review in pr.get("reviews", []):
+        author = review.get("author", {}).get("login", "?")
+        parts.append(
+            f"Review by {author} ({review.get('state', '')}):\n"
+            f"{review.get('body', '')}"
+        )
+    for comment in pr.get("comments", []):
+        author = comment.get("author", {}).get("login", "?")
+        parts.append(f"Comment by {author}:\n{comment.get('body', '')}")
+    return "\n\n".join(parts)
+
+
 def _require_pr_footer(body: str) -> None:
     """Refuse a PR body that does not end with the Ponytail footer.
 
@@ -898,12 +948,37 @@ def open_pr(
     return _run(cmd)
 
 
+def open_issue(repo: str, title: str, body: str) -> str:
+    """Open an issue. Returns the issue URL.
+
+    The builder's route for needing a human (AGENTS.md tells it to
+    open a GitHub issue when it needs one). No label argument — the
+    crew files unlabeled, like its own issues. Scope-locked.
+    """
+    _check_repo(repo)
+    return _run([
+        "gh", "issue", "create", "--repo", repo,
+        "--title", title, "--body", body,
+    ])
+
+
 def comment_on_pr(repo: str, pr_number: int, body: str) -> str:
     """Comment on a pull request."""
     _check_repo(repo)
     return _run(
         ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", body]
     )
+
+
+def comment_on_issue(repo: str, number: int, body: str) -> str:
+    """Comment on an issue — the builder's own voice (questions,
+    findings), distinct from the batch's plan comments."""
+    _check_repo(repo)
+    if type(number) is not int or number <= 0:
+        raise ValueError("expected a positive integer issue number")
+    return _run([
+        "gh", "issue", "comment", str(number), "--repo", repo, "--body", body,
+    ])
 
 
 @contextmanager
@@ -1746,6 +1821,7 @@ BUILD_FUNCTIONS = (
     move_file, copy_file,
     run_pytest, open_pr, comment_on_pr, list_branches, list_open_prs, pr_checks,
     read_issue,
+    open_issue, list_issues, pr_comments, comment_on_issue,
 )
 BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
 REVIEW_TOOLS = [tool(f) for f in (
@@ -1762,6 +1838,7 @@ ALL_TOOLS = [tool(f) for f in (
     run_pytest, record_sign_off, check_review_sign_off,
     list_branches, list_open_prs, list_repo_files, pr_checks, read_pr,
     read_issue,
+    open_issue, list_issues, pr_comments, comment_on_issue,
 )]
 
 __all__ = [
@@ -1775,6 +1852,7 @@ __all__ = [
     "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "read_issue",
+    "open_issue", "list_issues", "pr_comments", "comment_on_issue",
     "task_branch_name", "ensure_task_branch",
     "ALLOWED_REPOS", "GHCR_IMAGE", "image_for_commit", "assert_repo_allowed",
     "READ_TOOLS", "BUILD_TOOLS", "REVIEW_TOOLS", "MERGE_TOOLS", "ALL_TOOLS",
