@@ -77,7 +77,7 @@ def _role_instructions(role: str) -> str:
     if role in ("planner", "builder"):
         parts.append(_LESSONS)
     parts.append(_VOICE)
-    if role == "reviewer":
+    if role in ("planner", "builder", "reviewer"):
         parts.append(load_ponytail())
     return "\n\n".join(parts)
 
