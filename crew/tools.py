@@ -1935,6 +1935,8 @@ BUILD_TOOLS = [tool(f) for f in BUILD_FUNCTIONS]
 REVIEW_TOOLS = [tool(f) for f in (
     read_repo_file, read_file, comment_on_pr, record_sign_off, pr_checks,
     read_pr, list_open_prs, check_review_sign_off,
+    view_file, search_files, git_status, git_blame, list_repo_files,
+    list_branches, read_issue, list_issues, pr_comments,
 )]
 MERGE_TOOLS = [tool(f) for f in (
     comment_on_pr, check_review_sign_off, pr_checks,

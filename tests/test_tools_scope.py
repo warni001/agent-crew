@@ -63,6 +63,15 @@ def test_planner_cannot_read_from_remote_ref(tools_mod):
     assert "read_repo_file" in [t.name for t in tools_mod.REVIEW_TOOLS]
 
 
+def test_reviewer_toolset_is_limited_to_review_and_read_tools(tools_mod):
+    assert sorted(t.name for t in tools_mod.REVIEW_TOOLS) == [
+        "check_review_sign_off", "comment_on_pr", "git_blame", "git_status",
+        "list_branches", "list_issues", "list_open_prs", "list_repo_files",
+        "pr_checks", "pr_comments", "read_file", "read_issue", "read_pr",
+        "read_repo_file", "record_sign_off", "search_files", "view_file",
+    ]
+
+
 def test_builder_can_open_prs(tools_mod):
     """The builder must be able to open PRs for the branches it pushes:
     the Round 4 run pushed three branches but opened no PRs because
