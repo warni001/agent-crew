@@ -123,17 +123,65 @@ def test_from_env_model_defaults_are_sol(config_mod, clean_env, monkeypatch):
     for var in (
         "CREW_MODEL_PLANNER",
         "CREW_MODEL_REVIEWER",
+        "CREW_MODEL_AUDITOR",
         "CREW_MODEL_BUILDER",
         "CREW_MODEL_MERGER",
         "CREW_MODEL_MANAGER",
+        "CREW_MODEL_REVIEWER_EFFORT",
+        "CREW_MODEL_AUDITOR_EFFORT",
     ):
         monkeypatch.delenv(var, raising=False)
     cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
     assert cfg.planner_model == "gpt-6-2-sol"
     assert cfg.reviewer_model == "gpt-6-2-sol"
+    # The auditor follows the reviewer when CREW_MODEL_AUDITOR is unset.
+    assert cfg.auditor_model == "gpt-6-2-sol"
     assert cfg.builder_model == "gpt-6-2-sol"
     assert cfg.merger_model == "gpt-6-2-sol"
     assert cfg.manager_model == "gpt-6-2-sol"
+    assert cfg.reviewer_effort is None
+    assert cfg.auditor_effort is None
+
+
+def test_from_env_auditor_follows_reviewer(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_REVIEWER", "gpt-6-luna")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.auditor_model == "gpt-6-luna"
+
+
+def test_from_env_auditor_explicit_wins(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_REVIEWER", "gpt-6-luna")
+    monkeypatch.setenv("CREW_MODEL_AUDITOR", "gpt-6-2-sol")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.auditor_model == "gpt-6-2-sol"
+
+
+def test_from_env_auditor_empty_follows_reviewer(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_REVIEWER", "gpt-6-luna")
+    monkeypatch.setenv("CREW_MODEL_AUDITOR", "")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.auditor_model == "gpt-6-luna"
+
+
+def test_from_env_effort_reads_and_auditor_follows(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_REVIEWER_EFFORT", "max")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.reviewer_effort == "max"
+    assert cfg.auditor_effort == "max"
+
+
+def test_from_env_auditor_effort_explicit_wins(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_REVIEWER_EFFORT", "max")
+    monkeypatch.setenv("CREW_MODEL_AUDITOR_EFFORT", "high")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.auditor_effort == "high"
+
+
+def test_validate_rejects_bad_effort(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_REVIEWER_EFFORT", "turbo")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    with pytest.raises(ValueError, match="CREW_MODEL_REVIEWER_EFFORT"):
+        cfg.validate()
 
 
 def test_no_secret_literals_in_crew_config_source(config_mod):

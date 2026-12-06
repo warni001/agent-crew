@@ -1,7 +1,12 @@
-"""Role agents. All four roles run on gpt-6-2-sol — the crew's model
+"""Role agents. All roles run on gpt-6-2-sol by default — the crew's model
 since the Nov 27 quota pools landed (1M TPM, Global Standard).
-The deployment name (gpt-6-2-sol) comes from config, overridable
-by env.
+The deployment name comes from config, overridable by env: the
+reviewer takes CREW_MODEL_REVIEWER, the audit turn takes
+CREW_MODEL_AUDITOR and otherwise follows the reviewer (the auditor
+is rarely called). Reasoning effort (CREW_MODEL_REVIEWER_EFFORT,
+CREW_MODEL_AUDITOR_EFFORT) rides the same roles via the Responses
+API ``reasoning`` option; the auditor's effort follows the
+reviewer's unless set.
 
 All API use below was verified against the installed packages
 (agent-framework 1.26.0, agent-framework-openai 1.18.2) — not written
@@ -17,11 +22,12 @@ import asyncio
 import inspect
 import json
 from pathlib import Path
+from typing import Any
 
 from agent_framework import Agent, BaseChatClient
 
-from .clients import build_chat_client
-from .config import CrewConfig
+from .clients import build_chat_client, parse_provider_model
+from .config import REASONING_EFFORTS, CrewConfig
 from .orchestration import _plan_read_problem
 from .sandbox import open_sandbox, remote_tools
 from .spend import check_task_cost, remaining_task_seconds
@@ -119,6 +125,30 @@ def make_chat_client(config: CrewConfig, model: str, role: str | None = None) ->
         litellm_api_key=config.azure_ai_api_key,
         role=role,
     )
+
+
+def _reasoning_options(model: str, effort: str | None) -> dict[str, Any] | None:
+    """default_options for one agent: the Responses API reasoning effort.
+
+    None effort means "no reasoning option" (the framework default).
+    The option only applies on the classic Azure endpoint: the
+    Responses API nests effort under ``reasoning``, while the
+    LiteLLM (Chat Completions) path takes ``reasoning_effort`` — an
+    unverified translation, so a set effort on an azure_ai/ model
+    fails loudly here instead of silently changing behaviour.
+    """
+    if effort is None:
+        return None
+    if effort not in REASONING_EFFORTS:
+        raise ValueError(
+            f"reasoning effort must be one of {sorted(REASONING_EFFORTS)}, got {effort!r}"
+        )
+    if parse_provider_model(model)[0] != "azure":
+        raise ValueError(
+            f"reasoning effort {effort!r} is only supported on the classic Azure endpoint; "
+            f"model {model!r} routes via LiteLLM"
+        )
+    return {"reasoning": {"effort": effort}}
 
 
 def _nonempty_line(value: object) -> bool:
@@ -220,11 +250,14 @@ async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
     one. The router delivers the verdict plus prescription to the
     planner as its next input; the audit always routes to the
     planner, never directly to the builder. Same pattern as
-    diagnose_stall: a tool-free diagnostic turn, no new agent, no
-    new model (the planner's model)."""
+    diagnose_stall: a tool-free diagnostic turn, no new agent; the
+    model is the auditor's (config.auditor_model, which follows the
+    reviewer unless CREW_MODEL_AUDITOR is set), at the auditor's
+    reasoning effort."""
     async with asyncio.timeout(remaining_task_seconds()):
         agent = Agent(
-            make_chat_client(config, config.planner_model, role="failure_audit"), name="failure_audit",
+            make_chat_client(config, config.auditor_model, role="failure_audit"), name="failure_audit",
+            default_options=_reasoning_options(config.auditor_model, config.auditor_effort),
             instructions=(
                 "Audit a builder failure in this repo's own crew loop. This is a BDD check, "
                 "not a TDD one: the behavior description is the authority, and the test is "
@@ -295,9 +328,11 @@ class _Roles(dict):
 def build_roles(config: CrewConfig) -> dict[str, Agent]:
     """The four role agents, in pipeline order.
 
-    No ``default_options`` override: the agents run on the framework
-    default, store=True (server-side Responses chaining). That is
-    safe here because the sequential orchestrator gives each agent
+    The agents run on the framework default, store=True (server-side
+    Responses chaining), except the reviewer: when a reasoning effort
+    is configured it rides as a ``reasoning`` default option (see
+    _reasoning_options). That is safe here because the sequential
+    orchestrator gives each agent
     its own chain and passes only the previous agent's response
     messages forward (chain_only_agent_responses=True) — a foreign
     tool transcript enters a fresh chain as a matched call+result
@@ -328,6 +363,7 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         instructions=_role_instructions("reviewer"),
         name="reviewer",
         tools=REVIEW_TOOLS,
+        default_options=_reasoning_options(config.reviewer_model, config.reviewer_effort),
     )
     merger = Agent(
         make_chat_client(config, config.merger_model, role="merger"),

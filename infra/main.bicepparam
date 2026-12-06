@@ -12,12 +12,25 @@ param deployModels = true
 // Model capacities (thousands of TPM) come from the environment so a
 // re-run never downgrades a capacity raised live by CLI: GPT_SOL_CAPACITY
 // default 500 is the live Sol capacity (raised Nov 28); GPT_MINI_CAPACITY
-// default 200; CLAUDE_CAPACITY default 10. readEnvironmentVariable only
-// returns strings, so the defaults are string literals wrapped in int().
+// default 200; CLAUDE_CAPACITY default 10; GPT_LUNA_CAPACITY default 500,
+// mirroring Sol (the Luna pool is 1M TPM, portal Dec 5, 2026).
+// readEnvironmentVariable only returns strings, so the defaults are
+// string literals wrapped in int().
 param gptMiniCapacity = int(readEnvironmentVariable('GPT_MINI_CAPACITY', '200'))
 param gptSolCapacity = int(readEnvironmentVariable('GPT_SOL_CAPACITY', '500'))
+param gptLunaCapacity = int(readEnvironmentVariable('GPT_LUNA_CAPACITY', '500'))
 param claudeCapacity = int(readEnvironmentVariable('CLAUDE_CAPACITY', '10'))
 param claudeModelVersion = '1'
+
+// Role models and reasoning effort come from the environment the same
+// way (deploy.sh sources a repo-root .env). Empty auditor/effort
+// values mean "follow the reviewer" (crew/config.py); the unset-blanks
+// handling in deploy.sh does not apply here — these are strings, and
+// '' is a meaningful default, not a failed int() conversion.
+param crewModelReviewer = readEnvironmentVariable('CREW_MODEL_REVIEWER', 'gpt-6-2-sol')
+param crewModelAuditor = readEnvironmentVariable('CREW_MODEL_AUDITOR', '')
+param crewModelReviewerEffort = readEnvironmentVariable('CREW_MODEL_REVIEWER_EFFORT', '')
+param crewModelAuditorEffort = readEnvironmentVariable('CREW_MODEL_AUDITOR_EFFORT', '')
 
 // deploy.sh supplies the verified commit image and a unique suffix.
 // Without these inputs the placeholder image and no custom suffix apply.

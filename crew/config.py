@@ -19,6 +19,11 @@ ALLOWED_REPO = "warni001/agent-crew"
 class ConfigError(ValueError):
     """Raised when required config is missing or empty."""
 
+
+# Responses API reasoning-effort ladder (OpenAIChatOptions.reasoning).
+# Shared by config validation and the roles that pass it through.
+REASONING_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
 # Chat calls go to the classic Azure OpenAI endpoint
 # (https://<account>.openai.azure.com), NOT the Foundry project
 # endpoint — proven live Nov 19: the project endpoint returns HTTP
@@ -90,6 +95,16 @@ class CrewConfig:
     github_token: str = ""  # From Key Vault at runtime; never logged.
     planner_model: str = "gpt-6-2-sol"  # Deployment name, not model name.
     reviewer_model: str = "gpt-6-2-sol"
+    # The audit turn's model (env CREW_MODEL_AUDITOR). Empty means
+    # "follow the reviewer": the auditor is rarely called, so it
+    # rides the reviewer's model unless told otherwise.
+    auditor_model: str = "gpt-6-2-sol"
+    # Reasoning effort for the reviewer (env CREW_MODEL_REVIEWER_EFFORT)
+    # and the auditor (env CREW_MODEL_AUDITOR_EFFORT, else the
+    # reviewer's). None means "no reasoning option" — the framework
+    # default. Values are the Responses API effort ladder.
+    reviewer_effort: str | None = None
+    auditor_effort: str | None = None
     builder_model: str = "gpt-6-2-sol"
     merger_model: str = "gpt-6-2-sol"
     manager_model: str = "gpt-6-2-sol"  # Unused under sequential
@@ -187,6 +202,10 @@ class CrewConfig:
             receiver_port = int(env.get("CREW_RECEIVER_PORT", str(cls.receiver_port)))
         except ValueError as exc:
             raise ConfigError("CREW_RECEIVER_PORT must be an integer") from exc
+        reviewer_model = env.get("CREW_MODEL_REVIEWER", "gpt-6-2-sol")
+        reviewer_effort = env.get("CREW_MODEL_REVIEWER_EFFORT") or None
+        auditor_model = env.get("CREW_MODEL_AUDITOR") or reviewer_model
+        auditor_effort = env.get("CREW_MODEL_AUDITOR_EFFORT") or reviewer_effort
         return cls(
             max_tasks_per_poll=max_tasks_per_poll,
             repo=env.get("CREW_REPO", ALLOWED_REPO),
@@ -206,7 +225,10 @@ class CrewConfig:
             azure_resource_group=env.get("CREW_AZURE_RESOURCE_GROUP", ""),
             receiver_port=receiver_port,
             planner_model=env.get("CREW_MODEL_PLANNER", "gpt-6-2-sol"),
-            reviewer_model=env.get("CREW_MODEL_REVIEWER", "gpt-6-2-sol"),
+            reviewer_model=reviewer_model,
+            auditor_model=auditor_model,
+            reviewer_effort=reviewer_effort,
+            auditor_effort=auditor_effort,
             builder_model=env.get("CREW_MODEL_BUILDER", "gpt-6-2-sol"),
             merger_model=env.get("CREW_MODEL_MERGER", "gpt-6-2-sol"),
             manager_model=env.get("CREW_MODEL_MANAGER", "gpt-6-2-sol"),
@@ -254,6 +276,14 @@ class CrewConfig:
         ):
             if not math.isfinite(value) or value <= 0:
                 problems.append(f"{var} must be finite and > 0")
+        for var, value in (
+            ("CREW_MODEL_REVIEWER_EFFORT", self.reviewer_effort),
+            ("CREW_MODEL_AUDITOR_EFFORT", self.auditor_effort),
+        ):
+            if value is not None and value not in REASONING_EFFORTS:
+                problems.append(
+                    f"{var} must be one of {sorted(REASONING_EFFORTS)}, got {value!r}"
+                )
         if problems:
             raise ValueError("; ".join(problems))
 
