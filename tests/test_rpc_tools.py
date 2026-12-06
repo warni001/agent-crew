@@ -681,3 +681,194 @@ def test_github_rpc_tools_are_in_builder_toolset(tools_mod):
     all_names = [t.name for t in tools_mod.ALL_TOOLS]
     for name in ("open_issue", "list_issues", "pr_comments", "comment_on_issue"):
         assert name in all_names
+
+
+# --- Builder workflow RPC tools (#326; package_versions dropped) ---
+
+
+@pytest.fixture
+def git_repo_with_remote(tmp_path, monkeypatch):
+    """A working repo with a local bare repo as its origin, on a task branch."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "init", "--bare", str(remote)],
+        check=True, capture_output=True, text=True,
+    )
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    _git("init", "-b", "main")
+    _git("config", "user.name", "Offline Test")
+    _git("config", "user.email", "test@example.com")
+    _git("remote", "add", "origin", str(remote))
+    _write(workdir, "a.py", "x = 1\n")
+    _git("add", "a.py")
+    _git("commit", "-m", "start")
+    _git("push", "-u", "origin", "main")
+    _git("checkout", "-b", "crew/task-326")
+    return workdir
+
+
+def test_commit_and_push_commits_pushes_and_verifies(tools_mod, git_repo_with_remote):
+    _write(git_repo_with_remote, "a.py", "x = 2\n")
+    out = tools_mod.commit_and_push("Change x to 2")
+    head = _git("rev-parse", "HEAD").strip()
+    assert head in out
+    assert "crew/task-326" in out
+    remote_head = _git("ls-remote", "origin", "crew/task-326").split()[0]
+    assert remote_head == head
+    assert _git("status", "--short").strip() == ""
+
+
+def test_commit_and_push_refuses_empty_message(tools_mod, git_repo_with_remote):
+    _write(git_repo_with_remote, "a.py", "x = 2\n")
+    with pytest.raises(ValueError, match="must not be empty"):
+        tools_mod.commit_and_push("   ")
+
+
+def test_commit_and_push_refuses_main(tools_mod, git_repo_with_remote):
+    _git("checkout", "main")
+    _write(git_repo_with_remote, "a.py", "x = 2\n")
+    with pytest.raises(ValueError, match="task branches only"):
+        tools_mod.commit_and_push("Change x")
+
+
+def test_commit_and_push_refuses_non_task_branch(tools_mod, git_repo_with_remote):
+    _git("checkout", "-b", "feature/x")
+    _write(git_repo_with_remote, "a.py", "x = 2\n")
+    with pytest.raises(ValueError, match="task branches only"):
+        tools_mod.commit_and_push("Change x")
+
+
+def test_commit_and_push_refuses_nothing_to_commit(tools_mod, git_repo_with_remote):
+    with pytest.raises(ValueError, match="nothing to commit"):
+        tools_mod.commit_and_push("No changes here")
+
+
+def test_commit_and_push_refuses_mismatched_push(tools_mod, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["git", "branch"]:
+            return "crew/task-326"
+        if cmd[:2] == ["git", "status"]:
+            return " M a.py"
+        if cmd[:2] == ["git", "rev-parse"]:
+            return "aaa111aaa111aaa111aaa111aaa111aaa111aaa1"
+        if cmd[:2] == ["git", "ls-remote"]:
+            return "bbb222bbb222bbb222bbb222bbb222bbb222bbb2\trefs/heads/crew/task-326"
+        return ""
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="push verification failed"):
+        tools_mod.commit_and_push("Change x")
+    assert ["git", "add", "-A"] in calls
+    assert ["git", "commit", "-m", "Change x"] in calls
+    assert ["git", "push", "origin", "crew/task-326"] in calls
+
+
+def test_git_show_returns_commit_diff(tools_mod, git_repo):
+    _write(git_repo, "a.py", 'def hello():\n    return "changed"\n')
+    _git("add", "a.py")
+    _git("commit", "-m", "second")
+    sha = _git("rev-parse", "HEAD").strip()
+    out = tools_mod.git_show(sha)
+    assert "changed" in out
+    assert "needle here" in out
+
+
+def test_git_show_limited_to_path(tools_mod, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return "diff output"
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    assert tools_mod.git_show("abc1234", path="a.py") == "diff output"
+    assert seen["cmd"] == ["git", "show", "abc1234", "--", "a.py"]
+
+
+def test_git_show_truncates(tools_mod, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_run", lambda cmd, **kwargs: "d" * 25)
+    assert tools_mod.git_show("abc1234", max_bytes=10) == (
+        "d" * 10 + "\n... (truncated to 10 bytes)"
+    )
+
+
+def test_git_show_rejects_empty_ref(tools_mod):
+    with pytest.raises(ValueError, match="needs a ref"):
+        tools_mod.git_show("")
+
+
+def test_git_show_rejects_outside_path(tools_mod, workdir):
+    with pytest.raises(ValueError, match="outside the repo"):
+        tools_mod.git_show("abc1234", path="../x")
+
+
+def test_git_blame_returns_author_for_lines(tools_mod, git_repo):
+    out = tools_mod.git_blame("a.py", 1, 2)
+    assert "Offline Test" in out
+    assert "needle here" in out
+
+
+def test_git_blame_rejects_bad_range(tools_mod, git_repo):
+    with pytest.raises(ValueError, match="start at 1 or later"):
+        tools_mod.git_blame("a.py", 0, 2)
+    with pytest.raises(ValueError, match="start at 1 or later"):
+        tools_mod.git_blame("a.py", 2, 1)
+
+
+def test_git_blame_rejects_non_file(tools_mod, git_repo):
+    with pytest.raises(ValueError, match="needs a file"):
+        tools_mod.git_blame(".", 1, 2)
+
+
+def test_git_restore_discards_worktree_changes(tools_mod, git_repo):
+    _write(git_repo, "a.py", "mangled\n")
+    assert tools_mod.git_restore("a.py") == "restored a.py from HEAD"
+    assert (git_repo / "a.py").read_text(encoding="utf-8") == (
+        'def hello():\n    return "needle here"\n'
+    )
+
+
+def test_git_restore_discards_staged_changes(tools_mod, git_repo):
+    _write(git_repo, "a.py", "mangled\n")
+    _git("add", "a.py")
+    assert tools_mod.git_restore("a.py") == "restored a.py from HEAD"
+    assert (git_repo / "a.py").read_text(encoding="utf-8") == (
+        'def hello():\n    return "needle here"\n'
+    )
+    # The staged change to a.py is gone; the fixture's untracked files stay.
+    assert "a.py" not in _git("status", "--short")
+
+
+def test_git_restore_refuses_protected_path(tools_mod, git_repo):
+    with pytest.raises(ValueError, match="refusing protected path"):
+        tools_mod.git_restore(".github/workflows/ci.yml")
+    with pytest.raises(ValueError, match="refusing protected path"):
+        tools_mod.git_restore(".git/config")
+
+
+def test_git_restore_refuses_outside_repo(tools_mod, git_repo):
+    with pytest.raises(ValueError, match="outside the repo"):
+        tools_mod.git_restore("../x.py")
+
+
+def test_list_repo_files_is_in_builder_toolset(tools_mod, git_repo):
+    names = [t.name for t in tools_mod.BUILD_TOOLS]
+    assert "list_repo_files" in names
+    out = tools_mod.list_repo_files()
+    assert out.splitlines() == ["a.py", "b.py"]
+
+
+def test_workflow_rpc_tools_are_in_builder_toolset(tools_mod):
+    names = [t.name for t in tools_mod.BUILD_TOOLS]
+    for name in ("commit_and_push", "git_show", "git_blame", "git_restore",
+                 "list_repo_files"):
+        assert name in names
+    all_names = [t.name for t in tools_mod.ALL_TOOLS]
+    for name in ("commit_and_push", "git_show", "git_blame", "git_restore",
+                 "list_repo_files"):
+        assert name in all_names
