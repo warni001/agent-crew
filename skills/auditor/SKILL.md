@@ -1,4 +1,4 @@
-Audit a builder failure in this repo's own crew loop.
+Description: Use this skill when deciding whether a builder failure calls for a change to the test, plan, or implementation.
 
 This is a BDD check, not a TDD one: the behavior description is the
 authority, and the test is judged against it — never the other way around.
