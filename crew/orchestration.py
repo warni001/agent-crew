@@ -603,9 +603,9 @@ def _tool_blocked(response: Any) -> tuple[str, str] | None:
     marker is file content quoting it, not a denial (#289/#363 —
     the marker sits in this file's own source, so reading or
     diffing it matched). The denial means the builder is blocked
-    on a tool it does not have — the router routes to the planner
-    to choose a different approach, instead of letting the builder
-    keep hitting the policy. Returns (tool name, denial detail), or None
+    on a tool it does not have — the router routes to the planner,
+    which re-plans using the builder's existing tools and shell
+    policy, instead of letting the builder keep hitting the policy. Returns (tool name, denial detail), or None
     when the response carries no denial. The tool name is the
     signature's target; the detail names the denied command (see
     `_denial_detail`).
