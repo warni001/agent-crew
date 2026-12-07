@@ -292,6 +292,15 @@ _PROSE_FIRST_WORDS = (
 )
 
 
+# A call-shaped span is a code reference, not a command: a plan quotes
+# helper signatures (`shell_command_counts(issue_number, *,
+# decision="allow")`), and the gate stalled #371 by reading one as a
+# shell command. A shell command word never carries a paren — command
+# substitution `$(...)` and subshells `( ... )` already fail the
+# lowercase-start check below, so only identifier calls are newly skipped.
+_CALL_SHAPE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*\s*\(")
+
+
 def _shell_command_allowed(command: str) -> bool:
     """Allowlist-only check for one shell command (no denylist).
 
@@ -328,7 +337,8 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
     exists but the builder does not have it; anything else is a path
     or identifier and ignored), and a multi-word span starting with
     a lowercase command word is a shell command, checked segment by
-    segment against the allowlist only.
+    segment against the allowlist only. A span shaped like a call
+    (`name(...)`) is a signature, not a command, and is skipped.
     """
     builder_tools = {f.__name__ for f in tools.BUILD_FUNCTIONS}
     all_tools = {t.name for t in tools.ALL_TOOLS} | builder_tools
@@ -344,6 +354,8 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
             continue
         first = span.split(None, 1)[0]
         if not re.match(r"[a-z./]", span) or first in _PROSE_FIRST_WORDS:
+            continue
+        if _CALL_SHAPE.match(span):
             continue
         if not _shell_command_allowed(span):
             return PlanProblem(
