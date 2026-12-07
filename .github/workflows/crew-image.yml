@@ -225,6 +225,20 @@ jobs:
       # is visible, not silent.
       # Exit 2 (cannot verify, e.g. the deploy SP has no Storage Table
       # Data Reader yet) also fails the job, but rolls nothing back.
+      # Cache pip for the watch's Azure SDK install below: hosted
+      # runners are fresh VMs, so without this every deploy
+      # re-downloads both packages. Keyed on this workflow file —
+      # the pinned versions live in the install step, so any change
+      # to them invalidates the cache. Deliberately actions/cache
+      # rather than setup-python: this job runs on the system
+      # python3 and the cache dir is the same ~/.cache/pip either
+      # way, so no interpreter change.
+      - name: Cache pip for the watch's Azure SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-rollback-${{ hashFiles('.github/workflows/crew-image.yml') }}
+
       - name: Install the watch's Azure SDK
         run: python3 -m pip install --quiet azure-data-tables==12.5.0 azure-identity==1.27.0
 
