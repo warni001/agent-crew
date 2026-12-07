@@ -102,9 +102,16 @@ class CrewConfig:
     # Reasoning effort for the reviewer (env CREW_MODEL_REVIEWER_EFFORT)
     # and the auditor (env CREW_MODEL_AUDITOR_EFFORT, else the
     # reviewer's). None means "no reasoning option" — the framework
-    # default. Values are the Responses API effort ladder.
+    # default. Values are the Responses API effort ladder. The
+    # planner, builder, and merger take the same option from their
+    # own env vars (CREW_MODEL_PLANNER_EFFORT,
+    # CREW_MODEL_BUILDER_EFFORT, CREW_MODEL_MERGER_EFFORT); unset
+    # means the framework default, as before.
     reviewer_effort: str | None = None
     auditor_effort: str | None = None
+    planner_effort: str | None = None
+    builder_effort: str | None = None
+    merger_effort: str | None = None
     builder_model: str = "gpt-6-2-sol"
     merger_model: str = "gpt-6-2-sol"
     manager_model: str = "gpt-6-2-sol"  # Unused under sequential
@@ -229,6 +236,9 @@ class CrewConfig:
             auditor_model=auditor_model,
             reviewer_effort=reviewer_effort,
             auditor_effort=auditor_effort,
+            planner_effort=env.get("CREW_MODEL_PLANNER_EFFORT") or None,
+            builder_effort=env.get("CREW_MODEL_BUILDER_EFFORT") or None,
+            merger_effort=env.get("CREW_MODEL_MERGER_EFFORT") or None,
             builder_model=env.get("CREW_MODEL_BUILDER", "gpt-6-2-sol"),
             merger_model=env.get("CREW_MODEL_MERGER", "gpt-6-2-sol"),
             manager_model=env.get("CREW_MODEL_MANAGER", "gpt-6-2-sol"),
@@ -279,6 +289,9 @@ class CrewConfig:
         for var, value in (
             ("CREW_MODEL_REVIEWER_EFFORT", self.reviewer_effort),
             ("CREW_MODEL_AUDITOR_EFFORT", self.auditor_effort),
+            ("CREW_MODEL_PLANNER_EFFORT", self.planner_effort),
+            ("CREW_MODEL_BUILDER_EFFORT", self.builder_effort),
+            ("CREW_MODEL_MERGER_EFFORT", self.merger_effort),
         ):
             if value is not None and value not in REASONING_EFFORTS:
                 problems.append(

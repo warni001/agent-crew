@@ -177,10 +177,40 @@ def test_from_env_auditor_effort_explicit_wins(config_mod, clean_env, monkeypatc
     assert cfg.auditor_effort == "high"
 
 
+def test_from_env_planner_builder_merger_effort(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_PLANNER_EFFORT", "high")
+    monkeypatch.setenv("CREW_MODEL_BUILDER_EFFORT", "medium")
+    monkeypatch.setenv("CREW_MODEL_MERGER_EFFORT", "low")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.planner_effort == "high"
+    assert cfg.builder_effort == "medium"
+    assert cfg.merger_effort == "low"
+
+
+def test_from_env_role_efforts_unset_by_default(config_mod, clean_env, monkeypatch):
+    for var in (
+        "CREW_MODEL_PLANNER_EFFORT",
+        "CREW_MODEL_BUILDER_EFFORT",
+        "CREW_MODEL_MERGER_EFFORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    assert cfg.planner_effort is None
+    assert cfg.builder_effort is None
+    assert cfg.merger_effort is None
+
+
 def test_validate_rejects_bad_effort(config_mod, clean_env, monkeypatch):
     monkeypatch.setenv("CREW_MODEL_REVIEWER_EFFORT", "turbo")
     cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
     with pytest.raises(ValueError, match="CREW_MODEL_REVIEWER_EFFORT"):
+        cfg.validate()
+
+
+def test_validate_rejects_bad_planner_effort(config_mod, clean_env, monkeypatch):
+    monkeypatch.setenv("CREW_MODEL_PLANNER_EFFORT", "turbo")
+    cfg = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    with pytest.raises(ValueError, match="CREW_MODEL_PLANNER_EFFORT"):
         cfg.validate()
 
 

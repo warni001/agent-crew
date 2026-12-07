@@ -166,6 +166,34 @@ def test_reviewer_agent_without_effort_has_no_reasoning_option(
     assert "reasoning" not in reviewer.default_options
 
 
+def test_planner_builder_merger_carry_effort_when_set(roles_mod, clean_env, monkeypatch):
+    config_mod = require_crew("config")
+    monkeypatch.setenv("CREW_MODEL_PLANNER_EFFORT", "high")
+    monkeypatch.setenv("CREW_MODEL_BUILDER_EFFORT", "medium")
+    monkeypatch.setenv("CREW_MODEL_MERGER_EFFORT", "low")
+    config = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    roles = roles_mod.build_roles(config)
+    assert roles["planner"].default_options["reasoning"] == {"effort": "high"}
+    assert roles["builder"].default_options["reasoning"] == {"effort": "medium"}
+    assert roles["merger"].default_options["reasoning"] == {"effort": "low"}
+
+
+def test_planner_builder_merger_without_effort_have_no_reasoning_option(
+    roles_mod, clean_env, monkeypatch
+):
+    config_mod = require_crew("config")
+    for var in (
+        "CREW_MODEL_PLANNER_EFFORT",
+        "CREW_MODEL_BUILDER_EFFORT",
+        "CREW_MODEL_MERGER_EFFORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    config = config_mod.CrewConfig.from_env(env=dict(os.environ))
+    roles = roles_mod.build_roles(config)
+    for role in ("planner", "builder", "merger"):
+        assert "reasoning" not in roles[role].default_options
+
+
 def test_audit_uses_auditor_model_and_effort(roles_mod, clean_env, monkeypatch, tmp_path):
     monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "absent-image")
     config = _luna_config(monkeypatch)
