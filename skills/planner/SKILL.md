@@ -58,6 +58,40 @@ Behavior:
     Then the reviewer does not record a review
 ```
 
+Worked example — copy this shape, not this task. A plan that passes the
+gate looks like this: a `Files:` line naming every file the plan touches
+(each one read with `read_file` first), a short paragraph saying what
+changes and why, then a `Behavior:` section with a `Feature:` line and at
+least two scenarios, one of them negative, each other scenario ending on
+a concrete value.
+
+```plan
+Files: ["crew/orchestration.py", "crew/ledger.py", "tests/test_table_ledger.py"]
+
+Record each plan-gate rejection in the ledger as a `plan_rejected` event, so
+rejected plans can be counted per issue instead of only appearing in the
+run transcript. The router already signs each rejection with a code and a
+target; the ledger gets the same fields plus the issue number. No change
+to the gate itself and no change to what the builder can run.
+
+Behavior:
+  Feature: Plan-gate rejections are recorded
+  Scenario: A rejected plan is recorded
+    Given a plan the gate rejects with code plan_incomplete
+    When the router records the rejection
+    Then the ledger holds 1 plan_rejected event for the issue
+
+  Scenario: An accepted plan is not recorded
+    Given a plan the gate accepts
+    When the router records the outcome
+    Then the ledger does not record a plan_rejected event
+
+  Scenario: The recorded event survives reopen
+    Given 1 plan_rejected event in the ledger
+    When the issue is reopened and re-queued
+    Then 1 plan_rejected event is still listed for the issue
+```
+
 If a tool is unavailable or a shell command is blocked, re-plan using
 the builder's existing tools and shell policy.
 
