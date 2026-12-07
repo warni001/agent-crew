@@ -684,17 +684,17 @@ def _denial_detail(args: str, reason: str, result: str) -> str:
 def _shell_outcomes(response):
     """Yield matched shell policy outcomes, not RPC errors or other tool results."""
     calls = _tool_calls_by_id(response)
-    seen = set()
     for message in getattr(response, "messages", None) or []:
         for content in getattr(message, "contents", []) or []:
             if getattr(content, "type", None) != "function_result":
                 continue
+            # The framework sets exception to a string for failed tool calls.
             if isinstance(getattr(content, "exception", None), str):
                 continue
             call_id = getattr(content, "call_id", None)
             name, args = calls.get(call_id, (None, ""))
             result = getattr(content, "result", None)
-            if name != "run_shell" or not call_id or call_id in seen or not isinstance(result, str):
+            if name != "run_shell" or not call_id or not isinstance(result, str):
                 continue
             text = result.strip()
             # LocalShellTool appends an exit-code line to execution results,
@@ -705,8 +705,7 @@ def _shell_outcomes(response):
                 reason = text.partition(":")[2].strip().partition("\n")[0]
             else:
                 continue
-            seen.add(call_id)
-            yield args, reason, result
+            yield call_id, args, reason, result
 
 
 def _redact_shell_audit(text: str) -> str:
@@ -716,10 +715,14 @@ def _redact_shell_audit(text: str) -> str:
 
 def _record_shell_outcomes(response, config, issue_number):
     ledger = review_ledger(config.ledger_path)
-    for args, reason, _ in _shell_outcomes(response):
+    seen = set()
+    for call_id, args, reason, _ in _shell_outcomes(response):
+        if call_id in seen:
+            continue
         command = _shell_command(args)
         if command is None:
             continue
+        seen.add(call_id)
         fields = {} if reason is None else {"reason": _redact_shell_audit(reason)}
         ledger.record("shell_command", issue_number=issue_number, command=_redact_shell_audit(command),
                       decision="allow" if reason is None else "deny", **fields)
@@ -727,7 +730,7 @@ def _record_shell_outcomes(response, config, issue_number):
 
 def _tool_blocked(response: Any) -> tuple[str, str] | None:
     """The first shell denial remains the builder's routing failure."""
-    for args, reason, result in _shell_outcomes(response):
+    for _, args, reason, result in _shell_outcomes(response):
         if reason is not None:
             return "run_shell", bound_excerpt(_redact_shell_audit(_denial_detail(args, reason, result)))
     return None
