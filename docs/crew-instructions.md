@@ -189,15 +189,6 @@ Then run the normal `infra/deploy.sh`: the new image wires
 Do not leave the new image deployed long before the table exists —
 the loop fails loudly until deploy.sh runs.
 
-Two blob grants are unused since the cutover and still live: Blob
-Data Contributor to the crew identity and Blob Data Reader to the
-deploy SP. Deleting them takes an Owner login (`az role assignment
-delete --ids <assignment-id>` for each), then remove the
-`crewLedgerAccess` and `deployLedgerReadAccess` blocks from
-`infra/main.bicep` — removing the blocks alone would orphan the
-live assignments, because incremental deploys do not delete role
-assignments.
-
 After the first push, the package must be made public so the
 Container App can pull it anonymously (public repo pulls
 anonymously; a private package would need credentials the app does
