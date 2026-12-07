@@ -1,15 +1,12 @@
-"""Tool-denial diagnostics and sandbox grant wiring, offline."""
+"""Builder failure routing and diagnostics, offline."""
 
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
-from conftest import null_audit
 from crew import orchestration as flow, tools
 from crew.config import CrewConfig
-from crew.ledger import Ledger
-from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
+from test_sequential import FakeAgent, _text_response, _tool_response
 
 
 def test_audit_evidence_files_reads_test_source_and_features(monkeypatch, tmp_path):
@@ -190,30 +187,13 @@ def test_reviewer_handoff_omits_issue_number_when_none(monkeypatch, tmp_path):
     text = _reviewer_handoff_text(monkeypatch, tmp_path, None)
     assert "Source issue" not in text
     assert "Review only PR #42" in text
-def _plan(text="Do the task.", grants=None, question=None):
+def _plan(text="Do the task.", question=None):
     plan = f'Files: ["crew/tools.py"]\n{text}'
-    if grants is not None:
-        plan += f"\nGrants: {grants!r}".replace("'", '"')
     if question is not None:
         plan += (f"\nQuestion: {question}\n"
                  "Options: do it; skip it\n"
                  "Recommendation: do it, because it is the task")
     return plan
-
-
-def _blocked_response(text="builder was blocked"):
-    blocked = Mock()
-    blocked.type = "function_result"
-    blocked.call_id = "call-1"
-    blocked.result = "Command rejected by policy: node is not allowed"
-    call = Mock()
-    call.type = "function_call"
-    call.call_id = "call-1"
-    call.name = "run_shell"
-    call.arguments = "node --version"
-    response = _tool_response(text)
-    response.messages[0].contents = [call, blocked]
-    return response
 
 
 def _roles(planner, builder, reviewer=None, merger=None, opener=None):
@@ -225,7 +205,7 @@ def _roles(planner, builder, reviewer=None, merger=None, opener=None):
 
 
 @asynccontextmanager
-async def _no_opener(config, task_branch, grants=None):
+async def _no_opener(config, task_branch):
     yield
 
 
@@ -235,49 +215,6 @@ def _approve(ledger, target):
         ledger.record("review_sign_off", pr_number=target.number, head_sha=target.head, verdict="approved")
         return _text_response("approved")
     return approve
-
-
-def test_replan_updates_grants_in_open_sandbox(monkeypatch, tmp_path):
-    branch, head = "crew/task-278", "a" * 40
-    target = tools.TaskPR(branch, 42, head)
-    granted = []
-
-    @asynccontextmanager
-    async def opener(config, task_branch, grants=None):
-        granted.append(("open", list(grants or [])))
-        class FakeWorker:
-            def check(self):
-                return None
-
-            async def call(self, name, args):
-                if "patterns" in args:
-                    granted.append((name, args["patterns"]))
-                return {"ok": True, "text": "a" * 40}
-        flow._ACTIVE.set(FakeWorker())
-        try:
-            yield
-        finally:
-            flow._ACTIVE.set(None)
-
-    planner = FakeAgent([
-        _pair_response(_plan()),
-        _pair_response(_plan("Do it differently.", grants=["npm_install"])),
-    ])
-    builder = FakeAgent([_blocked_response(), _tool_response("pushed PR #42")])
-    ledger = Ledger(tmp_path / "ledger.jsonl")
-    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
-    review = flow.ReviewAttempt(branch)
-    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)), opener=opener)
-    monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
-    monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
-    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
-    outputs = asyncio.run(flow.run_task(roles, "[prepare] Do the task", config, review=review,
-                                        audit=null_audit))
-    assert "left open" in str(outputs[-1])
-    assert len(builder.calls) == 2
-    assert ("set_grants", [r"^npm (install|ci)\b"]) in granted
-    assert any(t[0] == "builder" and t[1] == "planner" and "tool_blocked" in t[2]
-               for t in review.transitions)
 
 
 def _denied_response(name, arguments, result, call_id="call-1"):

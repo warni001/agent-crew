@@ -41,7 +41,7 @@ def file_plan(defect=None):
     elif defect is not None:
         raise ValueError(defect)
     plan = _pair_response()
-    plan.messages[-1].contents[0].text = str(plan).removesuffix(_BEHAVIOR) + behavior + "\nGrants: []"
+    plan.messages[-1].contents[0].text = str(plan).removesuffix(_BEHAVIOR) + behavior
     return plan
 
 

@@ -26,6 +26,11 @@ def check_command(checkout, command):
     return policy.evaluate(ShellRequest(command=command, workdir=str(checkout)))
 
 
+@then("the decision names the denylist")
+def check_denylist(decision):
+    assert "denylist" in decision.reason
+
+
 @then(parsers.parse('the decision is "{expected}"'))
 def check_decision(decision, expected):
     assert decision.decision == expected, decision.reason

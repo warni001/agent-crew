@@ -69,9 +69,6 @@ def audited(script, failure):
     script.builds = [failure, "delivered"]
     script.plans.append(_pair_response("amended plan: verify the delivery evidence"))
     script.audit = prescribing_audit(change="verify the delivery evidence", owner="planner")
-    if failure == "blocked tool":
-        script.plans[-1] = _pair_response(_plan("amended plan: verify the delivery evidence",
-                                               grants=["npm_install"]))
 
 
 @given("a missing PR and no audit available")
@@ -140,9 +137,9 @@ def question(script):
     script.plans = [_pair_response(_plan(question="Which approach?"))]
 
 
-@given(parsers.parse('the planner requests the denied grant "{grant}"'))
-def denied(script, grant):
-    script.plans = [_pair_response(_plan(grants=[grant]))]
+@given("a verified plan followed by a stale shell declaration")
+def stale_declaration(script):
+    script.plans[0].messages[-1].contents[0].text += '\nGrants: ["env"]'
 
 
 @when("the router processes the task", target_fixture="review")
@@ -172,8 +169,8 @@ def process(script, monkeypatch, tmp_path):
                 if outcome == "no action":
                     response = _text_response("no action")
                 elif outcome == "blocked tool":
-                    response = _denied_response("run_shell", '{"command": "node --version"}',
-                                                "Command rejected by policy: not allowed")
+                    response = _denied_response("run_shell", '{"command": "env"}',
+                                                "Command rejected by policy: matches denylist")
                 else:
                     response = _tool_response(outcome)
             response.messages[-1].author_name = "builder"
@@ -242,9 +239,6 @@ def audit_handoff(review, script, evidence):
     assert evidence in review.transitions[1][2]
     assert review.transitions[-2:] == SUCCESS[-2:]
     assert str(review.outputs[-1]) == "left open"
-    if "denied command" in evidence:
-        assert "npm_install" in script.builder_inputs[1]
-        assert review.grant_records[0]["tool"] == "npm_install"
     assert [role for role, _ in flow.agent_summaries(review.outputs)][:5] == [
         "planner", "builder", "planner", "builder", "reviewer",
     ]
@@ -281,7 +275,7 @@ def attempt_bound(review, script, result, attempts):
             assert evidence.count("no open task PR") >= 2
         else:
             assert "after 3 attempt(s) (outcome: tool_blocked)" in evidence
-            assert "denied command: node --version" in evidence
+            assert "denied command: env" in evidence
 
 
 @then("both rejections appear in the trace before the PR is reviewed")
@@ -328,7 +322,6 @@ def question_evidence(script, review):
     no_build(review)
 
 
-@then("no builder or reviewer output is recorded")
 def no_build(review):
     assert review.transitions == []
     assert [role for role, _ in flow.agent_summaries(review.outputs)] == ["planner"]

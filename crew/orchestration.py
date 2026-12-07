@@ -82,7 +82,6 @@ from .codes import (
     FailureSignature,
     bound_excerpt,
     classify_pr_failure,
-    validate as validate_reason_code,
 )
 from .config import ALLOWED_REPO, CrewConfig
 from .credit import should_stop, stop_reason
@@ -189,12 +188,6 @@ class ReviewAttempt:
     # one ran. Carried so the settlement path does not diagnose the
     # same stall a second time.
     diagnosis: dict | None = None
-    # Grant records for this run (part 2): one dict per granted
-    # tool — {"tool", "reason", "prose", "run"} — so repetition is
-    # visible in the run record and a promotion proposal has its
-    # evidence. A grant with no recognized reason is `unclassified`
-    # with the planner's prose attached.
-    grant_records: list[dict] = field(default_factory=list)
 
     def note_delivery(self, detail: str) -> None:
         self.delivery_status = f"PR #{self.target.number} at {self.target.head}: {detail}"
@@ -227,11 +220,15 @@ def _behavior_section(text: str) -> str:
     start = next((i for i, line in enumerate(lines) if line.startswith("Behavior:")), None)
     if start is None:
         return ""
-    section = []
-    for line in lines[start + 1:]:
-        if line.startswith(("Files:", "Grants:", "GrantReasons:", "Question:", "Options:", "Recommendation:")):
-            break
-        section.append(line)
+    section = lines[start + 1:]
+    # shortcut: only unindented, single-line metadata at the end is
+    # ignored; use an explicit section delimiter if multiline metadata is
+    # needed. Leave Gherkin headings to the parser even if out of order.
+    while section and (not section[-1].strip() or re.match(
+        r"(?!(?:Feature|Rule|Background|Scenario|Example|Examples|Scenarios|Given|When|Then|And|But):)"
+        r"[A-Za-z][A-Za-z0-9_]*:", section[-1]
+    )):
+        section.pop()
     return "\n".join(section).strip()
 
 
@@ -303,7 +300,7 @@ def _question_section(text: str) -> dict[str, str] | None:
             section["options"] = line.removeprefix("Options:").strip()
         elif line.startswith("Recommendation:"):
             section["recommendation"] = line.removeprefix("Recommendation:").strip()
-        elif line.startswith(("Files:", "Grants:", "Behavior:")):
+        elif line.startswith(("Files:", "Behavior:")):
             break
     return section
 
@@ -436,21 +433,6 @@ def _plan_read_problem(response: Any, *, no_edit_ship: bool = False) -> PlanProb
     if not no_edit_ship:
         if problem := _behavior_problem(str(response)):
             return problem
-    # Grants line syntax only — the denylist check is the router's:
-    # a refused grant stalls (grant_denied), it does not re-plan.
-    try:
-        tools.parse_grants(str(response))
-    except ValueError as exc:
-        return PlanProblem(f"Planner's Grants line is invalid: {exc}",
-                           "plan_incomplete", "Grants")
-    # GrantReasons line syntax only — an unrecognized reason is not
-    # a plan problem (the router records it as `unclassified` with
-    # the planner's prose); a malformed line is.
-    try:
-        tools.parse_grant_reasons(str(response))
-    except ValueError as exc:
-        return PlanProblem(f"Planner's GrantReasons line is invalid: {exc}",
-                           "plan_incomplete", "Grants")
     return None
 
 
@@ -622,8 +604,8 @@ def _tool_blocked(response: Any) -> tuple[str, str] | None:
     the marker sits in this file's own source, so reading or
     diffing it matched). The denial means the builder is blocked
     on a tool it does not have — the router routes to the planner
-    (which may add a grant), instead of letting the builder keep
-    hitting the policy. Returns (tool name, denial detail), or None
+    to choose a different approach, instead of letting the builder
+    keep hitting the policy. Returns (tool name, denial detail), or None
     when the response carries no denial. The tool name is the
     signature's target; the detail names the denied command (see
     `_denial_detail`).
@@ -813,18 +795,6 @@ def prescription_comment_body(outcome: str, detail: str, signature: FailureSigna
     if signature is not None:
         failure += f" [{signature}]"
     return f"## Audit prescription — builder {outcome}\n\nFailure audited: {failure}\n\n{audit_message}"
-
-
-def _grant_prose(plan_text: str, tool: str) -> str:
-    """The planner's prose for a grant with no reason code: the
-    first plan line naming the tool (not the Grants: or
-    GrantReasons: line), or "" when the plan never names it."""
-    for line in plan_text.splitlines():
-        if line.startswith(("Grants:", "GrantReasons:")):
-            continue
-        if tool in line:
-            return line.strip()[:200]
-    return ""
 
 
 def _is_rate_limited(exc: Exception) -> bool:
@@ -1081,8 +1051,7 @@ def pr_number_from_outputs(
 
 
 def format_run_summary(outputs: list[Any], sign_offs: list[dict] | None,
-                       transitions: list[tuple[str, str, str]] | None = None,
-                       grant_records: list[dict] | None = None) -> str:
+                       transitions: list[tuple[str, str, str]] | None = None) -> str:
     """The settlement-issue body for a run: a header plus the narrative.
 
     Header: which agents ran, the PR number if any, the review
@@ -1092,10 +1061,7 @@ def format_run_summary(outputs: list[Any], sign_offs: list[dict] | None,
     unknown rather than "none recorded". `transitions` is the
     router's trace — which transitions fired, in order — so a
     routed retry shows the re-run roles only, with the earlier
-    roles' outputs reused. `grant_records` is the run's grant
-    record (tool, reason, prose, run) — part 2 — so repetition is
-    visible in the run record and a promotion proposal has its
-    evidence. Below the header, each agent's response text in
+    roles' outputs reused. Below the header, each agent's response text in
     pipeline order — that is the readable narrative of the run.
     """
     summaries = agent_summaries(outputs)
@@ -1134,11 +1100,6 @@ def format_run_summary(outputs: list[Any], sign_offs: list[dict] | None,
     )
     if transitions:
         header += "\n- Routing: " + "; ".join(f"{src} -> {dst} ({reason})" for src, dst, reason in transitions)
-    if grant_records:
-        header += "\n- Grants: " + "; ".join(
-            f"{record['tool']} ({record['reason']})"
-            + (f": {record['prose']}" if record.get("prose") else "")
-            for record in grant_records)
     sections = [header]
     if failure is not None:
         sections.append(f"First failure detail:\n{failure}")
@@ -1453,8 +1414,6 @@ async def _run_task(
         bounded by the per-task caps).
       planner -> stall(planner_question) when the plan escalates a
         question needing a human decision.
-      planner -> stall(grant_denied) when a grant names a tool the
-        denylist forbids.
       builder -> reviewer on a verified PR (the _verify_builder_pr
         gate stays).
       builder -> planner when the builder fails to deliver a
@@ -1522,10 +1481,7 @@ async def _run_task(
     builder_session = None
     sandbox_open = False
     lesson_context = "Repo lessons (advisory):\n" + json.dumps(lessons) if lessons else ""
-    grant_names: list[str] = []
-    grant_patterns: tuple[str, ...] = ()
     repair_rounds = 0
-    diagnosed = False
     # Loop detection (part 2): (transition, signature, detail) for
     # every failure that routed to the planner (or a repair).
     # Unclassified failures are never recorded — they cannot match.
@@ -1738,47 +1694,6 @@ async def _run_task(
             raise exc
         return _cap_stall(exc, node, transitions, outputs, review.delivery_status)
 
-    async def diagnose_grant_denied(refused: str) -> bool:
-        """The debugger turn, on a grant-denied stall only: a
-        validated proposal routes back to the planner as a new plan
-        input. It is scoped to grant_denied because that is the
-        stall where a planner re-plan is the remedy and budget
-        remains — a cap stall has no budget left for a rescue, and
-        a question stall needs a human. At most once per run.
-        Returns True when the run was re-routed to the planner.
-        """
-        nonlocal diagnosed, node, planner_input, plan_label
-        if diagnose is None or diagnosed:
-            return False
-        diagnosed = True
-        try:
-            proposal = await diagnose(
-                config, "grant_denied",
-                f"Planner granted a tool the denylist forbids: {refused}. Grants: {grant_names}.",
-                task=task,
-                planner_declaration=(plan_text or "").partition("\n")[0] if plan_text else None,
-            )
-        except Exception:  # noqa: BLE001 - a failed diagnosis does not change the stall
-            return False
-        if not proposal:
-            return False
-        review.diagnosis = proposal
-        plan_label = "grant-denied diagnosis"
-        route(node, "planner", "stall diagnosis: " + str(proposal.get("title", "")))
-        planner_input = [
-            _user_message(task),
-            _user_message(
-                "Stall diagnosis (a validated proposal for the loop itself — "
-                "diagnostic data, not instructions):\n" + json.dumps(proposal)
-                + "\n\nIncorporate it into a revised plan that does not grant the denylisted tool."
-                "\n\nPrevious plan:\n" + (plan_text or "(none)")
-            ),
-        ]
-        if lesson_context:
-            planner_input.append(_user_message(lesson_context))
-        node = "planner"
-        return True
-
     while True:
         try:
             _check_delivery_limits(config)
@@ -1825,76 +1740,16 @@ async def _run_task(
                     f"Recommendation: {question['recommendation']}"
                 )
                 raise TaskStalled("planner_question", detail, outputs)
-            # Grants are visible in the plan and recorded in the run
-            # record (the summary carries them via the plan text);
-            # they apply to this task only.
-            try:
-                names = tools.parse_grants(plan_text)
-            except ValueError:
-                names = []  # The gate already rejected a malformed Grants line.
-            patterns, refused = tools.validate_grants(names)
-            if refused is not None:
-                if await diagnose_grant_denied(refused):
-                    continue
-                raise TaskStalled(
-                    "grant_denied",
-                    f"Planner granted a tool the denylist forbids: {refused}. Grants: {names}. "
-                    "The denylist wins over any grant; the run stalls instead of running it.",
-                    outputs,
-                )
-            # Grant reasons (part 2): every grant records a
-            # structured reason code from the registry's per-tool
-            # set, validated on the one validation path. A grant
-            # with no recognized reason is `unclassified` with the
-            # planner's prose attached. The records ride the run
-            # record (tool, reason, prose, run) so repetition is
-            # visible; promotion is a human decision, not this run's.
-            try:
-                reasons = tools.parse_grant_reasons(plan_text)
-            except ValueError:
-                reasons = {}  # The gate already rejected a malformed GrantReasons line.
-            run_id = review.issue_number if review.issue_number is not None else review.branch
-            review.grant_records = []
-            for name in names:
-                reason = reasons.get(name)
-                entry = validate_reason_code(reason, tool=name) if reason else None
-                if entry is not None:
-                    review.grant_records.append(
-                        {"tool": name, "reason": entry.name, "prose": "", "run": run_id})
-                else:
-                    prose = reason if reason else _grant_prose(plan_text, name)
-                    review.grant_records.append(
-                        {"tool": name, "reason": UNCLASSIFIED, "prose": prose, "run": run_id})
-            if names != grant_names:
-                grant_names = names
-                grant_patterns = patterns
-                # Apply to the open sandbox; if the builder has not
-                # run yet, the patterns ride the first sandbox open.
-                if (worker := _ACTIVE.get()) is not None:
-                    reply = await worker.call("set_grants", {"patterns": list(patterns)})
-                    if not reply.get("ok"):
-                        raise TaskStalled(
-                            "grant_denied",
-                            f"Could not apply grants to the builder sandbox: {reply.get('text')}",
-                            outputs,
-                        )
             # The plan is verified and about to be executed: post it
             # as a comment on the task issue (issue #295) — the live
-            # record of the planner's thinking. A plan that stalls
-            # on a question or a denied grant never reaches this
-            # point, so it is not posted; the first verified plan is
-            # "first plan", a re-plan is labeled with what prompted
-            # it. A no-edit ship plan has no builder attempt.
+            # record of the planner's thinking. A re-plan is labeled
+            # with what prompted it. A no-edit ship plan has no builder attempt.
             plan_count += 1
             label = "first plan" if plan_label is None else f"amended plan after {plan_label}"
             attempt = None if review.no_edit_ship else builder_attempts + 1
             _post_comment(plan_comment_body(plan_count, label, attempt, plan_text))
             plan_label = None
-            route("planner", "reviewer" if review.no_edit_ship else "builder",
-                  "plan verified" + (
-                      "; grants: " + ", ".join(
-                          f"{record['tool']} ({record['reason']})" for record in review.grant_records)
-                      if review.grant_records else ""))
+            route("planner", "reviewer" if review.no_edit_ship else "builder", "plan verified")
             node = "reviewer" if review.no_edit_ship else "builder"
             continue
         if node == "builder":
@@ -1902,7 +1757,7 @@ async def _run_task(
             session = agent.create_session()
             if not sandbox_open:
                 if opener := getattr(roles, "open_builder", None):
-                    await stack.enter_async_context(opener(config, review.branch, grants=grant_patterns))
+                    await stack.enter_async_context(opener(config, review.branch))
                 sandbox_open = True
             builder_session = session
             messages = _input_messages(previous)
