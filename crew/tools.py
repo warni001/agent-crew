@@ -531,6 +531,11 @@ def read_repo_file(repo: str, path: str, ref: str = "main") -> str:
         if "404" in str(exc):
             raise FileNotFoundError(f"{path!r} not found in {repo}@{ref}") from exc
         raise
+    # The documented read cap, enforced like git_diff/git_show: an
+    # over-cap file truncates with a note, it does not raise (unlike
+    # read_pr, whose raise is the review gate's hard stop).
+    if len(out) > _READ_MAX_OUTPUT:
+        return out[:_READ_MAX_OUTPUT] + f"\n... (truncated to {_READ_MAX_OUTPUT} bytes)"
     return out
 
 
