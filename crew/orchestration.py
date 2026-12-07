@@ -586,49 +586,47 @@ def _shell_command(args: str) -> str | None:
     return command if isinstance(command, str) and command else None
 
 
-def _denial_detail(name: str, args: str, reason: str, result: str) -> str:
+def _denial_detail(args: str, reason: str, result: str) -> str:
     """The stall detail for a shell-policy denial (issue #298).
 
     `reason` is the policy reason — generic, it never names the
     command ("command does not match allowlist"). The detail names
-    the exact command that was denied: for a `run_shell` denial the
-    command is extracted from the call's arguments and put first.
-    For any other tool the call_id lookup is noted as a mismatch: a
-    shell-policy error on a non-shell tool means the recorded tool
-    is not the thing that was denied (the #289 pattern, where the
-    denial was recorded against `read_file` — an RPC tool that
-    cannot produce a shell-policy error — because the builder had
-    made several tool calls in one turn). The raw result rides along
-    bounded at 4 KB and secrets-redacted, so the evidence is
-    self-contained and the next denial needs no log dig. The caller
-    bounds and redacts the whole detail, so a secret in the reason
-    itself (a policy reason can quote the denied command) cannot
-    leak through the header.
+    the exact command that was denied: the command is extracted
+    from the call's arguments and put first. Only `run_shell`
+    reaches here: `_tool_blocked` admits no other tool, because a
+    result merely containing the marker is file content quoting
+    it, not a denial (#289/#363 — the marker sits in this file's
+    own source, so reading or diffing it matched). The raw result
+    rides along bounded at 4 KB and secrets-redacted, so the
+    evidence is self-contained and the next denial needs no log
+    dig. The caller bounds and redacts the whole detail, so a
+    secret in the reason itself (a policy reason can quote the
+    denied command) cannot leak through the header.
     """
     excerpt = bound_excerpt(result)
-    if name == "run_shell":
-        command = _shell_command(args)
-        if command is not None:
-            return (f"run_shell blocked: denied command: {command} "
-                    f"— Command rejected by policy: {reason}\n{excerpt}")
-        return (f"run_shell blocked: {args} "
+    command = _shell_command(args)
+    if command is not None:
+        return (f"run_shell blocked: denied command: {command} "
                 f"— Command rejected by policy: {reason}\n{excerpt}")
-    return (f"{name} blocked: {args} — Command rejected by policy: {reason} "
-            f"(mismatch: a shell-policy error on a non-shell tool — the "
-            f"recorded tool may not be the one that was denied)\n{excerpt}")
+    return (f"run_shell blocked: {args} "
+            f"— Command rejected by policy: {reason}\n{excerpt}")
 
 
 def _tool_blocked(response: Any) -> tuple[str, str] | None:
     """A shell policy denial in the builder's response, if any.
 
     The framework surfaces a denied shell command as a function
-    result containing "Command rejected by policy: ...". The denial
-    means the builder is blocked on a tool it does not have — the
-    router routes to the planner (which may add a grant), instead
-    of letting the builder keep hitting the policy. Returns (tool
-    name, denial detail), or None when the response carries no
-    denial. The tool name is the signature's target; the detail
-    names the denied command (see `_denial_detail`).
+    result that IS the denial: "Command rejected by policy: ..."
+    from the `run_shell` tool only. A result merely containing the
+    marker is file content quoting it, not a denial (#289/#363 —
+    the marker sits in this file's own source, so reading or
+    diffing it matched). The denial means the builder is blocked
+    on a tool it does not have — the router routes to the planner
+    (which may add a grant), instead of letting the builder keep
+    hitting the policy. Returns (tool name, denial detail), or None
+    when the response carries no denial. The tool name is the
+    signature's target; the detail names the denied command (see
+    `_denial_detail`).
     """
     calls = _tool_calls_by_id(response)
     for message in getattr(response, "messages", None) or []:
@@ -636,15 +634,21 @@ def _tool_blocked(response: Any) -> tuple[str, str] | None:
             if getattr(content, "type", None) != "function_result":
                 continue
             result = getattr(content, "result", None)
-            if not isinstance(result, str) or "Command rejected by policy:" not in result:
+            if not isinstance(result, str):
                 continue
             name, args = calls.get(getattr(content, "call_id", ""), ("unknown tool", ""))
+            # Two guards, both needed: only the shell tool can be
+            # denied, and a real denial is the whole result. A
+            # `run_shell` call returning a diff that quotes the
+            # marker must not trip either.
+            if name != "run_shell" or not result.strip().startswith("Command rejected by policy:"):
+                continue
             reason = result.partition("Command rejected by policy:")[2].strip().splitlines()[0]
             # Bound and redact the whole detail: the reason is raw
             # text from the result and can quote the denied command,
             # so a secret in it would leak through the header if only
             # the excerpt were redacted.
-            return name, bound_excerpt(_denial_detail(name, args, reason, result))
+            return name, bound_excerpt(_denial_detail(args, reason, result))
     return None
 
 
