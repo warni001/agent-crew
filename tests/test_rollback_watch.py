@@ -478,16 +478,20 @@ def test_deploy_workflow_records_last_good_and_watches():
     assert '--revision-suffix deploy-"$SHORT_SHA"' not in workflow
 
 
-def test_bicep_grants_deploy_sp_ledger_read():
-    # Storage Blob Data Reader (2a2b9908-6ea1-4ae2-8e65-a410df84e7d1)
-    # on the ledger storage account, conditional on the deploy SP's
-    # object ID — the legacy blob-ledger read grant. The ledger moved
-    # to Table Storage; the watch now reads the `smoke` event from
-    # the Table (see test_bicep_declares_ledger_table_and_grants).
+def test_bicep_no_legacy_blob_ledger_read_grant():
+    # The legacy blob-ledger read grant (Storage Blob Data Reader
+    # 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1, deployLedgerReadAccess) was
+    # removed Dec 6, 2026 after the live assignment was deleted as
+    # Owner: the ledger moved to Table Storage and the watch reads the
+    # `smoke` event from the Table (see
+    # test_bicep_declares_ledger_table_and_grants). The deploy SP
+    # parameter stays — deployTableAccess still uses it.
     bicep = (ROOT / "infra" / "main.bicep").read_text()
     assert "deployServicePrincipalId" in bicep
-    assert "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1" in bicep
-    assert "storageBlobDataReaderRoleId" in bicep
+    assert "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1" not in bicep
+    assert "storageBlobDataReaderRoleId" not in bicep
+    assert "deployLedgerReadAccess" not in bicep
+    assert "crewLedgerAccess" not in bicep
 
 
 def test_bicep_declares_ledger_table_and_grants():

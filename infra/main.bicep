@@ -145,7 +145,6 @@ var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908'
 var contributorRoleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
 var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
-var storageBlobDataReaderRoleId = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 
 // Key Vault: RBAC authorization, purge protection on. No secrets are
 // created by this template; deploy.sh stores the GitHub token after
@@ -1001,38 +1000,6 @@ resource crewRgAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
     principalId: crewApp.identity.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-// Legacy blob grant, unused since the Table cutover (Nov 30, 2026):
-// the crew writes to the CrewLedgerEvents table now (crewTableAccess
-// below). The live assignment still exists — removing this block
-// alone would orphan it, because incremental deploys do not delete
-// role assignments. Delete it as Owner first, then remove the block.
-resource crewLedgerAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(ledgerStorage.id, crewApp.id, storageBlobDataContributorRoleId)
-  scope: ledgerStorage
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
-    principalId: crewApp.identity.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-// Legacy blob grant, unused since the Table cutover (Nov 30, 2026):
-// the post-deploy health watch reads the Table now
-// (scripts/rollback_watch.py, deployTableAccess below). Same orphan
-// rule as above: delete the live assignment as Owner first, then
-// remove the block. The deploy service principal is created by
-// deploy.sh, outside this template, so its object ID arrives as a
-// parameter; empty means no assignment is created here.
-resource deployLedgerReadAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployServicePrincipalId)) {
-  name: guid(ledgerStorage.id, deployServicePrincipalId, storageBlobDataReaderRoleId)
-  scope: ledgerStorage
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataReaderRoleId)
-    principalId: deployServicePrincipalId
     principalType: 'ServicePrincipal'
   }
 }
