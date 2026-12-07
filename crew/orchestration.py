@@ -243,15 +243,19 @@ def _behavior_problem(text: str) -> PlanProblem | None:
     section = _behavior_section(text)
     if not section:
         return problem("missing Gherkin Scenario blocks with Given, When, and Then steps.")
+    if not any(line.strip().startswith("Feature:") for line in section.splitlines()):
+        return problem("missing Feature line — the Behavior section must start with a Feature: line.")
 
     # Only plan validation needs the parser; other CLI modes do not parse Gherkin.
+    # The section carries its own Feature line (required above), so it is
+    # parsed as-is — no generated header is prepended.
     from gherkin.errors import CompositeParserException
     from gherkin.parser import Parser
 
     try:
-        feature = Parser().parse(f"Feature: Plan behavior\n{section}")["feature"]
+        feature = Parser().parse(section)["feature"]
     except CompositeParserException as exc:
-        return problem(f"invalid Gherkin (line 1 is the generated Feature header): {exc}")
+        return problem(f"invalid Gherkin: {exc}")
 
     scenarios = [child["scenario"] for child in feature["children"]
                  if "scenario" in child and child["scenario"]["keyword"] == "Scenario"
@@ -924,6 +928,18 @@ async def _run_builder_once(
         return response, "tool_blocked", detail, FailureSignature("builder", name, "tool_denied")
     if (missing := _tool_missing(response)) is not None:
         name, detail = missing
+        if name == "run_pytest" and failures:
+            # A run_pytest call that fails because tests failed is a
+            # test failure, not a missing tool: the framework surfaces
+            # the pytest exit code as a function error, and the error
+            # text can match the tool-missing pattern (e.g. "Unknown
+            # role" in the failure output). Signing it with the tool
+            # name makes any two pytest failures match, so the loop
+            # detector fires even when the builder is making progress
+            # on different tests. Sign it with the failing test nodes
+            # instead, like a normal test failure.
+            target = ",".join(sorted(failures))
+            return response, "test_failures", detail, FailureSignature("builder", target, "tests_failed")
         return response, "tool_missing", detail, FailureSignature("builder", name, "tool_missing")
     if not count_tool_calls(response):
         return (response, "no_action", "Builder made no tool calls.",
@@ -939,7 +955,12 @@ async def _run_builder_once(
         detail = ("Full offline suite still not green:\n"
                   + "\n".join(f"- {node}: {decisions.get(node, 'no decision recorded')}"
                               for node in sorted(failures)))
-        target = sorted(failures)[0]
+        # The target is the whole failing set, not just the first
+        # node: two runs failing on different tests must not match,
+        # and two runs failing on the same tests must. A first-node
+        # target false-positives when the sets differ but share a
+        # first node alphabetically.
+        target = ",".join(sorted(failures))
         return response, "test_failures", detail, FailureSignature("builder", target, "tests_failed")
     await _capture_builder_head()
     try:

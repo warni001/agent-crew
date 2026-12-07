@@ -63,6 +63,104 @@ def test_audit_evidence_files_marks_feature_truncation(monkeypatch, tmp_path):
     assert feature_content.endswith("... (truncated to 20000 characters)")
 
 
+def _pytest_error_response(tool_name="run_pytest", error=None):
+    """A builder turn whose pytest tool call failed as a function
+    error — the #338 shape: pytest exits 1, the framework surfaces
+    it as 'Error: Function failed', and the error text happens to
+    contain a tool-missing trigger word ('Unknown')."""
+    from agent_framework import AgentResponse, Content, Message
+    error = error or (
+        "Error: Function failed. Exception: /usr/local/bin/python -m pytest "
+        "failed (exit 1): ValueError: Unknown role: 'auditor'"
+    )
+    return AgentResponse(
+        messages=[
+            Message(role="assistant", contents=[
+                Content.from_function_call(call_id="call_1", name=tool_name, arguments="{}"),
+            ]),
+            Message(role="tool", contents=[
+                Content.from_function_result(call_id="call_1", result=error),
+            ]),
+            Message(role="assistant", contents=[Content.from_text("pytest failed")]),
+        ],
+        response_id="resp-pytest-err",
+    )
+
+
+def _run_builder_once_outcome(monkeypatch, tmp_path, response, failures):
+    import logging
+    from crew.ledger import Ledger
+    config = CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"), deadline_iso="2099-01-01T00:00:00Z")
+    Ledger(config.ledger_path)
+    review = flow.ReviewAttempt("crew/task-1", issue_number=341)
+    agent = Mock(run=AsyncMock(return_value=response))
+    failures_set = set(failures)
+    _, outcome, _, signature = asyncio.run(
+        flow._run_builder_once(agent, None, [], config, review, logging.getLogger("test"),
+                               failures=failures_set)
+    )
+    return outcome, signature
+
+
+def test_run_pytest_tool_error_signs_failing_tests(monkeypatch, tmp_path):
+    """A run_pytest failure whose error text matches the tool-missing
+    pattern is a test failure, not a missing tool: the signature
+    carries the failing test nodes, not the tool name."""
+    outcome, signature = _run_builder_once_outcome(
+        monkeypatch, tmp_path,
+        _pytest_error_response(),
+        {"tests/test_roles.py::test_auditor"},
+    )
+    assert outcome == "test_failures"
+    assert signature.gate == "builder"
+    assert signature.target == "tests/test_roles.py::test_auditor"
+    assert signature.code == "tests_failed"
+
+
+def test_run_pytest_failures_on_different_tests_do_not_match(monkeypatch, tmp_path):
+    """Two run_pytest failures on different tests do not match — no
+    loop — even though both surfaced as the same tool error."""
+    _, first = _run_builder_once_outcome(
+        monkeypatch, tmp_path, _pytest_error_response(),
+        {"tests/test_roles.py::test_auditor"},
+    )
+    _, second = _run_builder_once_outcome(
+        monkeypatch, tmp_path, _pytest_error_response(),
+        {"tests/test_main_loop.py::test_loop"},
+    )
+    assert not first.matches(second)
+
+
+def test_run_pytest_failures_on_same_tests_match(monkeypatch, tmp_path):
+    """Two run_pytest failures on the same tests do match — a real
+    loop."""
+    _, first = _run_builder_once_outcome(
+        monkeypatch, tmp_path, _pytest_error_response(),
+        {"tests/test_roles.py::test_auditor"},
+    )
+    _, second = _run_builder_once_outcome(
+        monkeypatch, tmp_path, _pytest_error_response(),
+        {"tests/test_roles.py::test_auditor"},
+    )
+    assert first.matches(second)
+
+
+def test_non_pytest_tool_missing_keeps_tool_name(monkeypatch, tmp_path):
+    """A genuinely missing tool still signs with the tool name —
+    the reclassification is only for run_pytest with failing tests."""
+    outcome, signature = _run_builder_once_outcome(
+        monkeypatch, tmp_path,
+        _pytest_error_response(
+            tool_name="run_shell",
+            error="Error: Function run_shell is not available in this agent's tool set",
+        ),
+        {"tests/test_roles.py::test_auditor"},
+    )
+    assert outcome == "tool_missing"
+    assert signature.target == "run_shell"
+    assert signature.code == "tool_missing"
+
+
 def _reviewer_handoff_text(monkeypatch, tmp_path, issue_number):
     from crew.ledger import Ledger
     config = CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"), deadline_iso="2099-01-01T00:00:00Z")

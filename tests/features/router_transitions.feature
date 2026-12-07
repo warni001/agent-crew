@@ -51,6 +51,11 @@ Feature: Named routing transitions, audited retries, and loop detection
     When the router processes the task
     Then both rejections appear in the trace before the PR is reviewed
 
+  Scenario: Repeated plan-gate rejections for a missing Feature line detect a loop
+    Given the plan gate rejects two plans for a missing Feature line
+    When the router processes the task
+    Then the run stalls as "task_loop_detected" with "plan:Behavior:plan_incomplete"
+
   Scenario: Reviewer changes require repair and fresh approval
     Given the reviewer requests changes and approves the repaired head
     When the router processes the task

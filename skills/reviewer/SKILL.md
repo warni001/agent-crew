@@ -12,6 +12,12 @@ the `tests/` changes and check for weakened assertions — an assertion
 made weaker, an except clause widened, a test skipped, or a branch
 hardcoded to pass a specific test. A weakening names the test and
 blocks sign-off; it is never a residual risk to note and approve.
+When the issue's acceptance criteria are in Gherkin, the PR's
+acceptance tests must be Gherkin too (`.feature` files plus
+acceptance test modules) — a PR whose issue acceptance is Gherkin
+cannot land with only plain-pytest acceptance tests. Wiring-level
+tests stay in plain pytest; only the acceptance tests follow the
+issue's language.
 Check the diff against the Ponytail checklist, verify tests passed, and
 check task scope. Use record_sign_off with the verified PR, head SHA,
 verdict and notes. This posts a formal GitHub review and writes the

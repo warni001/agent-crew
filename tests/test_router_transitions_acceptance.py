@@ -100,6 +100,24 @@ def unclassified(script, monkeypatch):
     monkeypatch.setattr(flow, "_plan_read_problem", plan_gate)
 
 
+@given("the plan gate rejects two plans for a missing Feature line")
+def missing_feature_twice(script, monkeypatch):
+    script.plans.extend([_pair_response("second plan"), _pair_response("third plan")])
+    check = flow._plan_read_problem
+    calls = {"count": 0}
+
+    def plan_gate(response, **kwargs):
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            return flow.PlanProblem(
+                "Behavior: missing Feature line — the Behavior section must start with a Feature: line.",
+                code="plan_incomplete", target="Behavior",
+            )
+        return check(response, **kwargs)
+
+    monkeypatch.setattr(flow, "_plan_read_problem", plan_gate)
+
+
 @given("the reviewer requests changes and approves the repaired head")
 def changes(script):
     script.verdicts.insert(0, ("changes_requested", FINDING))
