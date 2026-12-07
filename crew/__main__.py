@@ -521,8 +521,7 @@ def _run_one_task(
         elif review.shipping and not review.merged:
             stall = TaskStalled("pr_blocked", "GitHub has not confirmed a merge of the approved head.", outputs)
     sign_offs = [latest] if latest else latest if latest is None else []
-    summary = format_run_summary(outputs, sign_offs, review.transitions if review else None,
-                                 review.grant_records if review else None)
+    summary = format_run_summary(outputs, sign_offs, review.transitions if review else None)
     if stall is not None:
         reason = stall.reason
         summary = f"{stall}{preservation_note}\n\n{summary}"

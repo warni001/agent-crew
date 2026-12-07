@@ -107,12 +107,9 @@ _MAX_OUTPUT = 20_000
 #
 # Dec 5 allowlist widening (#297): `grep`/`rg` (read-only search — a
 # basic need when investigating a failure; `git grep` is a workaround,
-# not an obvious one) and `npm install`/`node` (the only grant
-# capabilities that were actually blocked by default — the grant is
-# now a visible declaration, the same footing as pip_install /
-# curl_get). The shell policy is a guardrail, not a security
-# boundary: the builder already writes and executes Python, so it
-# can reach the shell anyway, and the framework calls the policy
+# not an obvious one) and `npm install`/`node`. The shell policy is a
+# guardrail, not a security boundary: the builder already writes and
+# executes Python, so it can reach the shell anyway. The framework calls it
 # "a UX pre-filter, not a security boundary". Gating basic
 # diagnostic needs behind it buys no security — it only creates
 # stalls (the #289 loop, where the builder was denied while
@@ -189,10 +186,7 @@ _SHELL_POLICY_ALLOWLIST = (
 # #199 — edits go through the edit tool instead), and `pip install`
 # never uses a custom package index (Dec 5 audit: installing from an
 # attacker-controlled index is the supply-chain vector; the default
-# PyPI index is the only source). The denylist is also the hard floor
-# for planner grants (thin routing, part 1): no grant can ever widen
-# it — env/printenv and credential files are denied here, so a grant
-# naming them is refused rather than applied.
+# PyPI index is the only source).
 _SHELL_POLICY_DENYLIST = (
     r"\bgit\s+apply\b",
     r"--(extra-)?index-url\b",
@@ -214,89 +208,6 @@ _SHELL_POLICY_DENYLIST = (
     # separate hardening item.
     r"hosts\.yml",
 )
-
-
-# Planner grants (thin routing, part 1): named capabilities a plan may
-# declare for one task. Each maps to the allowlist regexes it adds for
-# that task only. Grants extend the default allowlist; they never
-# widen the denylist — validate_grants refuses any grant whose
-# patterns match a denylist entry. pip_install / pip_install_direct_url
-# / curl_get are already in the default allowlist (post-#273), and
-# npm_install / node joined them (post-#297); for them the grant is a
-# visible, auditable declaration that the task needs the capability.
-# New capabilities are added here by PR, like the code sets in part 2.
-GRANT_CAPABILITIES = {
-    "pip_install": (r"^python -m pip install\b",),
-    "pip_install_direct_url": (r"^python -m pip install\s+\S+://\S+",),
-    "curl_get": (
-        r"^curl(?: -[fSsL]+| --fail| --silent| --show-error| --location| --max-time [0-9]+)* (?:\"https://[^\"]+\"|https://\S+)$",
-    ),
-    "npm_install": (r"^npm (install|ci)\b",),
-    "node": (r"^node\b",),
-}
-
-
-def validate_grants(names):
-    """Validate planner grant names against the capability set and the denylist floor.
-
-    Returns (patterns, refused): patterns is the tuple of allowlist
-    regexes the grants add for this task; refused is None, or the
-    reason the first bad grant was refused (unknown capability, or a
-    pattern the denylist floor forbids). The denylist check runs each
-    denylist regex against the grant's own patterns, so a grant that
-    literally contains a denylisted command can never slip through.
-    """
-    patterns = []
-    for name in names:
-        if not isinstance(name, str) or name not in GRANT_CAPABILITIES:
-            return (), f"unknown grant capability {name!r}"
-        for pattern in GRANT_CAPABILITIES[name]:
-            for denied in _SHELL_POLICY_DENYLIST:
-                if re.search(denied, pattern):
-                    return (), f"grant {name!r} is forbidden by the denylist ({denied})"
-            patterns.append(pattern)
-    return tuple(patterns), None
-
-
-def parse_grants(plan_text):
-    """Grant names from a plan's `Grants:` line (JSON array), or [].
-
-    Raises ValueError on a malformed Grants line — the plan gate
-    treats that as a plan problem and re-routes to the planner.
-    """
-    for line in plan_text.splitlines():
-        if line.startswith("Grants:"):
-            try:
-                names = json.loads(line.removeprefix("Grants:").strip())
-            except ValueError as exc:
-                raise ValueError(f"Grants line is not valid JSON: {exc}") from exc
-            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-                raise ValueError("Grants must be a JSON array of capability names.")
-            return names
-    return []
-
-
-def parse_grant_reasons(plan_text):
-    """Grant reason codes from a plan's `GrantReasons:` line (a JSON
-    object mapping capability name to reason code), or {}.
-
-    A reason the registry does not recognize for that tool is not
-    an error here — the router records the grant as `unclassified`
-    with the planner's prose attached. Only a malformed line raises
-    ValueError, which the plan gate treats as a plan problem.
-    """
-    for line in plan_text.splitlines():
-        if line.startswith("GrantReasons:"):
-            try:
-                reasons = json.loads(line.removeprefix("GrantReasons:").strip())
-            except ValueError as exc:
-                raise ValueError(f"GrantReasons line is not valid JSON: {exc}") from exc
-            if not isinstance(reasons, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in reasons.items()
-            ):
-                raise ValueError("GrantReasons must be a JSON object mapping capability names to reason codes.")
-            return reasons
-    return {}
 
 
 def _child_env() -> dict[str, str]:
@@ -1417,8 +1328,7 @@ def install_package(name: str, upgrade: bool = False) -> str:
     Replaces `python -m pip install --user <name>`. `--user` is baked
     in (system site-packages is root-owned). This is about
     auditability, not unblocking: `pip install` is already in the
-    shell allowlist, so the grant dance around `pip_install` is the
-    only thing this removes.
+    shell allowlist.
     """
     if not name or not isinstance(name, str) or not re.match(r"^[A-Za-z0-9]", name):
         raise ValueError(f"refusing package name {name!r}: bare names only")
@@ -1833,7 +1743,7 @@ def _builder_shell_decision(request: ShellRequest) -> ShellDecision | None:
     return None
 
 
-def build_builder_shell_policy(grants=()) -> ShellPolicy:
+def build_builder_shell_policy() -> ShellPolicy:
     """The builder's shell policy: denylist, allowlist, operator and path checks.
 
     Evaluation order is the framework's (denylist, allowlist, custom):
@@ -1843,14 +1753,10 @@ def build_builder_shell_policy(grants=()) -> ShellPolicy:
     segment (a pipeline of allowlisted commands is allowed). pytest is
     not in the allowlist (see _SHELL_POLICY_ALLOWLIST) — tests run only
     through run_pytest.
-    `grants` is the tuple of allowlist regexes the planner granted for
-    this task (validate_grants): they extend the allowlist for this
-    task only and are checked against the denylist before they get
-    here, so they can never widen it.
     """
     return ShellPolicy(
         denylist=_SHELL_POLICY_DENYLIST,
-        allowlist=_SHELL_POLICY_ALLOWLIST + tuple(grants),
+        allowlist=_SHELL_POLICY_ALLOWLIST,
         custom=_builder_shell_decision,
     )
 
@@ -1859,7 +1765,6 @@ def build_builder_shell(
     workdir: str | None = None,
     env: dict[str, str] | None = None,
     clean_env: bool = False,
-    grants=(),
 ) -> LocalShellTool:
     """The builder's shell: the framework's LocalShellTool, stateless.
 
@@ -1899,7 +1804,7 @@ def build_builder_shell(
         confine_workdir=True,
         env=env,
         clean_env=clean_env,
-        policy=build_builder_shell_policy(grants),
+        policy=build_builder_shell_policy(),
         timeout=300,
         max_stdout_bytes=_MAX_OUTPUT,
         max_stderr_bytes=_MAX_OUTPUT,
@@ -1964,7 +1869,6 @@ __all__ = [
     "delete_file", "git_diff",
     "write_file", "run_pytest",
     "build_builder_shell_policy", "build_builder_shell",
-    "GRANT_CAPABILITIES", "validate_grants", "parse_grants", "parse_grant_reasons",
     "record_sign_off", "check_review_sign_off",
     "list_branches", "list_open_prs", "list_repo_files", "pr_checks", "read_pr",
     "read_issue",

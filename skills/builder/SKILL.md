@@ -33,8 +33,7 @@ The shell also allows `grep`/`rg`, general `python -c` one-liners,
 `npm install`/`ci` + `node`, `npm view`/`list`, read-only inspection
 (`find`, `diff`, `stat`, `du`, checksums, `od`, `file`), text
 processing (`sort`, `uniq`, `awk`, `sed -n`, `cut`, `tr`), and `pip
-index versions`/`show`/`download` by default — no planner grant
-needed for those. Pipelines of allowlisted commands
+index versions`/`show`/`download` by default. Pipelines of allowlisted commands
 (`|` and `&&`) are allowed, each segment checked. Use grep/rg (or
 `git grep`) to search the checkout, and `python -c` for quick
 reproduction or check snippets. Tests run only through `run_pytest`,

@@ -248,19 +248,9 @@ def test_docs_never_refer_to_john_in_third_person(repo_root):
         assert not re.search(r"\bJohn\b", text), f"{path} refers to John by name"
 
 
-def test_planner_skill_names_grant_reasons_and_audit(repo_root):
-    """The planner skill carries the part 2 contract: every grant
-    has a reason on a GrantReasons line (defined per-tool codes, an
-    unrecognized reason is unclassified with the prose attached),
-    and the planner receives the audit message and folds it into
-    the amended plan as the single decision point."""
+def test_planner_skill_names_audit(repo_root):
+    """The planner folds the audit into the amended plan."""
     text = _read(repo_root, "skills/planner/SKILL.md")
-    assert "GrantReasons:" in text
-    assert "install_dependency" in text
-    assert "install_direct_url" in text
-    assert "fetch_public_data" in text
-    assert "fetch_api" in text
-    assert "unclassified" in text
     assert "audit" in text.lower()
     assert "amended plan" in text
     assert "single decision point" in text
@@ -362,4 +352,3 @@ def test_crew_instructions_names_part2_routing(repo_root):
     assert "audit turn" in text
     assert "at most 3 times" in text
     assert "task_loop_detected" in text or "detects a loop" in text
-    assert "GrantReasons:" in text

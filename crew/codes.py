@@ -1,8 +1,7 @@
-"""Shared code registry (thin routing, part 2): one registry holding
-the failure reason codes and the grant reason codes, one validation
-path, one canonical label per meaning.
+"""Shared failure code registry: one validation path and one canonical
+label per meaning.
 
-A code is a (name, kind, gate, definition) entry. The definition is
+A code is a (name, gate, definition) entry. The definition is
 one line stating what counts as that code and what does not — a code
 with no definition is not a code. Codes are namespaced by gate: a
 code's name starts with its gate's prefix (`plan_`, `pr_`,
@@ -41,30 +40,17 @@ EXCERPT_MAX_BYTES = 4096
 
 @dataclass(frozen=True)
 class Code:
-    """One registry entry: a canonical label, its kind, its gate,
-    and the one-line definition stating what counts and what does
-    not. `tool` is set only for grant reason codes — the capability
-    the reason applies to."""
+    """A canonical failure label, its gate, and a one-line definition."""
     name: str
-    kind: str  # "failure" or "grant_reason"
     gate: str
     definition: str
-    tool: str | None = None
 
 
 def _failure(name: str, gate: str, definition: str) -> Code:
-    return Code(name, "failure", gate, definition)
+    return Code(name, gate, definition)
 
 
-def _grant(name: str, tool: str, definition: str) -> Code:
-    return Code(name, "grant_reason", tool, definition, tool=tool)
-
-
-# The registry. One dict, both code sets, one validation path.
-# Failure codes are derived from the failure modes the gates
-# already produce (plan gate, PR verification, reviewer findings,
-# builder/tool failures); grant reason codes from the per-tool
-# sets. A mode not covered is `unclassified` until a PR adds it.
+# A mode not covered is `unclassified` until a PR adds it.
 REGISTRY: dict[str, Code] = {
     # Plan gate.
     "plan_no_files": _failure(
@@ -77,7 +63,7 @@ REGISTRY: dict[str, Code] = {
         "contradicts the ship mode."),
     "plan_incomplete": _failure(
         "plan_incomplete", "plan",
-        "Plan missing a required part — a malformed Files or Grants line, an invalid "
+        "Plan missing a required part — a malformed Files line, an invalid "
         "Files entry or path, a failed read, or a Behavior section that is missing, "
         "too short, has no negative case, or has no concrete value."),
     # PR verification.
@@ -107,8 +93,7 @@ REGISTRY: dict[str, Code] = {
         "one pytest node failed."),
     "tool_denied": _failure(
         "tool_denied", "builder",
-        "Shell policy denied the command — the builder tried a command the "
-        "allowlist does not cover and the denylist does not forbid outright."),
+        "The builder's shell policy rejected a command before execution."),
     "tool_missing": _failure(
         "tool_missing", "builder",
         "Builder blocked on a tool not in its set — the builder needs a capability "
@@ -132,20 +117,6 @@ REGISTRY: dict[str, Code] = {
         "review_plan_fault", "reviewer",
         "Findings fault the plan, not the build — the plan chose the wrong files, "
         "the wrong approach, or a tool it should not have used."),
-    # Grant reasons, per tool. The fetch boundary is stated here:
-    # a static public data file vs a live public API call.
-    "install_dependency": _grant(
-        "install_dependency", "pip_install",
-        "Install a named package from PyPI — not a direct URL."),
-    "install_direct_url": _grant(
-        "install_direct_url", "pip_install_direct_url",
-        "Install a package from a URL outside PyPI — not a named PyPI package."),
-    "fetch_public_data": _grant(
-        "fetch_public_data", "curl_get",
-        "Fetch a static public data file over https — not a live API call."),
-    "fetch_api": _grant(
-        "fetch_api", "curl_get",
-        "Call a live public API over https — not a static data file."),
 }
 
 # Every code carries a definition. Enforced at import so a code
@@ -155,27 +126,16 @@ for _code in REGISTRY.values():
         raise ValueError(f"code {_code.name!r} has no definition")
 
 
-def validate(code: object, *, tool: str | None = None) -> Code | None:
-    """One validation path for both code sets. Returns the registry
-    entry when `code` is a defined code (and, for a grant reason,
-    when it applies to `tool`); returns None otherwise — the value
-    is rejected, it does not enter the registry and is not treated
-    as a code."""
-    if not isinstance(code, str) or not code:
-        return None
-    entry = REGISTRY.get(code)
-    if entry is None:
-        return None
-    if entry.kind == "grant_reason" and tool is not None and entry.tool != tool:
-        return None
-    return entry
+def validate(code: object) -> Code | None:
+    """Return the registry entry for a defined failure code, or None."""
+    return REGISTRY.get(code) if isinstance(code, str) else None
 
 
-def classify(code: object, *, tool: str | None = None) -> str:
+def classify(code: object) -> str:
     """Total assignment: a defined code, or `unclassified` when the
     value is outside the set. Never returns nothing, never invents
     a code."""
-    entry = validate(code, tool=tool)
+    entry = validate(code)
     return entry.name if entry is not None else UNCLASSIFIED
 
 
