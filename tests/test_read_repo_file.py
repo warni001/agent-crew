@@ -45,7 +45,7 @@ def _fake_run(monkeypatch, outputs, returncode=0, stderr=""):
 
 
 def test_read_repo_file_returns_large_file_whole(tools_mod, monkeypatch):
-    big = "    indented first line\n" + "x" * 110_000 + "\n\n"
+    big = "    indented first line\n" + "x" * 90_000 + "\n\n"
     calls = _fake_run(monkeypatch, ["file", big], stderr="gh: warning\n")
     assert tools_mod.read_repo_file("warni001/agent-crew", "crew/tools.py") == big
     assert len(calls) == 2
@@ -53,6 +53,14 @@ def test_read_repo_file_returns_large_file_whole(tools_mod, monkeypatch):
     cmd = calls[1]
     assert any("application/vnd.github.raw" in part for part in cmd)
     assert "--jq" not in cmd and ".content" not in cmd
+
+
+def test_read_repo_file_truncates_over_cap(tools_mod, monkeypatch):
+    over = "x" * 110_000
+    _fake_run(monkeypatch, ["file", over])
+    result = tools_mod.read_repo_file("warni001/agent-crew", "crew/tools.py")
+    assert result == "x" * 100_000 + "\n... (truncated to 100000 bytes)"
+    assert len(result) == 100_000 + len("\n... (truncated to 100000 bytes)")
 
 
 @pytest.mark.parametrize("stdout", ["", "  \n\n"])
