@@ -321,24 +321,46 @@ def test_tool_blocked_extracts_command_from_dict_repr_args():
     assert "denied command: node --version" in detail
 
 
-def test_tool_blocked_notes_mismatch_for_non_shell_tool():
-    """#298: a shell-policy error on a non-shell tool notes the mismatch (#289 pattern).
+def test_tool_blocked_ignores_marker_quoted_in_read_file_result():
+    """#289/#363: a read_file result quoting the marker is file content, not a denial.
 
-    The #289 denial was recorded against `read_file` — an RPC tool
-    that cannot produce a shell-policy error — because the builder
-    had made several tool calls in one turn. The detail must not
-    present that tool as the denied thing.
+    The marker sits in orchestration.py's own source, so reading
+    that file returns content containing it. The detector must not
+    sign a tool denial for it.
     """
     response = _denied_response(
         "read_file",
         '{"path": "crew/orchestration.py"}',
-        "Command rejected by policy: command does not match allowlist",
+        '    result containing "Command rejected by policy: ...". The denial\n',
     )
-    name, detail = flow._tool_blocked(response)
-    assert name == "read_file"
-    assert "mismatch" in detail
-    # The raw result rides along, so the evidence is self-contained.
-    assert "Command rejected by policy: command does not match allowlist" in detail
+    assert flow._tool_blocked(response) is None
+
+
+def test_tool_blocked_ignores_marker_quoted_in_git_diff_result():
+    """#363: a git_diff result quoting the marker is diff text, not a denial."""
+    response = _denied_response(
+        "git_diff",
+        '{"path": "crew/orchestration.py"}',
+        'diff --git a/crew/orchestration.py b/crew/orchestration.py\n'
+        '    result containing "Command rejected by policy: ...". The denial\n',
+    )
+    assert flow._tool_blocked(response) is None
+
+
+def test_tool_blocked_ignores_marker_in_successful_shell_output():
+    """#363: a run_shell result quoting the marker mid-output is not a denial.
+
+    An allowed `git diff` through run_shell returns diff text; when
+    the diff quotes the marker, the result must not trip the
+    detector. Only a result that IS the denial counts.
+    """
+    response = _denied_response(
+        "run_shell",
+        '{"command": "git diff -- crew/orchestration.py"}',
+        'diff --git a/crew/orchestration.py b/crew/orchestration.py\n'
+        '    result containing "Command rejected by policy: ...". The denial\n',
+    )
+    assert flow._tool_blocked(response) is None
 
 
 def test_tool_blocked_detail_stays_bounded_and_redacted():
