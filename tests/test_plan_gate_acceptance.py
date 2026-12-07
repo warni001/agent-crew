@@ -65,6 +65,11 @@ def file_plan_signature(span):
     return _plan_with_command(span)
 
 
+@given(parsers.parse('a verified file plan quoting counting key "{span}"'), target_fixture="plan")
+def file_plan_counting_key(span):
+    return _plan_with_command(span)
+
+
 @given(parsers.parse('a verified file plan with non-builder tool "{name}"'), target_fixture="plan")
 def file_plan_non_builder_tool(name):
     return _plan_with_command(name)

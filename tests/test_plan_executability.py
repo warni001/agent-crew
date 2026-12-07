@@ -27,6 +27,14 @@ from crew.orchestration import _plan_executability_problem
     ("record(event, **fields)", False),
     ("shell_commands (issue_number)", False),
     ("shell_commands(issue_number)", False),
+    # Bare shell-log counting keys are mentions, not commands (#371).
+    ("pip index versions", False),
+    ("pip show", False),
+    ("pip download", False),
+    ("pip list", False),
+    # Exact match only: a key with an argument is a real invocation.
+    ("pip index versions litellm", True),
+    ("pip show litellm", True),
     # Allowlisted commands pass; the denylist is not consulted.
     ("git apply", False),
     ("git diff", False),

@@ -42,6 +42,18 @@ Feature: The plan gate checks parsed Gherkin scenarios
     When the plan gate checks the plan
     Then the plan is accepted
 
+  Scenario Outline: Accept a plan quoting a shell-log counting key
+    Given a verified file plan quoting counting key "<key>"
+    When the plan gate checks the plan
+    Then the plan is accepted
+
+    Examples:
+      | key                |
+      | pip index versions |
+      | pip show           |
+      | pip download       |
+      | pip list           |
+
   Scenario: Reject a plan calling for a tool the builder does not have
     Given a verified file plan with non-builder tool "check_review_sign_off"
     When the plan gate checks the plan
