@@ -1,17 +1,22 @@
 """Offline Table ledger contract, including runtime shutdown."""
+import asyncio
 import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from agent_framework import AgentResponse, Content, Message
 from azure.core.exceptions import ResourceExistsError
 
 from crew import __main__ as main
-from crew.ledger import TableError, TableLedger, build_ledger
+from crew import orchestration as flow
+from crew.ledger import Ledger, TableError, TableLedger, build_ledger, use_review_ledger
+from test_sequential import FakeAgent, _pair_response
 
 URL = 'https://example.table.core.windows.net/CrewLedgerEvents'
 
@@ -38,6 +43,113 @@ class FakeTable:
 
     def get_entity(self, partition, key, **_):
         return self.rows[partition, key]
+
+
+def _tool_exchange(call_id, name, arguments, result):
+    call = Content.from_function_call(call_id, name, arguments=json.dumps(arguments))
+    reply = Content.from_function_result(call_id, result=result)
+    return [Message(role='assistant', contents=[call]), Message(role='tool', contents=[reply])]
+
+
+def test_builder_shell_audit_survives_table_reopen(tmp_path, monkeypatch):
+    monkeypatch.setattr(flow, 'spent_usd', lambda: 0.0)
+
+    async def invoke():
+        shell = flow.tools.build_builder_shell(workdir=str(tmp_path)).as_function().func
+        denied = await shell('echo hello')
+        allowed = await shell('ls missing-path')
+        assert int(allowed.rsplit('exit_code: ', 1)[-1]) != 0
+        messages = _tool_exchange('deny', 'run_shell', {'command': 'echo hello'}, denied)
+        messages.extend(_tool_exchange('allow', 'run_shell', {'command': 'ls missing-path'}, allowed))
+        roles = {'planner': FakeAgent([_pair_response()]),
+                 'builder': FakeAgent([AgentResponse(messages=messages)])}
+        review = flow.ReviewAttempt('crew/task-371', issue_number=371)
+        config = main.CrewConfig(deadline_iso='2099-01-01T00:00:00Z')
+        await flow.run_task(roles, '[prepare] audit shell results', config, review=review)
+
+    client = FakeTable()
+    ledger = TableLedger(URL, client=client)
+    ledger.start_writer()
+    try:
+        with use_review_ledger(ledger), pytest.raises(flow.TaskStalled, match='outcome: tool_blocked') as stalled:
+            asyncio.run(invoke())
+        assert stalled.value.reason == 'builder_failed'
+        assert 'denied command: echo hello' in str(stalled.value)
+    finally:
+        ledger.close()
+    reopened = TableLedger(URL, client=client)
+    rows = reopened.shell_commands(371)
+    assert [(row['command'], row['decision']) for row in rows] == [
+        ('echo hello', 'deny'), ('ls missing-path', 'allow'),
+    ]
+    assert rows[0]['reason'] == 'command does not match allowlist'
+    assert 'reason' not in rows[1]
+    for row in rows:
+        assert row['issue_number'] == 371
+        assert datetime.fromisoformat(row['ts']).utcoffset() == timedelta(0)
+        assert row.keys() <= {'event', 'ts', 'issue_number', 'command', 'decision', 'reason'}
+    assert reopened.shell_command_counts(371) == {'ls': 1}
+    assert reopened.shell_commands(372) == []
+    assert client.partitions == ['shell-371', 'shell-371', 'shell-372']
+
+
+def test_shell_audit_dedup_does_not_hide_routing_diagnostic(tmp_path):
+    messages = _tool_exchange('same', 'run_shell', {'command': 'pwd'}, 'exit_code: 0')
+    messages.append(Message(role='tool', contents=[Content.from_function_result(
+        'same', result='Command rejected by policy: denied',
+    )]))
+    response = AgentResponse(messages=messages)
+    config = main.CrewConfig(ledger_path=str(tmp_path / 'ledger.jsonl'))
+
+    flow._record_shell_outcomes(response, config, 371)
+
+    assert Ledger(config.ledger_path).shell_command_counts(371) == {'pwd': 1}
+    assert len(Ledger(config.ledger_path).shell_commands(371)) == 1
+    name, detail = flow._tool_blocked(response)
+    assert name == 'run_shell'
+    assert 'denied command: pwd' in detail
+
+
+def test_repair_shell_audit_and_counts_in_jsonl(tmp_path, monkeypatch):
+    monkeypatch.setattr(flow, '_check_delivery_limits', Mock())
+    config = main.CrewConfig(ledger_path=str(tmp_path / 'ledger.jsonl'))
+    ledger = Ledger(config.ledger_path)
+    ledger.record('shell_command', issue_number=372, command='pwd', decision='allow')
+    ledger.record('shell_command', issue_number=None, command='pwd', decision='allow')
+    review = flow.ReviewAttempt('crew/task-371', issue_number=371, target=Mock(number=42, head='old'))
+    monkeypatch.setattr(flow, '_verify_builder_pr', Mock(return_value=Mock(number=42, head='new')))
+    monkeypatch.setattr(flow, '_wait_for_checks', AsyncMock(return_value=[]))
+    secret = 'ghp_' + 'a' * 36
+    url = 'https://user:password@example.com/?sig=signature'
+    exchanges = [
+        ('run_shell', {'command': 'pip index versions alpha'}, 'exit_code: 0'),
+        ('run_shell', {'command': 'python -m pip index versions beta'}, 'exit_code: 1'),
+        ('run_shell', {'command': 'python3 -m pip index versions gamma | head'},
+         'Command rejected by policy: printed output\nexit_code: 0'),
+        ('run_shell', {'command': f'pip index versions delta {url}'},
+         f'Command rejected by policy: blocked {url} {secret}'),
+        ('run_shell', {'command': 'pwd'}, 'Error: Function failed. Exception: sandbox transport failed'),
+        ('read_file', {'path': 'a.py'}, 'exit_code: 0'),
+    ]
+    messages = []
+    for i, (name, args, result) in enumerate(exchanges):
+        messages.extend(_tool_exchange(str(i), name, args, result))
+    missing_call, orphan_reply = _tool_exchange('missing', 'run_shell', {'command': 'pwd'}, 'exit_code: 0')
+    messages.extend((missing_call, Message(role='tool', contents=[
+        Content.from_function_result('orphan', result=orphan_reply.contents[0].result),
+    ])))
+    response = AgentResponse(messages=messages)
+    agent = Mock(run=AsyncMock(return_value=response))
+    assert asyncio.run(flow._repair_pr(config, agent, None, review, [], ['repair'])) is response
+
+    reopened = Ledger(config.ledger_path)
+    assert reopened.shell_command_counts(371) == {'pip index versions': 3}
+    assert reopened.shell_command_counts(371, decision='deny') == {'pip index versions': 1}
+    assert reopened.shell_command_counts(372) == reopened.shell_command_counts(None) == {'pwd': 1}
+    rows = reopened.shell_commands(371)
+    assert len(rows) == 4
+    assert rows[-1]['command'] == 'pip index versions delta https://<redacted>@example.com/?<redacted>'
+    assert rows[-1]['reason'] == 'blocked https://<redacted>@example.com/?<redacted> <redacted>'
 
 
 def test_import_repeats_and_indexes_preserve_append_order(tmp_path):
