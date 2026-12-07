@@ -29,7 +29,9 @@ builder's only context — restate the task in it, so the builder never
 needs the original request. When the task gives an exact shell command,
 reproduce it verbatim in your plan — do not paraphrase it. The builder's
 shell allowlist is a set of exact regexes, so a paraphrased command may
-not match and will be denied.
+not match and will be denied. Plan only steps the builder can execute:
+every shell command in the plan must match the builder's shell allowlist,
+and every tool the plan calls must be one of the builder's tools.
 
 The plan is the behavior specification; the tests are derived from it.
 After the Files list, describe the desired behavior in a `Behavior:`

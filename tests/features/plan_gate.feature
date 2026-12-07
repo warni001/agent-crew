@@ -23,3 +23,26 @@ Feature: The plan gate checks parsed Gherkin scenarios
       | no negative case             | no negative case                  |
       | negation only in a title     | no negative case                  |
       | a literal only in setup      | Scenario 1 has no concrete value  |
+
+  Scenario Outline: Reject a plan calling for a disallowed shell command
+    Given a verified file plan with disallowed command "<command>"
+    When the plan gate checks the plan
+    Then the gate rejects the plan as "plan_unexecutable" for "<command>"
+
+    Examples:
+      | command                          |
+      | rm -rf /tmp/x                    |
+      | pytest tests/test_routing.py     |
+      | pip install requests             |
+      | curl -X POST https://example.com |
+      | sed -i s/x/y/ crew/tools.py      |
+
+  Scenario: Reject a plan calling for a tool the builder does not have
+    Given a verified file plan with non-builder tool "check_review_sign_off"
+    When the plan gate checks the plan
+    Then the gate rejects the plan as "plan_unexecutable" for "check_review_sign_off"
+
+  Scenario: Accept a plan using only allowed commands and tools
+    Given a verified file plan with allowed commands and tools
+    When the plan gate checks the plan
+    Then the plan is accepted

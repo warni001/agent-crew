@@ -40,9 +40,37 @@ def file_plan(defect=None):
         behavior = behavior.replace(positive, "Then delivery is handled")
     elif defect is not None:
         raise ValueError(defect)
+    return _plan_with_behavior(behavior)
+
+
+def _plan_with_behavior(behavior):
     plan = _pair_response()
     plan.messages[-1].contents[0].text = str(plan).removesuffix(_BEHAVIOR) + behavior
     return plan
+
+
+def _plan_with_command(span):
+    behavior = _BEHAVIOR.replace(
+        "When the crew runs the task", f"When the builder runs `{span}`")
+    return _plan_with_behavior(behavior)
+
+
+@given(parsers.parse('a verified file plan with disallowed command "{command}"'), target_fixture="plan")
+def file_plan_disallowed(command):
+    return _plan_with_command(command)
+
+
+@given(parsers.parse('a verified file plan with non-builder tool "{name}"'), target_fixture="plan")
+def file_plan_non_builder_tool(name):
+    return _plan_with_command(name)
+
+
+@given("a verified file plan with allowed commands and tools", target_fixture="plan")
+def file_plan_allowed():
+    behavior = _BEHAVIOR.replace(
+        "When the crew runs the task",
+        "When the builder runs `git diff` and calls `git_diff`")
+    return _plan_with_behavior(behavior)
 
 
 @when("the plan gate checks the plan", target_fixture="problem")
@@ -60,3 +88,11 @@ def rejected(problem, code, diagnostic):
     assert problem is not None
     assert (problem.code, problem.target) == (code, "Behavior")
     assert diagnostic in problem
+
+
+@then(parsers.parse('the gate rejects the plan as "plan_unexecutable" for "{span}"'))
+def rejected_unexecutable(problem, span):
+    assert problem is not None
+    assert problem.code == "plan_unexecutable"
+    assert problem.target == span
+    assert span in problem

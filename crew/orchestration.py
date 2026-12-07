@@ -280,6 +280,79 @@ def _behavior_problem(text: str) -> PlanProblem | None:
     return None
 
 
+# Backticked prose the gate must not mistake for a command: a plan
+# quotes file paths, identifiers, and values, not only commands.
+# A multi-word span is a shell command only when it starts lowercase
+# (a command word, a relative path, or `/`) and not with a prose word.
+_PROSE_FIRST_WORDS = (
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "do", "does",
+    "for", "from", "given", "if", "in", "is", "it", "no", "not", "of",
+    "on", "or", "so", "that", "the", "then", "these", "this", "those",
+    "to", "was", "were", "when", "with", "without",
+)
+
+
+def _shell_command_allowed(command: str) -> bool:
+    """Allowlist-only check for one shell command (no denylist).
+
+    The plan gate is whitelist-only by design (#369): allowed means
+    on the allowlist. The denylist stays the runtime backstop for
+    things we really don't want (git apply, custom indexes, find's
+    destructive forms, credential paths, the token file) — a command
+    the allowlist admits but the denylist refuses passes this check
+    and is caught at runtime. Pipelines are checked segment by
+    segment, mirroring _builder_shell_decision.
+    """
+    for segment in command.split("|"):
+        seg = segment.strip()
+        if not seg:
+            return False
+        if not any(
+            re.search(pattern, seg, re.IGNORECASE)
+            or re.search(pattern, seg + " ", re.IGNORECASE)
+            for pattern in tools._SHELL_POLICY_ALLOWLIST
+        ):
+            return False
+    return True
+
+
+def _plan_executability_problem(text: str) -> PlanProblem | None:
+    """Reject a plan that calls for a tool or shell command the
+    builder is not allowed to use (#369).
+
+    Without grants there is no way to extend what the builder can
+    run mid-task, so a plan outside the allowlist is dead on arrival
+    — the gate is the only enforcement point, and the runtime denial
+    is only the backstop. Backticked spans are the plan's code
+    references: a single token names a tool (flagged when the tool
+    exists but the builder does not have it; anything else is a path
+    or identifier and ignored), and a multi-word span starting with
+    a lowercase command word is a shell command, checked segment by
+    segment against the allowlist only.
+    """
+    builder_tools = {f.__name__ for f in tools.BUILD_FUNCTIONS}
+    all_tools = {t.name for t in tools.ALL_TOOLS} | builder_tools
+    for span in re.findall(r"`([^`\n]+)`", text):
+        span = span.strip()
+        if not span:
+            continue
+        if " " not in span and "\t" not in span:
+            if span in all_tools and span not in builder_tools:
+                return PlanProblem(
+                    f"Plan calls for tool {span!r}, which the builder does not have.",
+                    "plan_unexecutable", span)
+            continue
+        first = span.split(None, 1)[0]
+        if not re.match(r"[a-z./]", span) or first in _PROSE_FIRST_WORDS:
+            continue
+        if not _shell_command_allowed(span):
+            return PlanProblem(
+                f"Plan calls for shell command {span!r}, which is not in the "
+                "builder's shell allowlist.",
+                "plan_unexecutable", span)
+    return None
+
+
 def _question_section(text: str) -> dict[str, str] | None:
     """A planner escalation, or None when the plan carries no
     Question: line. The section is the question, the options, and
@@ -433,6 +506,11 @@ def _plan_read_problem(response: Any, *, no_edit_ship: bool = False) -> PlanProb
     if not no_edit_ship:
         if problem := _behavior_problem(str(response)):
             return problem
+    # A plan outside the allowlist cannot run — without grants there
+    # is no way to extend what the builder can do mid-task — so the
+    # gate rejects it here instead of burning a builder invocation.
+    if problem := _plan_executability_problem(str(response)):
+        return problem
     return None
 
 
