@@ -22,6 +22,11 @@ from crew.orchestration import _plan_executability_problem
     ('Grants: ["env"]', False),
     ("the denial is routed", False),
     ("no grant references", False),
+    # Call-shaped spans are signatures, not commands (#371).
+    ('shell_command_counts(issue_number, *, decision="allow")', False),
+    ("record(event, **fields)", False),
+    ("shell_commands (issue_number)", False),
+    ("shell_commands(issue_number)", False),
     # Allowlisted commands pass; the denylist is not consulted.
     ("git apply", False),
     ("git diff", False),

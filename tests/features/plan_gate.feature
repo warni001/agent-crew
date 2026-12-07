@@ -37,6 +37,11 @@ Feature: The plan gate checks parsed Gherkin scenarios
       | curl -X POST https://example.com |
       | sed -i s/x/y/ crew/tools.py      |
 
+  Scenario: Accept a plan quoting a helper signature
+    Given a verified file plan quoting helper signature "shell_command_counts(issue_number, *, decision=\"allow\")"
+    When the plan gate checks the plan
+    Then the plan is accepted
+
   Scenario: Reject a plan calling for a tool the builder does not have
     Given a verified file plan with non-builder tool "check_review_sign_off"
     When the plan gate checks the plan
