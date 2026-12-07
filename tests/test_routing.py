@@ -61,6 +61,37 @@ def test_audit_evidence_files_marks_feature_truncation(monkeypatch, tmp_path):
     _, feature_content = flow._audit_evidence_files(set())
     assert feature_content.startswith("# big.feature\n")
     assert feature_content.endswith("... (truncated to 20000 characters)")
+
+
+def _reviewer_handoff_text(monkeypatch, tmp_path, issue_number):
+    from crew.ledger import Ledger
+    config = CrewConfig(ledger_path=str(tmp_path / "ledger.jsonl"), deadline_iso="2099-01-01T00:00:00Z")
+    Ledger(config.ledger_path)
+    review = flow.ReviewAttempt("crew/task-1", issue_number=issue_number)
+    review.target = tools.TaskPR("crew/task-1", 42, "a" * 40)
+    seen = {}
+
+    async def run(messages=None, session=None):
+        seen["messages"] = messages
+        return _text_response("reviewed")
+
+    agent = Mock(run=run)
+    asyncio.run(flow._run_reviewer(agent, [], None, review, config, []))
+    return "\n".join(
+        str(c) for m in seen["messages"] for c in (m.contents or [])
+    )
+
+
+def test_reviewer_handoff_carries_issue_number(monkeypatch, tmp_path):
+    text = _reviewer_handoff_text(monkeypatch, tmp_path, 356)
+    assert "Source issue: #356" in text
+    assert "Review only PR #42" in text
+
+
+def test_reviewer_handoff_omits_issue_number_when_none(monkeypatch, tmp_path):
+    text = _reviewer_handoff_text(monkeypatch, tmp_path, None)
+    assert "Source issue" not in text
+    assert "Review only PR #42" in text
 def _plan(text="Do the task.", grants=None, question=None):
     plan = f'Files: ["crew/tools.py"]\n{text}'
     if grants is not None:

@@ -292,6 +292,40 @@ def test_reviewer_skill_names_first_failure_audit(repo_root):
     assert "where the fix belongs" in text
 
 
+def test_reviewer_skill_audits_test_diffs_first(repo_root):
+    """The reviewer skill requires auditing the test diffs before
+    the src diffs, and a weakened assertion names the test and
+    blocks sign-off — it is never a residual risk to note and
+    approve."""
+    text = _read(repo_root, "skills/reviewer/SKILL.md")
+    assert "Audit the test diffs first" in text
+    assert "weakened assertion" in text
+    assert "names the test and" in text
+    assert "blocks sign-off" in text
+
+
+def test_reviewer_skill_second_review_keeps_acceptance_criteria(repo_root):
+    """The reviewer skill's second-review rule keeps the
+    acceptance-criteria clause, and the cost anchor names the $3
+    per-task cap as the ceiling, not the typical rework cost."""
+    text = _read(repo_root, "skills/reviewer/SKILL.md")
+    assert "violates the task's acceptance criteria" in text
+    assert "roughly $3" not in text
+    assert "30 minutes per rework" not in text
+    assert "the $3 per-task cap is the ceiling" in text
+    assert "typically costs well under $1" in text
+
+
+def test_reviewer_skill_reads_issue_and_plan(repo_root):
+    """The reviewer skill requires reading the source issue and the
+    latest plan comment with read_issue before signing off, and
+    checking the PR against the issue's acceptance criteria and the
+    plan's Behavior section."""
+    text = _read(repo_root, "skills/reviewer/SKILL.md")
+    assert "read the source issue and the latest plan comment with read_issue" in text
+    assert "issue's acceptance criteria and the plan's Behavior section" in text
+
+
 def test_crew_instructions_names_part2_routing(repo_root):
     """The operating instructions describe the part 2 machinery: the
     shared code registry, loop detection, the audit turn, the

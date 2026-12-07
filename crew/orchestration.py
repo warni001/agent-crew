@@ -1133,9 +1133,13 @@ async def _run_reviewer(agent, previous, session, review, config, outputs):
     except (OSError, ValueError, AttributeError) as exc:
         raise TaskStalled("review_unavailable", str(exc), outputs) from exc
     messages = _input_messages(previous)
+    issue_line = (
+        f" Source issue: #{review.issue_number}."
+        if review.issue_number is not None else ""
+    )
     messages.append(_user_message(
         f"Verified task branch: {target.branch}. Review only PR #{target.number} "
-        f"at head {target.head}. If the head moved, stop and report it."
+        f"at head {target.head}.{issue_line} If the head moved, stop and report it."
     ))
     with tools.review_task_issue(review.issue_number, target):
         return await agent.run(messages=messages, session=session)

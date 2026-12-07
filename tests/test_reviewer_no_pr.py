@@ -45,12 +45,12 @@ def test_list_open_prs_is_in_reviewer_toolset():
 
 def test_reviewer_weighs_objections_against_another_round(reviewer_instructions):
     text = reviewer_instructions
-    assert "roughly $3" in text
-    assert "30 minutes" in text
+    assert "the $3 per-task cap is the ceiling" in text
+    assert "typically costs well under $1" in text
     assert "not a reason to block" in text
     assert "check_review_sign_off" in text
     assert "already been around the loop once" in text
-    assert "thinner tail of edge cases" in text
+    assert "thinner tail of" in text
 
 
 def test_check_review_sign_off_is_in_reviewer_toolset():
