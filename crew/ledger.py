@@ -6,8 +6,9 @@ import json
 import math
 import os
 import re
+import shlex
+from collections import Counter, deque
 from contextlib import contextmanager
-from collections import deque
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,6 +82,15 @@ class Ledger:
             return [row for row in self.entries() if row.get("event") == "review_sign_off"]
         return self._partition(f"review-{pr_number}") if type(pr_number) is int else []
 
+    def shell_commands(self, issue_number: int | None) -> list[dict]:
+        """Shell audit events in append order; None selects runs without an issue."""
+        return self._partition(_shell_partition(issue_number))
+
+    def shell_command_counts(self, issue_number: int | None, *, decision: str = "allow") -> dict[str, int]:
+        """Count allowed invocations by default; use decision='deny' for refusals."""
+        return dict(Counter(_shell_subcommand(row["command"])
+                            for row in self.shell_commands(issue_number) if row["decision"] == decision))
+
     def record_lesson(self, repo: str, lesson_id: str, correction: str, rationale: str) -> dict:
         return self.record(
             "lesson", repo=repo, lesson_id=_lesson_line("lesson ID", lesson_id),
@@ -126,8 +136,36 @@ def _heartbeat_partition(issue_number, directive):
     return f"heartbeat-{issue_number}-" + hashlib.sha256(directive.encode()).hexdigest()
 
 
+def _shell_partition(issue_number):
+    return f"shell-{issue_number}" if type(issue_number) is int else "shell-unassigned"
+
+
+def _shell_subcommand(command):
+    # shortcut: count only the leading command; split into segments if
+    # usage analysis needs counts for every stage of a pipeline.
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return "(unparsed)"
+    if not words:
+        return "(unparsed)"
+    executable = Path(words[0]).name
+    if re.fullmatch(r"python(?:[23](?:\.\d+)?)?", executable) and words[1:3] == ["-m", "pip"]:
+        executable, words = "pip", words[2:]
+    if executable == "pip" and words[1:3] == ["index", "versions"]:
+        return "pip index versions"
+    if executable in {"pip", "git", "npm"} and len(words) > 1 and re.fullmatch(r"[a-z][a-z0-9-]*", words[1]):
+        return f"{executable} {words[1]}"
+    return executable
+
+
 def _partition_key(row):
     event = row.get("event")
+    if event == "shell_command":
+        return _shell_partition(row.get("issue_number"))
     if (event in {"heartbeat_checkpoint", "task_stalled"} and type(row.get("issue_number")) is int
             and isinstance(row.get("directive"), str)):
         return _heartbeat_partition(row["issue_number"], row["directive"])

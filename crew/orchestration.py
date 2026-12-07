@@ -82,6 +82,7 @@ from .codes import (
     FailureSignature,
     bound_excerpt,
     classify_pr_failure,
+    redact_secrets,
 )
 from .config import ALLOWED_REPO, CrewConfig
 from .credit import should_stop, stop_reason
@@ -643,7 +644,7 @@ def _shell_command(args: str) -> str | None:
     if not isinstance(parsed, dict):
         return None
     command = parsed.get("command")
-    return command if isinstance(command, str) and command else None
+    return command if isinstance(command, str) else None
 
 
 def _denial_detail(args: str, reason: str, result: str) -> str:
@@ -663,52 +664,60 @@ def _denial_detail(args: str, reason: str, result: str) -> str:
     secret in the reason itself (a policy reason can quote the
     denied command) cannot leak through the header.
     """
-    excerpt = bound_excerpt(result)
     command = _shell_command(args)
-    if command is not None:
-        return (f"run_shell blocked: denied command: {command} "
-                f"— Command rejected by policy: {reason}\n{excerpt}")
-    return (f"run_shell blocked: {args} "
-            f"— Command rejected by policy: {reason}\n{excerpt}")
+    command_detail = f"denied command: {command}" if command is not None else args
+    return f"run_shell blocked: {command_detail} — Command rejected by policy: {reason}\n{result}"
 
 
-def _tool_blocked(response: Any) -> tuple[str, str] | None:
-    """A shell policy denial in the builder's response, if any.
-
-    The framework surfaces a denied shell command as a function
-    result that IS the denial: "Command rejected by policy: ..."
-    from the `run_shell` tool only. A result merely containing the
-    marker is file content quoting it, not a denial (#289/#363 —
-    the marker sits in this file's own source, so reading or
-    diffing it matched). The denial means the builder is blocked
-    on a tool it does not have — the router routes to the planner,
-    which re-plans using the builder's existing tools and shell
-    policy, instead of letting the builder keep hitting the policy. Returns (tool name, denial detail), or None
-    when the response carries no denial. The tool name is the
-    signature's target; the detail names the denied command (see
-    `_denial_detail`).
-    """
+def _shell_outcomes(response):
+    """Yield matched shell policy outcomes, not RPC errors or other tool results."""
     calls = _tool_calls_by_id(response)
+    seen = set()
     for message in getattr(response, "messages", None) or []:
         for content in getattr(message, "contents", []) or []:
             if getattr(content, "type", None) != "function_result":
                 continue
+            if isinstance(getattr(content, "exception", None), str):
+                continue
+            call_id = getattr(content, "call_id", None)
+            name, args = calls.get(call_id, (None, ""))
             result = getattr(content, "result", None)
-            if not isinstance(result, str):
+            if name != "run_shell" or not call_id or call_id in seen or not isinstance(result, str):
                 continue
-            name, args = calls.get(getattr(content, "call_id", ""), ("unknown tool", ""))
-            # Two guards, both needed: only the shell tool can be
-            # denied, and a real denial is the whole result. A
-            # `run_shell` call returning a diff that quotes the
-            # marker must not trip either.
-            if name != "run_shell" or not result.strip().startswith("Command rejected by policy:"):
+            text = result.strip()
+            # LocalShellTool appends an exit-code line to execution results,
+            # even on failure. Check it first: stdout can quote a denial.
+            if re.fullmatch(r"exit_code: -?\d+", text.rsplit("\n", 1)[-1]):
+                reason = None
+            elif text.startswith("Command rejected by policy:"):
+                reason = text.partition(":")[2].strip().partition("\n")[0]
+            else:
                 continue
-            reason = result.partition("Command rejected by policy:")[2].strip().splitlines()[0]
-            # Bound and redact the whole detail: the reason is raw
-            # text from the result and can quote the denied command,
-            # so a secret in it would leak through the header if only
-            # the excerpt were redacted.
-            return name, bound_excerpt(_denial_detail(args, reason, result))
+            seen.add(call_id)
+            yield args, reason, result
+
+
+def _redact_shell_audit(text: str) -> str:
+    # Strip URL user info before generic token redaction can split it.
+    return redact_secrets(re.sub(r"(://)[^\s/'\"<>]+@", r"\1<redacted>@", text))
+
+
+def _record_shell_outcomes(response, config, issue_number):
+    ledger = review_ledger(config.ledger_path)
+    for args, reason, _ in _shell_outcomes(response):
+        command = _shell_command(args)
+        if command is None:
+            continue
+        fields = {} if reason is None else {"reason": _redact_shell_audit(reason)}
+        ledger.record("shell_command", issue_number=issue_number, command=_redact_shell_audit(command),
+                      decision="allow" if reason is None else "deny", **fields)
+
+
+def _tool_blocked(response: Any) -> tuple[str, str] | None:
+    """The first shell denial remains the builder's routing failure."""
+    for args, reason, result in _shell_outcomes(response):
+        if reason is not None:
+            return "run_shell", bound_excerpt(_redact_shell_audit(_denial_detail(args, reason, result)))
     return None
 
 
@@ -968,6 +977,8 @@ async def _run_builder_once(
             detail = f"Model call failed ({code}): {exc}"
             return (_synthetic_builder_response(detail), "model_error", detail,
                     FailureSignature("builder", "model", code))
+        else:
+            _record_shell_outcomes(response, config, review.issue_number)
         finally:
             if (worker := _ACTIVE.get()) is not None:
                 worker.check()
@@ -1283,6 +1294,7 @@ async def _repair_pr(config, builder, session, review, outputs, findings,
         response = await builder.run(messages=messages, session=session)
     finally:
         tools._pytest_failures.reset(token)
+    _record_shell_outcomes(response, config, review.issue_number)
     await _capture_builder_head()
     outputs.append(response)
     _check_delivery_limits(config)
