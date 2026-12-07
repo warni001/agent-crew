@@ -27,7 +27,7 @@ Feature: Named routing transitions, audited retries, and loop detection
       | no PR            | no open task PR                  |
       | no action        | Builder made no tool calls       |
       | verification     | Could not verify the builder PR  |
-      | blocked tool     | denied command: node --version   |
+      | blocked tool     | denied command: env   |
 
   Scenario: A failed delivery is not retried blindly
     Given a missing PR and no audit available
@@ -78,8 +78,7 @@ Feature: Named routing transitions, audited retries, and loop detection
     Then the run stalls as "planner_question" with "Which approach?"
     And the stall contains the options and recommendation before any build
 
-  Scenario: The denylist wins over a planner grant
-    Given the planner requests the denied grant "env"
+  Scenario: Stale shell declarations do not block a verified plan
+    Given a verified plan followed by a stale shell declaration
     When the router processes the task
-    Then the run stalls as "grant_denied" with "env"
-    And no builder or reviewer output is recorded
+    Then the trace shows plan verification, PR verification, and approval in order

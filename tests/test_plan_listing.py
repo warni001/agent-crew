@@ -288,22 +288,16 @@ def test_gate_rejections_carry_codes_and_targets():
     assert problem.code == "plan_incomplete" and problem.target == "crew/roles.py"
 
 
-def test_grants_rejection_carries_plan_incomplete_and_grants_target():
-    """A malformed Grants or GrantReasons line is plan_incomplete
-    with the target "Grants" — the plan part at fault — so the
-    router can sign it and the planner re-plans."""
-    orch_mod = require_crew("orchestration")
+@pytest.mark.parametrize("legacy", ['Grants: ["env"]', 'Grants: not-json', 'GrantReasons: not-json'])
+def test_legacy_declarations_after_behavior_are_inert(legacy):
+    check = require_crew("orchestration")._plan_read_problem
+    response = _plan_response(reads=("crew/roles.py",), files=["crew/roles.py"])
+    response.messages[-1].contents[0].text += f"\n{legacy}"
+    assert check(response) is None
 
-    def text_plan(text):
-        return AgentResponse(messages=[Message(role="assistant", contents=[
-            Content.from_text(text),
-        ])], response_id="resp-plan")
 
-    problem = orch_mod._plan_read_problem(
-        text_plan("Files: []\nGrants: not-json\n"), no_edit_ship=True)
-    assert problem is not None
-    assert problem.code == "plan_incomplete" and problem.target == "Grants"
-    problem = orch_mod._plan_read_problem(
-        text_plan("Files: []\nGrantReasons: not-json\n"), no_edit_ship=True)
-    assert problem is not None
-    assert problem.code == "plan_incomplete" and problem.target == "Grants"
+def test_trailing_metadata_does_not_hide_malformed_gherkin():
+    check = require_crew("orchestration")._plan_read_problem
+    response = _plan_response(reads=("crew/roles.py",), files=["crew/roles.py"])
+    response.messages[-1].contents[0].text += '\nThen: malformed step\nGrants: []'
+    assert "invalid Gherkin" in check(response)

@@ -1,7 +1,6 @@
 """Offline tests for the shared code registry (part 2).
 
-One registry holds the failure reason codes and the grant reason
-codes, with one validation path. A code is never invented at
+One registry holds the failure reason codes, with one validation path. A code is never invented at
 runtime: model outputs are validated against the set by
 deterministic code, a value outside the set is rejected, and a
 failure no code covers is `unclassified` — which never matches
@@ -31,16 +30,11 @@ def test_registry_has_one_canonical_label_per_meaning():
     for name, entry in codes.REGISTRY.items():
         assert entry.name == name
         assert entry.definition.strip(), f"{name} has no definition"
-        assert entry.kind in ("failure", "grant_reason")
         assert entry.gate, f"{name} has no gate"
-        if entry.kind == "grant_reason":
-            assert entry.tool, f"{name} has no tool"
 
 
 def test_one_validation_path():
-    """validate is the single path: classify, the grant checks and
-    the loop matcher all go through it, so the two namespaces
-    cannot drift into different conventions."""
+    """Only defined failure codes validate."""
     assert validate("tests_failed") is not None
     assert validate("tests_failed").name == "tests_failed"
     # A value outside the set is rejected — it does not enter the
@@ -52,27 +46,13 @@ def test_one_validation_path():
     assert validate(None) is None
 
 
-def test_grant_reason_validation_is_per_tool():
-    """A grant reason code is only valid for its own tool: the same
-    string for the wrong tool is rejected, not silently accepted."""
-    assert validate("install_dependency", tool="pip_install") is not None
-    assert validate("install_dependency", tool="curl_get") is None
-    assert validate("fetch_public_data", tool="curl_get") is not None
-    assert validate("fetch_public_data", tool="pip_install") is None
-    assert validate("install_direct_url", tool="pip_install_direct_url") is not None
-    assert validate("fetch_api", tool="curl_get") is not None
-    # A capability with no defined reason codes has no valid reason.
-    assert validate("install_dependency", tool="npm_install") is None
-
-
 def test_classify_is_total():
     """Reason-code assignment is total: classify returns a defined
     code or `unclassified` for every input — never nothing, never
     an invented string."""
     assert classify("tests_failed") == "tests_failed"
-    assert classify("install_dependency", tool="pip_install") == "install_dependency"
     assert classify("no such code") == UNCLASSIFIED
-    assert classify("install_dependency", tool="curl_get") == UNCLASSIFIED
+    assert classify("install_dependency") == UNCLASSIFIED
     assert classify(None) == UNCLASSIFIED
     assert classify("") == UNCLASSIFIED
 
@@ -105,18 +85,13 @@ def test_signature_matching_is_structured():
 
 def test_seed_code_sets_are_present():
     """The seed sets from the draft are the starting point: the plan
-    gate, PR verification, builder, reviewer, and grant reasons."""
+    gate, PR verification, builder, and reviewer."""
     for name in ("plan_no_files", "plan_off_scope", "plan_incomplete",
                  "no_pr", "pr_no_changes", "pr_ci_failed", "pr_conflicts",
                  "tests_failed", "tool_denied", "tool_missing",
                  "rate_limited", "model_error",
                  "review_findings_unresolved", "review_plan_fault"):
         assert validate(name) is not None, name
-    for name, tool in (("install_dependency", "pip_install"),
-                       ("install_direct_url", "pip_install_direct_url"),
-                       ("fetch_public_data", "curl_get"),
-                       ("fetch_api", "curl_get")):
-        assert validate(name, tool=tool) is not None, name
 
 
 def test_classify_pr_failure():

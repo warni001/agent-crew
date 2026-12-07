@@ -105,7 +105,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
         worker.request.upload_blob.side_effect = OSError('fake transport failure')
 
     @asynccontextmanager
-    async def start(config, task_branch, grants=None):
+    async def start(config, task_branch):
         assert task_branch == branch
         events.append('start')
         marker = sandbox._ACTIVE.set(worker)
@@ -254,7 +254,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
     seen = []
 
     @asynccontextmanager
-    async def start(config, task_branch, grants=None):
+    async def start(config, task_branch):
         assert task_branch == branch
         marker = sandbox._ACTIVE.set(worker)
         try:

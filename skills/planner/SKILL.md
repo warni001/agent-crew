@@ -39,9 +39,8 @@ one scenario must show what must not happen. The gate detects negative
 cases by whole words in step text (`not`, `never`, `no`, `without`,
 `fails`, `rejects`, `refuses`, `cannot`), ignoring case. Each other
 scenario needs a digit, double quote, or backtick in its `Then` text
-for a concrete outcome. Put explanatory prose outside the section.
-Do not include fences, bullets, a `Feature:` header, or a separate
-`Negative:` heading in the plan. `Grants:` starts the next section.
+for a concrete outcome. Start `Behavior:` with a `Feature:` line. Do not include fences, bullets,
+or a separate `Negative:` heading. Put explanatory prose before `Behavior:`.
 
 ```gherkin
 Behavior:
@@ -57,33 +56,8 @@ Behavior:
     Then the reviewer does not record a review
 ```
 
-Declare per-task tool grants on a `Grants:` line (a JSON array of
-capability names), for example `Grants: ["pip_install", "curl_get"]`.
-A grant extends the builder's shell allowlist for this task only; it
-never replaces the default allowlist, and it never widens the
-denylist. Available capabilities: pip_install (install a package
-from PyPI), pip_install_direct_url (install a package from a direct
-URL outside PyPI), curl_get (read-only fetch of a public https URL),
-npm_install, node. A grant for a denylisted tool — env/printenv, git
-apply, credential access, a custom package index — is refused and
-the run stalls instead of running it, so never grant one. If the
-builder is blocked on a tool it does not have, add the grant here
-when you re-plan; if the tool is denylisted, change the approach
-instead.
-
-Give every grant a reason on a `GrantReasons:` line (a JSON object
-mapping capability to a reason code), for example
-`GrantReasons: {"pip_install": "install_dependency", "curl_get": "fetch_public_data"}`.
-The reason codes are defined per tool: pip_install takes
-install_dependency (a named PyPI package) or install_direct_url
-(a package from a URL — use this only for a URL, never for a
-package name); curl_get takes fetch_public_data (a static public
-data file) or fetch_api (a live public API call). A grant with no
-recognized reason is recorded as unclassified with your prose
-attached, so write the reason in words next to the grant as well
-— the prose is what a human reads when deciding whether the
-grant should become a standing need. Never invent a reason code:
-only the defined codes count; anything else is unclassified.
+If a tool is unavailable or a shell command is blocked, re-plan using
+the builder's existing tools and shell policy.
 
 When the router re-plans after a builder failure, your next input
 carries an audit message: a verdict on the failing test (whether

@@ -81,9 +81,8 @@ its own PR, and the Merger never merges without sign-off.
 - The planner posts each verified plan as a comment on the task
   issue — the first plan, then each amended plan labeled with what
   prompted it (audit, loop diagnosis, plan gate rejection, reviewer
-  plan fault, repair failure, PR check failure, grant-denied
-  diagnosis), with the builder attempt it belongs to. When the
-  auditor produces a prescription, it is posted as a comment too,
+  plan fault, repair failure, PR check failure), with the builder attempt it
+  belongs to. When the auditor produces a prescription, it is posted as a comment too,
   labeled with the failure it audited, before the amended plan
   comment, so the issue reads prescription, then amended plan. A
   comment never admits the issue: comments fire `issue_comment`,
@@ -189,15 +188,6 @@ Then run the normal `infra/deploy.sh`: the new image wires
 `CREW_LEDGER_TABLE_URL` into the app and the loop runs on the Table.
 Do not leave the new image deployed long before the table exists —
 the loop fails loudly until deploy.sh runs.
-
-Two blob grants are unused since the cutover and still live: Blob
-Data Contributor to the crew identity and Blob Data Reader to the
-deploy SP. Deleting them takes an Owner login (`az role assignment
-delete --ids <assignment-id>` for each), then remove the
-`crewLedgerAccess` and `deployLedgerReadAccess` blocks from
-`infra/main.bicep` — removing the blocks alone would orphan the
-live assignments, because incremental deploys do not delete role
-assignments.
 
 After the first push, the package must be made public so the
 Container App can pull it anonymously (public repo pulls
@@ -655,12 +645,8 @@ through an audit and a re-plan is not a retry — it is a repeat, and
 the router does not do it. The builder is invoked at most 3 times per
 task (first attempt plus up to 2 retries, each preceded by an audit
 and a planner re-plan). A builder blocked on a tool it does not have
-also routes to the planner, which may add the grant for that tool to
-the plan. The plan declares per-task tool grants on a `Grants:` line,
-with a reason for each grant on a `GrantReasons:` line; the denylist
-floor (env/printenv, git apply, credential access, custom package
-indexes) wins over any grant, and a grant for a denylisted tool stalls
-the run as `grant_denied` instead of running it.
+also routes to the planner to choose an approach using the existing
+tools and shell policy.
 Before auditing, re-planning, or stalling on a routed builder or repair
 failure, the controller alone checkpoints eligible work as WIP and pushes
 it without force to the same branch, even if tests are red. The teardown
@@ -714,17 +700,13 @@ and a new review. The reviewer does not update the task issue directly.
   stall issue is filed only when the per-task spend ($3.00) or time
   (59 min) cap is exhausted, the planner escalates a question
   needing a human decision, the router detects a loop, the builder
-  exhausts its 3 invocations (`builder_failed`), or a grant names a
-  denylisted tool (`grant_denied`). The plan gate requires a `Behavior:`
-  section in [Gherkin format](#plan-behavior-format) — the behavior
-  specification the tests are derived from — and a `Grants:` line
-  declaring per-task tool grants, with a `GrantReasons:` line giving
-  a reason code for each grant.
+  or exhausts its 3 invocations (`builder_failed`). The plan gate requires a
+  `Behavior:` section in [Gherkin format](#plan-behavior-format) — the behavior
+  specification the tests are derived from.
 - Failure codes and loop detection (part 2): every failure the
   router sees carries a structured signature — (gate, target,
   reason code) — from one shared registry in `crew/codes.py`
-  (failure codes and grant reason codes, one validation path, one
-  canonical label per meaning). A failure no code covers is
+  (one validation path and one canonical label per meaning). A failure no code covers is
   `unclassified`, and `unclassified` never matches anything, so it
   cannot false-positive a loop. The router tracks its transition
   history; when the same (transition, failure) pair fires a second
@@ -745,10 +727,6 @@ and a new review. The reviewer does not update the task issue directly.
   description in the plan, the issue goal, and the failure evidence,
   and returns a verdict plus a prescription as a message to the
   planner — always to the planner, never directly to the builder.
-  Grants are recorded in the run record (tool, reason, run) so
-  repetition is visible; a grant the planner has to make run after
-  run is a promotion candidate, but promotion is a human decision
-  via a separate PR — the base allowlist is never widened here.
 - Builder action gate (Nov 27, #75): after the builder's turn,
   `run_task` counts the function calls in its response. Zero means
   it did not act, so the run routes to the planner for a re-plan
@@ -775,11 +753,9 @@ ignoring case. Every other scenario needs a digit, double quote, or
 backtick in a `Then` step to name a concrete outcome. These checks are
 heuristics, not verification of the behavior.
 
-In a plan, emit the example's contents without the Markdown fence. Do not
-add bullets, a `Feature:` header, or a separate `Negative:` heading. Put
-explanatory prose outside `Behavior:`; the section ends at the next
-`Files:`, `Grants:`, `GrantReasons:`, `Question:`, `Options:`, or
-`Recommendation:` line, or at the end of the plan.
+In a plan, emit the example's contents without the Markdown fence. Start
+`Behavior:` with a `Feature:` line. Do not add bullets or a separate
+`Negative:` heading. Put explanatory prose before `Behavior:`.
 
 ```gherkin
 Behavior:
@@ -832,7 +808,7 @@ in the same PR.
   pipelines of allowlisted commands (`|` and `&&`) are allowed, each
   segment checked. `git apply` denied outright, as are custom package
   indexes, `env`/`printenv`, credential files and `hosts.yml` (the
-  denylist floor — no planner grant can widen it); `find -exec` /
+  denylist); `find -exec` /
   `-delete` and `sed -i` are denied too. Standalone shell operators
   are refused (quoting-aware, so a `|` inside a quoted regex is
   data), pytest runs only through `run_pytest` (offline containment).

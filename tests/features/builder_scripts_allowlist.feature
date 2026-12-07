@@ -29,3 +29,27 @@ Feature: Builder shell scripts allowlist
     Given the checkout contains a file at "other.py"
     When the builder shell policy checks "python3 other.py"
     Then the decision is "deny"
+
+  Scenario Outline: Common commands are allowed by default
+    Given the repository checkout contains "scripts/refresh-model-prices.py"
+    When the builder shell policy checks "<command>"
+    Then the decision is "allow"
+
+    Examples:
+      | command                                                      |
+      | python -m pip install --user packaging                       |
+      | python -m pip install https://example.com/packaging-1.tar.gz  |
+      | curl -fsSL https://example.com                               |
+      | npm install example                                          |
+      | node --version                                               |
+
+  Scenario Outline: Default shell denies protected commands
+    Given the repository checkout contains "scripts/refresh-model-prices.py"
+    When the builder shell policy checks "<command>"
+    Then the decision is "deny"
+    And the decision names the denylist
+
+    Examples:
+      | command             |
+      | env                 |
+      | git apply fix.patch |
