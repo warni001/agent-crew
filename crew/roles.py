@@ -220,7 +220,8 @@ async def diagnose_stall(config: CrewConfig, reason: str, evidence: str, *, task
 
 
 async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
-                                failing_test: str, evidence: str) -> dict | None:
+                                failing_test: str, evidence: str,
+                                test_source: str = "", feature_content: str = "") -> dict | None:
     """One counted, tool-free audit turn (thin routing, part 2): a
     BDD check, not a TDD one. Judges the failing test against the
     behavior description in the plan — the behavior is the
@@ -236,19 +237,30 @@ async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
     diagnose_stall: a tool-free diagnostic turn, no new agent; the
     model is the auditor's (config.auditor_model, which follows the
     reviewer unless CREW_MODEL_AUDITOR is set), at the auditor's
-    reasoning effort."""
+    reasoning effort. `test_source` is the failing test's source
+    (bounded) so the auditor can judge what the test asserts and
+    whether its setup contaminates the measurement, instead of
+    guessing from a node name; `feature_content` is the Gherkin
+    spec the test is judged against. Either is omitted from the
+    payload when empty, so a run with no test source or no .feature
+    file sends exactly the payload it sent before."""
     async with asyncio.timeout(remaining_task_seconds()):
         agent = Agent(
             make_chat_client(config, config.auditor_model, role="failure_audit"), name="failure_audit",
             default_options=_reasoning_options(config.auditor_model, config.auditor_effort),
             instructions=_role_instructions("auditor"),
         )
-        payload = json.dumps({
+        payload_dict = {
             "task": task,
             "behavior": behavior,
             "failing_test": failing_test,
             "evidence": evidence,
-        })
+        }
+        if test_source:
+            payload_dict["test_source"] = test_source
+        if feature_content:
+            payload_dict["feature_content"] = feature_content
+        payload = json.dumps(payload_dict)
         reply = await agent.run(payload, session=agent.create_session())
         remaining_task_seconds()
         check_task_cost()

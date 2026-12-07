@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 from conftest import null_audit
@@ -11,6 +12,55 @@ from crew.ledger import Ledger
 from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
 
 
+def test_audit_evidence_files_reads_test_source_and_features(monkeypatch, tmp_path):
+    test_file = tmp_path / "tests" / "test_x.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    features_dir = tmp_path / "tests" / "features"
+    features_dir.mkdir(parents=True)
+    (features_dir / "plan_gate.feature").write_text(
+        "Feature: Plan gate\n  Scenario: A\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(tools, "_inside_repo", lambda p: tmp_path / p)
+    monkeypatch.setattr(tools, "_repo_root", lambda: tmp_path)
+    test_source, feature_content = flow._audit_evidence_files(
+        {"tests/test_x.py::test_x"}
+    )
+    assert test_source == "def test_x():\n    assert True\n"
+    assert "# plan_gate.feature\n" in feature_content
+    assert "Feature: Plan gate" in feature_content
+
+
+def test_audit_evidence_files_empty_when_nothing_readable(monkeypatch, tmp_path):
+    monkeypatch.setattr(tools, "_inside_repo", lambda p: tmp_path / p)
+    monkeypatch.setattr(tools, "_repo_root", lambda: tmp_path)
+    test_source, feature_content = flow._audit_evidence_files(
+        {"tests/test_missing.py::test_y"}
+    )
+    assert test_source == ""
+    assert feature_content == ""
+
+
+def test_audit_evidence_files_bounds_test_source(monkeypatch, tmp_path):
+    test_file = tmp_path / "tests" / "test_big.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("x" * 25_000, encoding="utf-8")
+    monkeypatch.setattr(tools, "_inside_repo", lambda p: tmp_path / p)
+    monkeypatch.setattr(tools, "_repo_root", lambda: tmp_path)
+    test_source, _ = flow._audit_evidence_files({"tests/test_big.py::test_big"})
+    assert len(test_source) <= 20_000 + len("\n... (truncated to 20000 characters)")
+    assert test_source.endswith("... (truncated to 20000 characters)")
+
+
+def test_audit_evidence_files_marks_feature_truncation(monkeypatch, tmp_path):
+    features_dir = tmp_path / "tests" / "features"
+    features_dir.mkdir(parents=True)
+    (features_dir / "big.feature").write_text("Feature: Big\n" + "x" * 25_000, encoding="utf-8")
+    monkeypatch.setattr(tools, "_inside_repo", lambda p: tmp_path / p)
+    monkeypatch.setattr(tools, "_repo_root", lambda: tmp_path)
+    _, feature_content = flow._audit_evidence_files(set())
+    assert feature_content.startswith("# big.feature\n")
+    assert feature_content.endswith("... (truncated to 20000 characters)")
 def _plan(text="Do the task.", grants=None, question=None):
     plan = f'Files: ["crew/tools.py"]\n{text}'
     if grants is not None:
