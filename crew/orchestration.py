@@ -721,6 +721,65 @@ def _format_audit_message(result: dict) -> str:
     )
 
 
+_AUDIT_EVIDENCE_BOUND = 20_000
+
+
+def _audit_evidence_files(pytest_failures: set[str]) -> tuple[str, str]:
+    """The evidence the audit turn judges from, beyond the node
+    name and the failure detail: the failing test's source and the
+    Gherkin spec on the task branch. The failing test is a pytest
+    node ID (`tests/test_x.py::test_y`); the file is the part
+    before the first `::`, read from the local checkout and
+    bounded to 20KB — the same read bound as the other audit
+    inputs. The .feature files are every `tests/features/*.feature`
+    on the task branch, joined with a filename header and bounded
+    to 20KB total. Either value is "" when it cannot be read, and
+    the audit payload omits an empty value, so a run with no
+    readable test source or no .feature file sends exactly the
+    payload it sent before."""
+    test_source = ""
+    if pytest_failures:
+        node = sorted(pytest_failures)[0]
+        test_path = node.split("::", 1)[0]
+        try:
+            target = tools._inside_repo(test_path)
+            text = target.read_text(encoding="utf-8")
+        except (ValueError, OSError, RuntimeError):
+            text = ""
+        if text:
+            test_source = text[:_AUDIT_EVIDENCE_BOUND]
+            if len(text) > _AUDIT_EVIDENCE_BOUND:
+                test_source += "\n... (truncated to 20000 characters)"
+    feature_content = ""
+    try:
+        features_dir = tools._repo_root() / "tests" / "features"
+        feature_files = sorted(features_dir.glob("*.feature")) if features_dir.is_dir() else []
+    except (ValueError, OSError, RuntimeError):
+        feature_files = []
+    parts: list[str] = []
+    used = 0
+    truncated = False
+    for feature_file in feature_files:
+        try:
+            text = feature_file.read_text(encoding="utf-8")
+        except (ValueError, OSError, RuntimeError):
+            continue
+        chunk = f"# {feature_file.name}\n{text}"
+        if used + len(chunk) > _AUDIT_EVIDENCE_BOUND:
+            chunk = chunk[: max(0, _AUDIT_EVIDENCE_BOUND - used)]
+            if chunk:
+                parts.append(chunk)
+            truncated = True
+            break
+        parts.append(chunk)
+        used += len(chunk)
+    if parts:
+        feature_content = "\n".join(parts)
+        if truncated:
+            feature_content += "\n... (truncated to 20000 characters)"
+    return test_source, feature_content
+
+
 def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_text: str) -> str:
     """The comment body for a planner plan (issue #295): which plan
     it is, what prompted it, and the builder attempt it belongs to.
@@ -1624,11 +1683,14 @@ async def _run_task(
                 return
         if audit is None:
             raise builder_stall(outcome, detail)
+        test_source, feature_content = _audit_evidence_files(pytest_failures)
         audit_result = await audit(
             config, task=task,
             behavior=_behavior_section(plan_text or ""),
             failing_test=sorted(pytest_failures)[0] if pytest_failures else "",
             evidence=detail,
+            test_source=test_source,
+            feature_content=feature_content,
         )
         audit_message = _format_audit_message(audit_result) if audit_result else None
         if audit_message is not None:

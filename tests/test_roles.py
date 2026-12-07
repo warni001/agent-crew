@@ -193,3 +193,56 @@ def test_audit_uses_auditor_model_and_effort(roles_mod, clean_env, monkeypatch, 
     assert factory.call_args.kwargs["default_options"] == {
         "reasoning": {"effort": "max"}
     }
+
+
+def test_audit_payload_carries_test_source_and_feature_content(roles_mod, clean_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "absent-image")
+    config = roles_mod.CrewConfig()
+    verdict = {
+        "verdict": {"test_follows_goal": True, "behavior_concrete": True, "summary": "ok"},
+        "prescription": {"change": "fix the code", "owner": "builder"},
+    }
+    agent = mock.Mock(run=mock.AsyncMock(return_value=json.dumps(verdict)))
+    factory = mock.Mock(return_value=agent)
+    monkeypatch.setattr(roles_mod, "Agent", factory)
+    monkeypatch.setattr(roles_mod, "make_chat_client", mock.Mock())
+    asyncio.run(
+        roles_mod.audit_builder_failure(
+            config, task="T", behavior="B", failing_test="F", evidence="E",
+            test_source="def test_x():\n    assert True\n",
+            feature_content="Feature: X\n  Scenario: Y\n",
+        )
+    )
+    payload = json.loads(agent.run.await_args.args[0])
+    assert payload["test_source"] == "def test_x():\n    assert True\n"
+    assert payload["feature_content"] == "Feature: X\n  Scenario: Y\n"
+
+
+def test_audit_payload_omits_empty_evidence_fields(roles_mod, clean_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(roles_mod, "_IMAGE_ASSETS", tmp_path / "absent-image")
+    config = roles_mod.CrewConfig()
+    verdict = {
+        "verdict": {"test_follows_goal": True, "behavior_concrete": True, "summary": "ok"},
+        "prescription": {"change": "fix the code", "owner": "builder"},
+    }
+    agent = mock.Mock(run=mock.AsyncMock(return_value=json.dumps(verdict)))
+    factory = mock.Mock(return_value=agent)
+    monkeypatch.setattr(roles_mod, "Agent", factory)
+    monkeypatch.setattr(roles_mod, "make_chat_client", mock.Mock())
+    asyncio.run(
+        roles_mod.audit_builder_failure(
+            config, task="T", behavior="B", failing_test="F", evidence="E"
+        )
+    )
+    payload = json.loads(agent.run.await_args.args[0])
+    assert payload == {"task": "T", "behavior": "B", "failing_test": "F", "evidence": "E"}
+
+
+def test_auditor_skill_has_dual_hypothesis_feature_and_null_rules(repo_root):
+    skill = (repo_root / "skills" / "auditor" / "SKILL.md").read_text(encoding="utf-8")
+    assert "argue both sides" in skill
+    assert "the implementation is at fault" in skill
+    assert "the test suite or Gherkin spec is at fault" in skill
+    assert "feature_content" in skill
+    assert "name\nthat scenario in `prescription.change`" in skill or "name that scenario in `prescription.change`" in skill
+    assert "return `null` rather than guessing" in skill
