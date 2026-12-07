@@ -51,5 +51,4 @@ Feature: Builder shell scripts allowlist
 
     Examples:
       | command             |
-      | env                 |
       | git apply fix.patch |

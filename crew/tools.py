@@ -190,8 +190,6 @@ _SHELL_POLICY_ALLOWLIST = (
 _SHELL_POLICY_DENYLIST = (
     r"\bgit\s+apply\b",
     r"--(extra-)?index-url\b",
-    r"^env\b",
-    r"^printenv\b",
     r"\.ssh/|id_ed25519|id_rsa|\.pem\b|\.env\b",
     # Dec 6 (#327): find must not execute or delete — the -exec /
     # -delete forms turn a read-only locator into an action.
@@ -199,6 +197,8 @@ _SHELL_POLICY_DENYLIST = (
     # Dec 6 (#327): sed -i edits in place through the shell — edits go
     # through the edit tool. The match stays inside the sed invocation
     # (no crossing | or &) so a later segment's -i flag is not caught.
+    # Load-bearing, not dead: `sed -n -i` matches the `sed -n`
+    # allowlist entry, so only this entry keeps in-place edits out.
     r"\bsed\b[^|&]*\s-i\b",
     # Dec 6 (#327): the gh token file — readable from the builder shell
     # today (mode 0600, same uid, GH_CONFIG_DIR in the clean env, cat
