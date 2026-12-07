@@ -305,10 +305,11 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
     """The four role agents, in pipeline order.
 
     The agents run on the framework default, store=True (server-side
-    Responses chaining), except the reviewer: when a reasoning effort
-    is configured it rides as a ``reasoning`` default option (see
-    _reasoning_options). That is safe here because the sequential
-    orchestrator gives each agent
+    Responses chaining); when a reasoning effort is configured for a
+    role it rides as a ``reasoning`` default option (see
+    _reasoning_options), and unset means the framework default, as
+    before. That is safe here because the sequential orchestrator
+    gives each agent
     its own chain and passes only the previous agent's response
     messages forward (chain_only_agent_responses=True) — a foreign
     tool transcript enters a fresh chain as a matched call+result
@@ -326,6 +327,7 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         instructions=_role_instructions("planner"),
         name="planner",
         tools=READ_TOOLS,
+        default_options=_reasoning_options(config.planner_model, config.planner_effort),
     )
     builder_client = make_chat_client(config, config.builder_model, role="builder")
     builder = Agent(
@@ -333,6 +335,7 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         instructions=_role_instructions("builder"),
         name="builder",
         tools=remote_tools(),
+        default_options=_reasoning_options(config.builder_model, config.builder_effort),
     )
     reviewer = Agent(
         make_chat_client(config, config.reviewer_model, role="reviewer"),
@@ -346,6 +349,7 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
         instructions=_role_instructions("merger"),
         name="merger",
         tools=MERGE_TOOLS,
+        default_options=_reasoning_options(config.merger_model, config.merger_effort),
     )
     return _Roles(planner=planner, builder=builder, reviewer=reviewer, merger=merger)
 

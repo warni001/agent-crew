@@ -338,6 +338,19 @@ def test_reviewer_skill_requires_gherkin_acceptance_tests(repo_root):
     assert "Wiring-level tests stay in plain pytest" in text
 
 
+def test_roles_note_names_auditor_sol_and_reviewer_luna(repo_root):
+    """The Roles-table note names GPT-6.2 Sol for the Auditor and
+    GPT-6 Luna for the Reviewer, and lists the per-role effort env
+    vars."""
+    text = _read(repo_root, "docs/crew-instructions.md")
+    assert "GPT-6 Luna for the Reviewer" in text
+    assert "GPT-6.2 Sol for the Auditor" in text
+    assert "CREW_MODEL_AUDITOR=gpt-6-2-sol" in text
+    assert "CREW_MODEL_PLANNER_EFFORT" in text
+    assert "CREW_MODEL_BUILDER_EFFORT" in text
+    assert "CREW_MODEL_MERGER_EFFORT" in text
+
+
 def test_crew_instructions_names_part2_routing(repo_root):
     """The operating instructions describe the part 2 machinery: the
     shared code registry, loop detection, the audit turn, the

@@ -18,10 +18,16 @@ and `ponytail.md` alongside this file.
 Check your deployment config for the actual models. You can override the
 defaults with `CREW_MODEL_PLANNER`, `CREW_MODEL_BUILDER`,
 `CREW_MODEL_REVIEWER`, `CREW_MODEL_AUDITOR`, and `CREW_MODEL_MERGER`.
-The current deployment selects GPT-6 Luna for both the Reviewer and the
-Auditor with `CREW_MODEL_REVIEWER=gpt-6-luna` and
-`CREW_MODEL_AUDITOR=gpt-6-luna`. If `CREW_MODEL_AUDITOR` is unset, the
-Auditor follows the Reviewer.
+The current deployment selects GPT-6 Luna for the Reviewer
+(`CREW_MODEL_REVIEWER=gpt-6-luna`) and GPT-6.2 Sol for the Auditor
+(`CREW_MODEL_AUDITOR=gpt-6-2-sol`). If `CREW_MODEL_AUDITOR` is unset,
+the Auditor follows the Reviewer. Each role also takes a reasoning
+effort from its own env var — `CREW_MODEL_PLANNER_EFFORT`,
+`CREW_MODEL_BUILDER_EFFORT`, `CREW_MODEL_REVIEWER_EFFORT`,
+`CREW_MODEL_AUDITOR_EFFORT`, `CREW_MODEL_MERGER_EFFORT` — one of
+`low`, `medium`, `high`, `xhigh`, `max`; unset means the framework
+default. The current deployment runs the Reviewer and the Auditor at
+`max`.
 
 There is no human review. Roles do not blur: the Builder never approves
 its own PR, and the Merger never merges without sign-off.
