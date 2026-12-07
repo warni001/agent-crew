@@ -1,0 +1,46 @@
+"""Unit tests for the plan-gate executability classifier (#369).
+
+The gate is whitelist-only: allowed means on the allowlist, and the
+denylist is not consulted — so `git apply` passes here (it matches
+`^git `) and is caught at runtime by the denylist backstop.
+"""
+import pytest
+
+from crew.orchestration import _plan_executability_problem
+
+
+@pytest.mark.parametrize("span,flagged", [
+    # Single tokens: only a tool the builder lacks is flagged.
+    ("env", False),
+    ("crew/orchestration.py", False),
+    ("None", False),
+    ("check_review_sign_off", True),
+    ("read_pr", True),
+    ("write_file", True),
+    ("git_diff", False),
+    # Multi-word prose is not a command.
+    ('Grants: ["env"]', False),
+    ("the denial is routed", False),
+    ("no grant references", False),
+    # Allowlisted commands pass; the denylist is not consulted.
+    ("git apply", False),
+    ("git diff", False),
+    ("python -m pip install requests", False),
+    ("git diff | head -20", False),
+    ("curl https://example.com", False),
+    ("find . -name '*.py'", False),
+    # Not in the allowlist: rejected.
+    ("rm -rf /tmp/x", True),
+    ("pytest tests/test_routing.py", True),
+    ("pip install requests", True),
+    ("curl -X POST https://example.com", True),
+    ("git diff | rm -rf /tmp", True),
+])
+def test_executability_classifier(span, flagged):
+    problem = _plan_executability_problem(f"When the builder runs `{span}`")
+    if flagged:
+        assert problem is not None
+        assert problem.code == "plan_unexecutable"
+        assert problem.target == span
+    else:
+        assert problem is None
