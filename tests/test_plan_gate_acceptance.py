@@ -14,6 +14,11 @@ def file_plan(defect=None):
     negative = "Then the reviewer does not record a review"
     if defect == "no behavior section":
         behavior = ""
+    elif defect == "no Feature line":
+        behavior = "\n".join(
+            line for line in behavior.splitlines()
+            if not line.strip().startswith("Feature:")
+        )
     elif defect == "one scenario":
         behavior = behavior.split("\n\n")[0]
     elif defect == "one scenario and one outline":

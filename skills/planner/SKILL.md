@@ -45,6 +45,7 @@ Do not include fences, bullets, a `Feature:` header, or a separate
 
 ```gherkin
 Behavior:
+  Feature: Deliver a change
   Scenario: Deliver a change
     Given the repo at main
     When the crew runs the task

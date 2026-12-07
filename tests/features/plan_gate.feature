@@ -13,6 +13,7 @@ Feature: The plan gate checks parsed Gherkin scenarios
     Examples:
       | defect                       | diagnostic                        |
       | no behavior section          | missing Gherkin                   |
+      | no Feature line              | missing Feature line              |
       | one scenario                 | section has 1 Scenario block     |
       | one scenario and one outline | section has 1 Scenario block     |
       | malformed Gherkin            | invalid Gherkin                   |

@@ -326,6 +326,18 @@ def test_reviewer_skill_reads_issue_and_plan(repo_root):
     assert "issue's acceptance criteria and the plan's Behavior section" in text
 
 
+def test_reviewer_skill_requires_gherkin_acceptance_tests(repo_root):
+    """The reviewer skill requires Gherkin acceptance tests when the
+    issue's acceptance criteria are in Gherkin — a PR whose issue
+    acceptance is Gherkin cannot land with only plain-pytest
+    acceptance tests. Wiring-level tests stay in plain pytest."""
+    text = _read(repo_root, "skills/reviewer/SKILL.md")
+    assert "acceptance tests must be Gherkin too" in text
+    assert ".feature" in text
+    assert "cannot land with only plain-pytest acceptance tests" in text
+    assert "Wiring-level tests stay in plain pytest" in text
+
+
 def test_crew_instructions_names_part2_routing(repo_root):
     """The operating instructions describe the part 2 machinery: the
     shared code registry, loop detection, the audit turn, the

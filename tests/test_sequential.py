@@ -59,6 +59,7 @@ class FakeAgent:
 
 _BEHAVIOR = """
 Behavior:
+  Feature: Deliver a PR
   Scenario: Deliver a PR
     Given the repo at main
     When the crew runs the task
