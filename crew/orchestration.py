@@ -395,7 +395,10 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
     exists but the builder does not have it; anything else is a path
     or identifier and ignored), and a multi-word span starting with
     a lowercase command word is a shell command, checked segment by
-    segment against the allowlist only. A span shaped like a call
+    segment against the allowlist only. A span containing a newline
+    or carriage return is a command, not a single token: the runtime
+    refuses both, so the span reaches the shell check instead of
+    being skipped as an identifier. A span shaped like a call
     (`name(...)`) is a signature, not a command, and is skipped; a
     span exactly matching a known shell-log counting key is a
     mention, not a command, and is skipped too. A span may run over
@@ -409,7 +412,7 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
         span = span.strip()
         if not span:
             continue
-        if " " not in span and "\t" not in span:
+        if " " not in span and "\t" not in span and "\n" not in span and "\r" not in span:
             if span in all_tools and span not in builder_tools:
                 return PlanProblem(
                     f"Plan calls for tool {span!r}, which the builder does not have.",

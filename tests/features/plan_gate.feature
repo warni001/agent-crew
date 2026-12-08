@@ -88,3 +88,8 @@ Feature: The plan gate checks parsed Gherkin scenarios
     Given a plan calling across two lines for git status and env
     When the plan gate checks the plan
     Then the gate rejects the plan as "plan_unexecutable" for a command spanning two lines
+
+  Scenario: A multiline command with no spaces is rejected
+    Given a plan calling across two lines for env and pwd
+    When the plan gate checks the plan
+    Then the gate rejects the plan as "plan_unexecutable" for a multiline command with no spaces
