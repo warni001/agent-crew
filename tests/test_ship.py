@@ -430,6 +430,10 @@ def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, in
     requeue.assert_not_called()
     events = [row for row in ledger.entries() if row["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {row["event"] for row in events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [row["event"] for row in events
+                if row["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
     stalled_event = next(row for row in events if row["event"] == "task_stalled")
     assert stalled_event["reason"] == "review"
     summary = report.call_args.args[2]
