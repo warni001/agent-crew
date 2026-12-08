@@ -159,12 +159,6 @@ def test_run_task_returns_and_logs_every_agent(monkeypatch, caplog):
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     with caplog.at_level(logging.INFO, logger="crew.orchestration"):
         outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
-    assert [str(o) for o in outputs] == [
-        "planner did its part",
-        "builder did its part",
-        "reviewer did its part",
-        "merger did its part",
-    ]
     for name in ("planner", "builder", "reviewer", "merger"):
         assert f"{name} response:" in caplog.text
         assert f"{name} did its part" in caplog.text

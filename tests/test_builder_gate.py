@@ -149,6 +149,7 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
     the earlier failure (the targeted-pass trap)."""
     orch, roles, config = _roles([], monkeypatch)
     tools = orch.tools
+    merger_reply = roles["merger"].replies[0]
     first = "tests/test_example.py::test_result[with spaces]"
     second = "tests/test_example.py::test_setup"
     output = (
@@ -223,7 +224,10 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
     ] if outcome != "recovered" else [_pair_response(), _pair_response("revised plan")]
     attempt = orch.run_task(roles, "[prepare] do the thing", config, audit=null_audit)
     if outcome == "recovered":
-        assert str(asyncio.run(attempt)[-1]) == "done"
+        outputs = asyncio.run(attempt)
+        # The recovery attempt completed: it ran through to the merger,
+        # whose response is the run's last output.
+        assert outputs[-1] is merger_reply
         verify.assert_called_once()
         # The recovery consulted the reviewer exactly once: a review is
         # required for the recovery, and no second review round ran.

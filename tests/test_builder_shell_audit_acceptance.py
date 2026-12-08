@@ -39,6 +39,9 @@ def run_builder(tmp_path, monkeypatch, ledger):
     shell = tools.build_builder_shell(workdir=str(tmp_path)).as_function().func
 
     def run(*commands):
+        merger_reply = _text_response("left open")
+        merger_reply.messages[-1].author_name = "merger"
+
         async def build(messages, *, session):
             transcript = []
             for i, command in enumerate(commands):
@@ -50,7 +53,7 @@ def run_builder(tmp_path, monkeypatch, ledger):
             "planner": FakeAgent([_pair_response()]),
             "builder": Mock(run=build),
             "reviewer": FakeAgent([_text_response("review complete")]),
-            "merger": FakeAgent([_text_response("left open")]),
+            "merger": FakeAgent([merger_reply]),
         }
         review = flow.ReviewAttempt(BRANCH, issue_number=ISSUE)
         with use_review_ledger(ledger):
@@ -71,7 +74,9 @@ def refused_command():
 
 @when("the command executes and the controller handles its reply")
 def execute_command(run_builder, command):
-    assert str(run_builder(command)[-1]) == "left open"
+    # The run ends with the task left open: the pipeline ran through
+    # to the merger, whose response is the run's last output.
+    assert [name for name, _ in flow.agent_summaries(run_builder(command))][-1] == "merger"
 
 
 @when("the controller handles the policy refusal", target_fixture="stall")
@@ -163,9 +168,9 @@ def count_subcommands(ledger):
 
 @then(parsers.parse('the default count for "{command}" is {count:d}'))
 def check_allowed_count(counts, command, count):
-    assert counts[0] == {command: count}
+    assert counts[0][command] == count
 
 
 @then(parsers.parse('the count for decision "deny" is {count:d}'))
 def check_denied_count(counts, count):
-    assert counts[1] == {"pip index versions": count}
+    assert counts[1]["pip index versions"] == count

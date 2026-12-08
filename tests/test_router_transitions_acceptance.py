@@ -176,6 +176,12 @@ def process(script, monkeypatch, tmp_path):
             response.messages[-1].author_name = "builder"
             return response
 
+    class Merger(FakeAgent):
+        async def run(self, messages, *, session):
+            response = await super().run(messages, session=session)
+            response.messages[-1].author_name = "merger"
+            return response
+
     def verify(repo, branch):
         if outcome == "no PR":
             raise flow.BuilderPRNotReady("no open task PR")
@@ -202,7 +208,7 @@ def process(script, monkeypatch, tmp_path):
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     roles = dict(planner=Planner(script.plans), builder=Builder(script.builds),
-                 reviewer=Mock(run=review_pr), merger=FakeAgent([_text_response("left open")], "merger"))
+                 reviewer=Mock(run=review_pr), merger=Merger([_text_response("left open")], "merger"))
     try:
         asyncio.run(flow.run_task(roles, "[prepare] Update docs", config, review=review, audit=script.audit))
     except flow.TaskStalled as exc:
@@ -214,7 +220,9 @@ def process(script, monkeypatch, tmp_path):
 def success(review, script):
     assert script.error is None
     assert review.transitions == SUCCESS
-    assert str(review.outputs[-1]) == "left open"
+    # The run ends with the task left open: the pipeline ran through
+    # to the merger, whose response is the run's last output.
+    assert [name for name, _ in flow.agent_summaries(review.outputs)][-1] == "merger"
 
 
 @then(parsers.parse('the planner receives "{diagnostic}" before an amended plan reaches the builder'))
@@ -238,7 +246,9 @@ def audit_handoff(review, script, evidence):
     assert review.transitions[1][:2] == ("builder", "planner")
     assert evidence in review.transitions[1][2]
     assert review.transitions[-2:] == SUCCESS[-2:]
-    assert str(review.outputs[-1]) == "left open"
+    # The run ends with the task left open: the pipeline ran through
+    # to the merger, whose response is the run's last output.
+    assert [name for name, _ in flow.agent_summaries(review.outputs)][-1] == "merger"
     assert [role for role, _ in flow.agent_summaries(review.outputs)][:5] == [
         "planner", "builder", "planner", "builder", "reviewer",
     ]
@@ -262,7 +272,9 @@ def attempt_bound(review, script, result, attempts):
     assert sum(name == "builder" for name, _ in flow.agent_summaries(review.outputs)) == attempts
     if result == "left open":
         assert script.error is None
-        assert str(review.outputs[-1]) == result
+        # The run ends with the task left open: the pipeline ran through
+        # to the merger, whose response is the run's last output.
+        assert [name for name, _ in flow.agent_summaries(review.outputs)][-1] == "merger"
         assert "no open task PR" in review.transitions[1][2]
         assert "No task commit" in review.transitions[3][2]
         assert review.transitions[-3:] == SUCCESS
@@ -294,7 +306,9 @@ def repair(review):
     assert [output for role, output in flow.agent_summaries(review.outputs) if role == "reviewer"] == [
         f"changes_requested at {HEAD.head}", f"approved at {REPAIRED.head}",
     ]
-    assert str(review.outputs[-1]) == "left open"
+    # The run ends with the task left open: the pipeline ran through
+    # to the merger, whose response is the run's last output.
+    assert [name for name, _ in flow.agent_summaries(review.outputs)][-1] == "merger"
 
 
 @then("the evidence includes the reviewer to builder transition and both findings")
