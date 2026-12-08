@@ -117,6 +117,10 @@ REGISTRY: dict[str, Code] = {
         "review_plan_fault", "reviewer",
         "Findings fault the plan, not the build — the plan chose the wrong files, "
         "the wrong approach, or a tool it should not have used."),
+    "review_verify_insufficient": _failure(
+        "review_verify_insufficient", "reviewer",
+        "Reviewer found the PR a verification-only handoff named insufficient — "
+        "the PR exists and is open, but it does not satisfy the issue."),
 }
 
 # Every code carries a definition. Enforced at import so a code

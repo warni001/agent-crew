@@ -304,7 +304,8 @@ any limit does not automatically delete a resource group.
   `CREW_MODEL_BUILDER`, `CREW_MODEL_REVIEWER`, or `CREW_MODEL_MERGER` variable.
   The audit turn takes `CREW_MODEL_AUDITOR` and otherwise follows the
   reviewer. GPT-6 Luna (`gpt-6-luna`) is deployed for the reviewer and
-  auditor; their reasoning effort is `CREW_MODEL_REVIEWER_EFFORT` /
+  GPT-6.2 Sol (`gpt-6-2-sol`) for the auditor; their reasoning effort is
+  `CREW_MODEL_REVIEWER_EFFORT` /
   `CREW_MODEL_AUDITOR_EFFORT` (none/low/medium/high/xhigh/max, classic
   endpoint only — the auditor's effort follows the reviewer's unless set).
   A deployment not in `crew/model_prices.json` is fetched from the
