@@ -88,7 +88,7 @@ from .config import ALLOWED_REPO, CrewConfig
 from .credit import should_stop, stop_reason
 from .ledger import review_ledger
 from .sandbox import SandboxUnavailable, _ACTIVE
-from .spend import TaskLimitExceeded, TaskTimeLimitExceeded, check_task_cost, remaining_task_seconds, spent_usd, task_limits
+from .spend import TaskLimitExceeded, TaskTimeLimitExceeded, check_task_cost, record_tool_call, remaining_task_seconds, spent_usd, task_limits
 
 # Pipeline order, used as the fallback agent name when a response
 # carries no author_name (fake agents in tests; real agents set it).
@@ -595,6 +595,41 @@ def count_tool_calls(response: Any) -> int:
     return count
 
 
+def tool_call_counts(response: Any) -> dict[str, int]:
+    """Tool invocations in one agent response, by tool name.
+
+    Same scan as count_tool_calls, grouped by the function_call
+    name; a response with no messages counts nothing. A call with
+    no name counts as "unknown tool", like first_tool_error names
+    it — the total stays honest when the framework hands over a
+    malformed call.
+    """
+    counts: dict[str, int] = {}
+    for message in getattr(response, "messages", None) or []:
+        for content in getattr(message, "contents", []) or []:
+            if getattr(content, "type", None) == "function_call":
+                name = getattr(content, "name", "") or "unknown tool"
+                counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _count_response_tool_calls(response: Any) -> None:
+    """Add one agent response's tool invocations to the attempt's counts.
+
+    Called at every agent.run site, as the response arrives — not
+    from `outputs` at settlement: the repair path replaces
+    outputs[-2:] with the repair response, so counting there would
+    miss the replaced responses' calls. The model-call half is
+    counted in the spend middleware (crew/spend.py); this is the
+    tool half. Count-only: nothing reads the counts back into a
+    gate or limit. Only model tool invocations count — controller
+    code calling tools directly (merge_pr, _pr_view, comment posts)
+    is deterministic, not model behavior, and is not counted.
+    """
+    for name, count in tool_call_counts(response).items():
+        record_tool_call(name, count)
+
+
 def builder_tool_calls(outputs: list[Any]) -> int | None:
     """Tool calls the builder made in this run — or None when that
     cannot be determined.
@@ -1015,6 +1050,7 @@ async def _run_builder_once(
                     FailureSignature("builder", "model", code))
         else:
             _record_shell_outcomes(response, config, review.issue_number)
+            _count_response_tool_calls(response)
         finally:
             if (worker := _ACTIVE.get()) is not None:
                 worker.check()
@@ -1253,7 +1289,9 @@ async def _run_reviewer(agent, previous, session, review, config, outputs):
         f"at head {target.head}.{issue_line} If the head moved, stop and report it."
     ))
     with tools.review_task_issue(review.issue_number, target):
-        return await agent.run(messages=messages, session=session)
+        response = await agent.run(messages=messages, session=session)
+    _count_response_tool_calls(response)
+    return response
 
 
 def _task_pr(repo: str, branch: str) -> int:
@@ -1331,6 +1369,7 @@ async def _repair_pr(config, builder, session, review, outputs, findings,
     finally:
         tools._pytest_failures.reset(token)
     _record_shell_outcomes(response, config, review.issue_number)
+    _count_response_tool_calls(response)
     await _capture_builder_head()
     outputs.append(response)
     _check_delivery_limits(config)
@@ -1844,6 +1883,7 @@ async def _run_task(
                 response = await agent.run(messages=messages, session=session)
             except TaskLimitExceeded as exc:
                 raise cap_stall(exc) from exc
+            _count_response_tool_calls(response)
             outputs.append(response)
             previous = response
             log.info("planner response:\n%s", str(response) or "(no text)")
@@ -2084,6 +2124,7 @@ async def _run_task(
                 response = await agent.run(messages=messages, session=session)
             except TaskLimitExceeded as exc:
                 raise cap_stall(exc) from exc
+            _count_response_tool_calls(response)
             outputs.append(response)
             log.info("merger response:\n%s", str(response) or "(no text)")
             return outputs

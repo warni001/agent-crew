@@ -68,8 +68,10 @@ from .spend import (
     TRACKER,
     TaskLimitExceeded,
     TaskTimeLimitExceeded,
+    call_counts_snapshot,
     check_task_cost,
     remaining_task_seconds,
+    reset_call_counts,
     reset_spend,
     restore_spend,
     spent_usd,
@@ -274,6 +276,24 @@ def _record_spend(ledger: Ledger) -> None:
     )
 
 
+def _record_call_counts(ledger: Ledger, issue_number: int | None) -> None:
+    """Best-effort `call_counts` event: this attempt's model calls by
+    role and tool invocations by tool name, at settlement alongside
+    the `spend` checkpoint. Count-only: nothing reads these counts
+    back into a gate or limit, so a task that makes many calls
+    behaves exactly as before.
+    """
+    snap = call_counts_snapshot()
+    _record(
+        ledger,
+        "call_counts",
+        acknowledge=True,
+        issue_number=issue_number,
+        model_calls=snap["model_calls"],
+        tool_calls=snap["tool_calls"],
+    )
+
+
 def _settle_task_issue(
     config: CrewConfig, issue_number: int | None, comment: str, *, task: str | None = None,
     stalled: bool = False, failed: bool = False,
@@ -404,10 +424,15 @@ def run_one_task(
     config: CrewConfig, ledger: Ledger, task: str, issue_number: int | None = None,
     *, workflow_text: str | None = None,
 ) -> int:
-    """Run one attempt and checkpoint cumulative spend on every exit."""
+    """Run one attempt and checkpoint cumulative spend on every exit.
+
+    The attempt's call counts land alongside the spend checkpoint.
+    """
+    reset_call_counts()
     with use_review_ledger(ledger if isinstance(ledger, TableLedger) else None):
         result = _run_one_task(config, ledger, task, issue_number, workflow_text=workflow_text)
     _record_spend(ledger)
+    _record_call_counts(ledger, issue_number)
     return result
 
 
