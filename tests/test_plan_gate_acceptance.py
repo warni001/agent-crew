@@ -71,6 +71,11 @@ def file_plan_multiline():
     return _plan_with_note("1. Check the repo with `git status\nenv` before editing.")
 
 
+@given("a plan calling across two lines for env and pwd", target_fixture="plan")
+def file_plan_multiline_no_spaces():
+    return _plan_with_note("1. Check the env with `env\npwd` before editing.")
+
+
 @given(parsers.parse('a verified file plan with disallowed command "{command}"'), target_fixture="plan")
 @given(parsers.parse("a plan calling for {command}"), target_fixture="plan")
 def file_plan_command(command):
@@ -133,6 +138,15 @@ def rejected_multiline(problem):
     assert problem is not None
     assert problem.code == "plan_unexecutable"
     assert problem.target == "git status\nenv"
+
+
+@then('the gate rejects the plan as "plan_unexecutable" for a multiline command with no spaces')
+def rejected_multiline_no_spaces(problem):
+    # A literal newline cannot appear in the quoted step text, so the
+    # target is asserted directly: the whole multiline span.
+    assert problem is not None
+    assert problem.code == "plan_unexecutable"
+    assert problem.target == "env\npwd"
 
 
 @then('the gate rejects the plan as "plan_unexecutable" for a command with a backtick inside quotes')

@@ -52,6 +52,10 @@ from crew.orchestration import _plan_executability_problem
     # reach the shell check (#393).
     ("git status\nenv", True),
     ('git log --grep="x `y` z"', True),
+    # A newline or carriage return with no spaces is still a command,
+    # not a single identifier (#400).
+    ("env\npwd", True),
+    ("env\rpwd", True),
 ])
 def test_executability_classifier(span, flagged):
     problem = _plan_executability_problem(f"When the builder runs `{span}`")
