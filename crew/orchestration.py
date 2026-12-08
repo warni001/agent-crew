@@ -293,6 +293,23 @@ _PROSE_FIRST_WORDS = (
 )
 
 
+# A bare command named as a shell-log counting key is a mention,
+# not a use: a plan quotes the key (`pip index versions`) when it
+# describes what the audit counts, and the gate stalled #371's
+# re-plans by reading one as a shell command. The set is explicit
+# and finite — exactly the keys `_shell_subcommand` (crew/ledger.py)
+# produces for pip, the subcommand surface from the Dec 6 audit —
+# not a general mention-vs-use judgment: a span is skipped only when
+# it matches a listed key exactly, so `pip index versions litellm`
+# (a real invocation with an argument) is still checked.
+_SHELL_LOG_COUNTING_KEYS = frozenset({
+    "pip index versions",
+    "pip show",
+    "pip download",
+    "pip list",
+})
+
+
 # A call-shaped span is a code reference, not a command: a plan quotes
 # helper signatures (`shell_command_counts(issue_number, *,
 # decision="allow")`), and the gate stalled #371 by reading one as a
@@ -339,7 +356,9 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
     or identifier and ignored), and a multi-word span starting with
     a lowercase command word is a shell command, checked segment by
     segment against the allowlist only. A span shaped like a call
-    (`name(...)`) is a signature, not a command, and is skipped.
+    (`name(...)`) is a signature, not a command, and is skipped; a
+    span exactly matching a known shell-log counting key is a
+    mention, not a command, and is skipped too.
     """
     builder_tools = {f.__name__ for f in tools.BUILD_FUNCTIONS}
     all_tools = {t.name for t in tools.ALL_TOOLS} | builder_tools
@@ -357,6 +376,8 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
         if not re.match(r"[a-z./]", span) or first in _PROSE_FIRST_WORDS:
             continue
         if _CALL_SHAPE.match(span):
+            continue
+        if span in _SHELL_LOG_COUNTING_KEYS:
             continue
         if not _shell_command_allowed(span):
             return PlanProblem(
