@@ -4,4 +4,5 @@ Feature: Every agent's response is returned and logged
     Given a prepare-mode task with a planner, a builder, a reviewer, and a merger
     When the task runs
     Then the outputs are the four roles' responses in pipeline order
+    And each role's response text is non-empty
     And each role's response is logged

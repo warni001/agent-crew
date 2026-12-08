@@ -56,6 +56,13 @@ def check_order(outputs):
     ]
 
 
+@then("each role's response text is non-empty")
+def check_response_text(outputs):
+    orch_mod, run_outputs = outputs
+    for name, text in orch_mod.agent_summaries(run_outputs):
+        assert text and text.strip(), f"{name} returned blank response text"
+
+
 @then("each role's response is logged")
 def check_logged(outputs, caplog):
     for name in ("planner", "builder", "reviewer", "merger"):
