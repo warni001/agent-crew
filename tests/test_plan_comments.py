@@ -12,6 +12,7 @@ task (that half is covered in tests/test_webhook.py).
 """
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -46,6 +47,12 @@ def _run(roles, task, config, review, audit=None, diagnose=None, comment=None):
                                      audit=audit, diagnose=diagnose, comment=comment))
 
 
+def _roles_with_merger(planner, builder, *, reviewer):
+    reply = _text_response("Prepare complete.")
+    reply.messages[-1].author_name = "merger"
+    return _roles(planner, builder, reviewer=reviewer, merger=FakeAgent([reply], name="merger"))
+
+
 def test_first_plan_posts_comment(monkeypatch, tmp_path):
     """A run whose planner produces a first plan posts it on the
     task issue, labeled as the first plan, before the builder runs."""
@@ -56,7 +63,7 @@ def test_first_plan_posts_comment(monkeypatch, tmp_path):
     ledger = Ledger(tmp_path / "ledger.jsonl")
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
     review = flow.ReviewAttempt(branch, 295)
-    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    roles = _roles_with_merger(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
@@ -69,7 +76,7 @@ def test_first_plan_posts_comment(monkeypatch, tmp_path):
 
     builder.run = recording_run
     outputs = _run(roles, "[prepare] Do the task", config, review, comment=record)
-    assert "left open" in str(outputs[-1])
+    assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert len(posted) == 1
     # The plan comment lands before the builder's first call.
     assert timeline[0][0] == "comment" and timeline[1] == "builder"
@@ -90,7 +97,7 @@ def test_audit_prescription_posts_before_amended_plan(monkeypatch, tmp_path):
     ledger = Ledger(tmp_path / "ledger.jsonl")
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
     review = flow.ReviewAttempt(branch, 295)
-    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    roles = _roles_with_merger(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
     monkeypatch.setattr(flow, "_verify_builder_pr",
                         Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"), target]))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
@@ -98,7 +105,7 @@ def test_audit_prescription_posts_before_amended_plan(monkeypatch, tmp_path):
     posted, record = _record_comments()
     audit = AsyncMock(side_effect=prescribing_audit(change="fix the test", owner="test"))
     outputs = _run(roles, "[prepare] Do the task", config, review, audit=audit, comment=record)
-    assert "left open" in str(outputs[-1])
+    assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert audit.await_count == 1
     assert len(posted) == 3
     # The first plan posts before the builder runs; the prescription
@@ -130,7 +137,7 @@ def test_amended_plan_after_loop_diagnosis_posts_comment(monkeypatch, tmp_path):
     ledger = Ledger(tmp_path / "ledger.jsonl")
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
     review = flow.ReviewAttempt(branch, 295)
-    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    roles = _roles_with_merger(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
     monkeypatch.setattr(flow, "_verify_builder_pr",
                         Mock(side_effect=[flow.BuilderPRNotReady("no open task PR"),
                                           flow.BuilderPRNotReady("no open task PR"),
@@ -142,7 +149,7 @@ def test_amended_plan_after_loop_diagnosis_posts_comment(monkeypatch, tmp_path):
     diagnose = AsyncMock(return_value={"title": "break the loop"})
     outputs = _run(roles, "[prepare] Do the task", config, review, audit=audit,
                    diagnose=diagnose, comment=record)
-    assert "left open" in str(outputs[-1])
+    assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert audit.await_count == 1  # the repeat failure was caught by the loop check, not audited
     assert diagnose.await_count == 1
     assert len(posted) == 4
@@ -166,13 +173,13 @@ def test_no_issue_number_posts_nothing(monkeypatch, tmp_path):
     ledger = Ledger(tmp_path / "ledger.jsonl")
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
     review = flow.ReviewAttempt(branch)  # issue_number is None
-    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    roles = _roles_with_merger(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
     posted, record = _record_comments()
     outputs = _run(roles, "[prepare] Do the task", config, review, comment=record)
-    assert "left open" in str(outputs[-1])
+    assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert posted == []
 
 
@@ -187,18 +194,24 @@ def test_failed_comment_does_not_fail_run(monkeypatch, tmp_path, caplog):
     ledger = Ledger(tmp_path / "ledger.jsonl")
     config = CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
     review = flow.ReviewAttempt(branch, 295)
-    roles = _roles(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
+    roles = _roles_with_merger(planner, builder, reviewer=Mock(run=_approve(ledger, target)))
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=target))
     monkeypatch.setattr(flow, "_wait_for_checks", AsyncMock(return_value=[]))
     monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    error = RuntimeError("injected plan-comment callback failure")
 
     def failing_comment(repo, issue_number, body):
-        raise RuntimeError("gh issue comment failed: network unreachable")
+        raise error
 
     outputs = _run(roles, "[prepare] Do the task", config, review, comment=failing_comment)
-    assert "left open" in str(outputs[-1])
+    assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert builder.calls  # builder ran despite the comment failure
-    assert "could not post plan comment on #295" in caplog.text
+    assert any(
+        record.name == flow.__name__
+        and record.levelno == logging.WARNING
+        and str(error) in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_plan_comment_body_helpers():
