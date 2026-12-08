@@ -177,6 +177,11 @@ class ReviewAttempt:
     shipping: bool = False
     merged: bool = False
     no_edit_ship: bool = False
+    # Set when the planner handed an existing PR to the reviewer
+    # without a plan (verification-only). True only between that
+    # handoff and the next reviewer verdict — a findings verdict
+    # clears it, so the next plan is a coding plan.
+    verify_only: bool = False
     original_title: str | None = None
     preservation: dict | None = None
     builder_checkpoints: list[dict] = field(default_factory=list)
@@ -385,6 +390,18 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
                 "builder's shell allowlist.",
                 "plan_unexecutable", span)
     return None
+
+
+def _verify_request(text: str) -> int | None:
+    """The PR number a verification-only planner response names, or
+    None. The request's first line is exactly `Verify PR #<n>` — a
+    shape distinct from a plan (`Files: ...`) and from a question
+    escalation (`Question:`). The planner only checks that the PR
+    exists on the task branch; whether it satisfies the issue is the
+    reviewer's verdict, never the planner's."""
+    first = str(text).partition("\n")[0].strip()
+    match = re.fullmatch(r"Verify PR #([1-9][0-9]*)", first)
+    return int(match.group(1)) if match else None
 
 
 def _question_section(text: str) -> dict[str, str] | None:
@@ -941,6 +958,18 @@ def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_te
     if attempt is not None:
         header += f" (builder attempt {attempt})"
     return f"{header}\n\n{plan_text}"
+
+
+def verification_comment_body(pr_number: int, head: str) -> str:
+    """The comment body for a verification-only handoff (issue #384):
+    the planner found an open PR on the task branch and handed it to
+    the reviewer without writing a plan. The reviewer alone judges
+    whether the PR satisfies the issue."""
+    return (
+        f"## Verification request — PR #{pr_number} at {head}\n\n"
+        "The planner found an open PR on the task branch and handed it to the reviewer "
+        "without writing a plan; the reviewer judges whether it satisfies the issue."
+    )
 
 
 def prescription_comment_body(outcome: str, detail: str, signature: FailureSignature | None,
@@ -1888,6 +1917,40 @@ async def _run_task(
             previous = response
             log.info("planner response:\n%s", str(response) or "(no text)")
             plan_text = str(response)
+            if (pr_number := _verify_request(plan_text)) is not None:
+                # Verification-only (issue #384): the planner found an
+                # open PR on the task branch and hands it to the
+                # reviewer without a plan. This is not a plan, so the
+                # gate never sees it. The planner only checked that
+                # the PR exists; whether it satisfies the issue is the
+                # reviewer's verdict alone. A bad declaration is a
+                # planner error to re-plan, not a stall.
+                try:
+                    review.target = _verify_existing_pr(config.repo, pr_number)
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+                    await replan(
+                        f"plan_unverified: could not verify PR #{pr_number}: {exc}",
+                        f"Verification request named a PR that could not be verified: {exc}",
+                        FailureSignature("plan", "Files", "plan_incomplete"),
+                        plan_text,
+                        label="verification request rejected",
+                    )
+                    continue
+                if review.target.branch != review.branch:
+                    await replan(
+                        "plan_unverified: verification request named a PR from another branch",
+                        f"PR #{pr_number} is on {review.target.branch}, "
+                        f"not the task branch {review.branch}.",
+                        FailureSignature("plan", "Files", "plan_incomplete"),
+                        plan_text,
+                        label="verification request rejected",
+                    )
+                    continue
+                review.verify_only = True
+                _post_comment(verification_comment_body(pr_number, review.target.head))
+                route("planner", "reviewer", f"verification only: PR #{pr_number}")
+                node = "reviewer"
+                continue
             options = {"no_edit_ship": True} if review.no_edit_ship else {}
             if problem := _plan_read_problem(response, **options):
                 await replan(
@@ -1994,7 +2057,7 @@ async def _run_task(
             outputs.append(response)
             previous = response
             log.info("reviewer response:\n%s", str(response) or "(no text)")
-            if review.no_edit_ship:
+            if review.no_edit_ship or review.verify_only:
                 # The reviewer is not in its usual slot when the builder is skipped.
                 if not response.messages:
                     response.messages.append(Message(role="assistant", author_name="reviewer", contents=[]))
@@ -2022,12 +2085,34 @@ async def _run_task(
                 # build (wrong files, wrong approach). The reviewer
                 # marks it with an explicit "Plan fault:" line.
                 if "Plan fault:" in notes or "Plan fault:" in text:
+                    if review.verify_only:
+                        # A plan fault ends verification-only too: the
+                        # next plan is a coding plan, not another
+                        # verification request.
+                        review.verify_only = False
+                        review.target = None
                     await replan(
                         "reviewer_plan_fault: " + (notes or text)[:500],
                         "Reviewer found the plan itself at fault:\n" + (notes or text),
                         FailureSignature("reviewer", _finding_target(notes or text), "review_plan_fault"),
                         notes or text,
                         label="reviewer plan fault",
+                    )
+                    continue
+                if review.verify_only:
+                    # The verification request is not sticky: findings
+                    # send the task back to the planner for a real
+                    # plan with Files. The findings are the evidence
+                    # work remains, so the next plan is a coding plan.
+                    review.verify_only = False
+                    review.target = None
+                    await replan(
+                        "reviewer_verify_insufficient: " + (notes or text)[:500],
+                        "Reviewer found the verified PR insufficient:\n" + (notes or text),
+                        FailureSignature("reviewer", _finding_target(notes or text),
+                                         "review_verify_insufficient"),
+                        notes or text,
+                        label="verification findings",
                     )
                     continue
                 # No-edit ship: no edits are authorized, so a

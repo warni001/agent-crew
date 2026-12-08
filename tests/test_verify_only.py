@@ -1,0 +1,155 @@
+"""Verification-only routing: the planner hands an already-open PR
+to the reviewer without a plan (issue #384).
+
+The planner's check is existence-only — an open PR on the task
+branch — never a judgment that the PR satisfies the issue. That
+judgment is the reviewer's alone; findings send the task back to
+the planner for a real plan.
+"""
+
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from crew import orchestration as flow, tools
+from crew.config import CrewConfig
+from crew.ledger import Ledger
+from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
+
+BRANCH = "crew/task-7"
+HEAD = "a" * 40
+REPO = tools.ALLOWED_REPO
+CONFIG = CrewConfig(deadline_iso="2099-01-01T00:00:00+00:00")
+FINDINGS = "The PR is missing the header on the auditor skill."
+
+
+def _snapshot(head=HEAD, *, branch=BRANCH, armed=False):
+    return dict(id="PR_node", headRefOid=head, state="OPEN", baseRefName="main",
+                isCrossRepository=False, isDraft=False, mergeable="MERGEABLE",
+                autoMergeRequest={} if armed else None,
+                headRefName=branch,
+                statusCheckRollup=[dict(name="test", status="COMPLETED", conclusion="SUCCESS")])
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Verify PR #42", 42),
+    ("Verify PR #42\nHanding the existing PR to the reviewer.", 42),
+    ("Verify PR #42 ", 42),
+    ("Files: []\nReview and ship the existing PR.", None),
+    ("Question: May the PR ship?\nOptions: yes; no\nRecommendation: yes", None),
+    ("Verify PR #0", None),
+    ("Verify PR #42 please", None),
+    ("verify PR #42", None),
+    ("Verify PR #abc", None),
+    ("", None),
+])
+def test_verify_request_shape(text, expected):
+    assert flow._verify_request(text) == expected
+
+
+def test_verify_only_reviews_existing_head_without_builder(monkeypatch, tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=_snapshot(armed=False)))
+    monkeypatch.setattr(tools, "_run", Mock(return_value="[[]]"))
+    monkeypatch.setattr(tools, "merge_pr", arm := Mock(return_value="PR_node"))
+    monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    target = tools.TaskPR(BRANCH, 42, HEAD)
+    comments = []
+
+    async def review(messages, *, session):
+        assert tools._review_context.get().target == target
+        assert f"PR #42 at head {HEAD}" in messages[-1].text
+        ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
+        return _text_response("review complete")
+
+    builder = Mock()
+    roles = {"planner": FakeAgent([_text_response("Verify PR #42")]),
+             "builder": builder, "reviewer": Mock(run=review), "merger": Mock()}
+    outputs = asyncio.run(flow.run_task(
+        roles, "Give the auditor skill a Role header", config, review=attempt,
+        comment=lambda repo, issue, body: comments.append(body)))
+    assert "GitHub confirmed PR #42 merged" in str(outputs[-1])
+    arm.assert_called_once_with(REPO, 42, HEAD)
+    watch.assert_awaited_once_with(config, 42, "PR_node", HEAD, review=attempt)
+    builder.create_session.assert_not_called()
+    builder.run.assert_not_called()
+    assert flow.builder_tool_calls(outputs) is None
+    assert flow.agent_summaries(outputs)[1] == ("reviewer", "review complete")
+    assert any("Verification request — PR #42" in body for body in comments)
+    assert ("planner", "reviewer", "verification only: PR #42") in attempt.transitions
+
+
+def test_verify_only_findings_route_back_to_planner(monkeypatch, tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(return_value=tools.TaskPR(BRANCH, 42, HEAD)))
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=_snapshot(armed=False)))
+    monkeypatch.setattr(flow, "spent_usd", lambda: 0.0)
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    comments = []
+    calls = {"review": 0}
+
+    async def review(messages, *, session):
+        calls["review"] += 1
+        if calls["review"] == 1:
+            ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                          verdict="changes_requested", head_sha=HEAD, notes=FINDINGS)
+        else:
+            ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                          verdict="approved", head_sha=HEAD)
+        return _text_response("review complete")
+
+    roles = {
+        "planner": FakeAgent([_text_response("Verify PR #42"),
+                              _pair_response("fix the PR")], name="planner"),
+        "builder": FakeAgent([_tool_response("builder fixed it")], name="builder"),
+        "reviewer": Mock(run=review),
+        "merger": FakeAgent([_text_response("merger did its part")], name="merger"),
+    }
+    outputs = asyncio.run(flow.run_task(
+        roles, "[prepare] Give the auditor skill a Role header", config,
+        review=attempt, comment=lambda repo, issue, body: comments.append(body)))
+    assert str(outputs[-1]) == "merger did its part"
+    assert len(roles["planner"].calls) == 2
+    second_input = " ".join(
+        c.text for m in roles["planner"].calls[1] for c in m.contents if c.type == "text")
+    assert FINDINGS in second_input
+    assert len(roles["builder"].calls) == 1
+    assert calls["review"] == 2
+    assert ("reviewer", "planner", "reviewer_verify_insufficient: " + FINDINGS) in attempt.transitions
+    assert any("## Plan 1 — amended plan after verification findings" in body for body in comments)
+
+
+@pytest.mark.parametrize("bad_pr", ["wrong-branch", "unresolvable"])
+def test_verify_only_bad_declaration_replans(monkeypatch, tmp_path, bad_pr):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    if bad_pr == "wrong-branch":
+        monkeypatch.setattr(tools, "_pr_view",
+                            Mock(return_value=_snapshot(branch="crew/task-999", armed=False)))
+    else:
+        monkeypatch.setattr(tools, "_pr_view",
+                            Mock(side_effect=RuntimeError("PR not found")))
+    monkeypatch.setattr(flow, "spent_usd", lambda: 0.0)
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    question = ("Files: []\nQuestion: Can the PR ship as is?\n"
+                "Options: yes; no\nRecommendation: no, it needs work")
+    roles = {
+        "planner": FakeAgent([_text_response("Verify PR #42"),
+                              _text_response(question)], name="planner"),
+        "builder": Mock(), "reviewer": Mock(), "merger": Mock(),
+    }
+    with pytest.raises(flow.TaskStalled) as err:
+        asyncio.run(flow.run_task(
+            roles, "Give the auditor skill a Role header", config, review=attempt))
+    assert err.value.reason == "planner_question"
+    assert len(roles["planner"].calls) == 2
+    roles["builder"].run.assert_not_called()
