@@ -108,6 +108,57 @@ def task_limits(cost_usd: float, minutes: float):
         _TASK_LIMITS.reset(token)
 
 
+class _AttemptCallCounts:
+    """Per-attempt call counts: model calls by role, tool calls by name.
+
+    Count-only measurement for a future per-task call cap: nothing
+    reads these except the settlement snapshot, so they cannot
+    change any gate or limit. One object per attempt, held in a
+    ContextVar and reset by run_one_task; the spend tracker counts
+    model calls (record, the one funnel for priced responses) and
+    the orchestrator counts tool calls from agent responses.
+    """
+
+    def __init__(self) -> None:
+        self.model_calls: dict[str, int] = {}
+        self.tool_calls: dict[str, int] = {}
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        return {"model_calls": dict(self.model_calls), "tool_calls": dict(self.tool_calls)}
+
+
+_CALL_COUNTS: ContextVar[_AttemptCallCounts | None] = ContextVar("attempt_call_counts", default=None)
+
+
+def reset_call_counts() -> None:
+    """Fresh counters for one attempt."""
+    _CALL_COUNTS.set(_AttemptCallCounts())
+
+
+def record_model_call(role: str | None) -> None:
+    """Count one model call for its role; no-op outside an attempt."""
+    counts = _CALL_COUNTS.get()
+    if counts is None:
+        return
+    key = role.strip() if isinstance(role, str) and role.strip() else "unknown"
+    counts.model_calls[key] = counts.model_calls.get(key, 0) + 1
+
+
+def record_tool_call(name: str, count: int = 1) -> None:
+    """Count tool invocations by tool name; no-op outside an attempt."""
+    counts = _CALL_COUNTS.get()
+    if counts is None or count <= 0:
+        return
+    key = name.strip() if isinstance(name, str) and name.strip() else "unknown tool"
+    counts.tool_calls[key] = counts.tool_calls.get(key, 0) + count
+
+
+def call_counts_snapshot() -> dict[str, dict[str, int]]:
+    """This attempt's counts so far; empty when no attempt is running."""
+    counts = _CALL_COUNTS.get()
+    return counts.snapshot() if counts is not None else {"model_calls": {}, "tool_calls": {}}
+
+
 def remaining_task_seconds() -> float | None:
     limits = _TASK_LIMITS.get()
     if limits is None:
@@ -246,7 +297,12 @@ class SpendTracker:
         failure_audit). A call with no role is attributed to
         "unknown" so every dollar is accounted for in by_role —
         unattributed spend stays visible instead of vanishing.
+        The call is also counted for its role in the attempt's
+        call counts (count-only; no limit reads them). Counted
+        before pricing, so a call counts even when its price
+        lookup fails — the model was still called.
         """
+        record_model_call(role)
         cost = price_usd(model, usage)
         if usage:
             key = _ALIASES.get(model or "", model or "unknown")
@@ -371,8 +427,12 @@ __all__ = [
     "SpendLimitExceeded",
     "SpendTracker",
     "TRACKER",
+    "call_counts_snapshot",
     "price_usd",
+    "record_model_call",
+    "record_tool_call",
     "record_usage",
+    "reset_call_counts",
     "reset_spend",
     "restore_spend",
     "spent_usd",

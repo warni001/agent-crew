@@ -474,17 +474,18 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     config = main.CrewConfig(ledger_path=str(ledger.path), deadline_iso="2099-01-01T00:00:00Z")
 
     assert main.run_one_task(config, ledger, "costly task") == 1
-    started, failed, checkpoint = ledger.entries()
+    entries = ledger.entries()
+    failed = [e for e in entries if e["event"] == "task_stalled"][0]
+    checkpoint = [e for e in entries if e["event"] == "spend"][0]
+    assert "call_counts" in {e["event"] for e in entries}
     # The router turns a cost-limit hit into a cap stall (not a
     # failure): it names the cap, the node, and the routing trace.
-    assert failed["event"] == "task_stalled"
     assert failed["reason"] == "task_cap_exceeded"
     assert "task_cost_limit" in failed["evidence"]
     assert len(calls) == 2
     assert tool_calls == [1]  # the crossing response's tool never runs
     later.create_session.assert_not_called()
     total = 41 + followup_tokens / 100_000
-    assert checkpoint["event"] == "spend"
     assert checkpoint["usd"] == pytest.approx(total)
     spend_mod.check_task_cost()  # no failed attempt state leaked
 
@@ -508,8 +509,9 @@ def test_task_deadline_cancels_pending_workflow(task_runner, monkeypatch, spend_
     config = main.CrewConfig(ledger_path=str(ledger.path), task_time_limit_minutes=0.002)
     assert main.run_one_task(config, ledger, "pending task") == 1
     assert cancelled == [True]
-    assert ledger.entries()[-2]["reason"] == "task_time_limit"
-    assert ledger.entries()[-1]["event"] == "spend"
+    entries = ledger.entries()
+    assert any(e.get("reason") == "task_time_limit" for e in entries)
+    assert "spend" in {e["event"] for e in entries}
     assert spend_mod.remaining_task_seconds() is None
 
 
@@ -535,7 +537,7 @@ def test_task_deadline_bounds_branch_subprocess(task_runner, monkeypatch, spend_
     monkeypatch.setattr(tools.os, "killpg", killpg)
     config = main.CrewConfig(ledger_path=str(ledger.path), task_time_limit_minutes=1)
     assert main.run_one_task(config, ledger, "branch timeout") == 1
-    assert ledger.entries()[-2]["reason"] == "task_time_limit"
+    assert any(e.get("reason") == "task_time_limit" for e in ledger.entries())
     build_roles.assert_not_called()
     assert popen.call_args.kwargs["start_new_session"] is True
     killpg.assert_called_once_with(1234, tools.signal.SIGKILL)

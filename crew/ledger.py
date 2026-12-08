@@ -91,6 +91,10 @@ class Ledger:
         return dict(Counter(_shell_subcommand(row["command"])
                             for row in self.shell_commands(issue_number) if row["decision"] == decision))
 
+    def call_counts(self, issue_number: int | None) -> list[dict]:
+        """Call-count events in append order; None selects runs without an issue."""
+        return self._partition(_call_counts_partition(issue_number))
+
     def record_lesson(self, repo: str, lesson_id: str, correction: str, rationale: str) -> dict:
         return self.record(
             "lesson", repo=repo, lesson_id=_lesson_line("lesson ID", lesson_id),
@@ -140,6 +144,10 @@ def _shell_partition(issue_number):
     return f"shell-{issue_number}" if type(issue_number) is int else "shell-unassigned"
 
 
+def _call_counts_partition(issue_number):
+    return f"call-counts-{issue_number}" if type(issue_number) is int else "call-counts-unassigned"
+
+
 def _shell_subcommand(command):
     # shortcut: count only the leading command; split into segments if
     # usage analysis needs counts for every stage of a pipeline.
@@ -166,6 +174,8 @@ def _partition_key(row):
     event = row.get("event")
     if event == "shell_command":
         return _shell_partition(row.get("issue_number"))
+    if event == "call_counts":
+        return _call_counts_partition(row.get("issue_number"))
     if (event in {"heartbeat_checkpoint", "task_stalled"} and type(row.get("issue_number")) is int
             and isinstance(row.get("directive"), str)):
         return _heartbeat_partition(row["issue_number"], row["directive"])
