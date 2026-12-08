@@ -432,13 +432,13 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
 
 def _verify_request(text: str) -> int | None:
     """The PR number a verification-only planner response names, or
-    None. The request's first line is exactly `Verify PR #<n>` — a
-    shape distinct from a plan (`Files: ...`) and from a question
-    escalation (`Question:`). The planner only checks that the PR
-    exists on the task branch; whether it satisfies the issue is the
-    reviewer's verdict, never the planner's."""
+    None. The first line is `Verify PR #<n>` with an optional
+    whitespace-separated title, which is ignored. This shape is
+    distinct from a plan (`Files: ...`) or escalation (`Question:`).
+    The planner only checks that the PR exists on the task branch;
+    whether it satisfies the issue is the reviewer's verdict."""
     first = str(text).partition("\n")[0].strip()
-    match = re.fullmatch(r"Verify PR #([1-9][0-9]*)", first)
+    match = re.fullmatch(r"Verify PR #([1-9][0-9]*)(?:\s+.*)?", first)
     return int(match.group(1)) if match else None
 
 

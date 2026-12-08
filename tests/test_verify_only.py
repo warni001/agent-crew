@@ -39,7 +39,11 @@ def _snapshot(head=HEAD, *, branch=BRANCH, armed=False):
     ("Files: []\nReview and ship the existing PR.", None),
     ("Question: May the PR ship?\nOptions: yes; no\nRecommendation: yes", None),
     ("Verify PR #0", None),
-    ("Verify PR #42 please", None),
+    ("Verify PR #42 please", 42),
+    pytest.param("Verify PR #394 — Align plan-gate shell parsing with runtime (#393)",
+                 394, id="pr-title-with-issue-reference"),
+    ("Verify PR #42abc", None),
+    ("Verify PR #", None),
     ("verify PR #42", None),
     ("Verify PR #abc", None),
     ("", None),
@@ -68,7 +72,7 @@ def test_verify_only_reviews_existing_head_without_builder(monkeypatch, tmp_path
         return _text_response("review complete")
 
     builder = Mock()
-    roles = {"planner": FakeAgent([_text_response("Verify PR #42")]),
+    roles = {"planner": FakeAgent([_text_response("Verify PR #42 — Give the auditor skill a Role header")]),
              "builder": builder, "reviewer": Mock(run=review), "merger": Mock()}
     outputs = asyncio.run(flow.run_task(
         roles, "Give the auditor skill a Role header", config, review=attempt,
