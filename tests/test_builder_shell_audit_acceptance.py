@@ -99,6 +99,8 @@ def check_allowed_record(ledger, command):
 
 @then("the record does not contain stdout, stderr, or a denial reason")
 def check_no_output(allowed_record):
+    # Exactly these fields: an extra field (stdout, stderr, a denial
+    # reason) would leak builder output into the ledger.
     assert allowed_record.keys() == {"event", "command", "decision", "issue_number", "ts"}
 
 

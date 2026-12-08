@@ -131,6 +131,8 @@ def test_issue_270_signed_deliveries_start_one_attempt(
         row["task"] for row in ledger.entries() if row["event"] == "task_started"
     }
     assert dispatcher.store.get(first)[0]["Done"]
+    # Three duplicate deliveries were staged — labeled, reconcile, edited
+    # — so the loop below checks every dedup path.
     assert len(duplicates) == 3
     for delivery in duplicates:
         row, _ = dispatcher.store.get(delivery)

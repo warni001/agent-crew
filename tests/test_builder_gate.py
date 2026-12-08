@@ -225,6 +225,8 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
     if outcome == "recovered":
         assert str(asyncio.run(attempt)[-1]) == "done"
         verify.assert_called_once()
+        # The recovery consulted the reviewer exactly once: a review is
+        # required for the recovery, and no second review round ran.
         assert len(roles["reviewer"].calls) == 1
     elif outcome == "targeted_pass":
         # The builder never re-ran the full suite, so the failures
@@ -252,4 +254,6 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
         verify.assert_not_called()
         assert not roles["reviewer"].calls
     assert full_runs == {"recovered": 2, "targeted_pass": 1, "partial_recovery": 2}[outcome]
+    # Two builder turns: the initial build and the retry after the audit
+    # — no third turn, no missing retry.
     assert len(builder.calls) == 2

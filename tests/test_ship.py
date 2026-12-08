@@ -68,6 +68,8 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
             data = verified if len(calls) == 7 else snapshot(armed=False)
             assert data is not None, "unexpected PR read after enable failure"
         elif cmd[:3] == ["gh", "api", "graphql"]:
+            # The enable is the sixth gh call: the expected reads ran
+            # first and no extra round trip slipped in before it.
             assert len(calls) == 6
             assert f"head={HEAD}" in cmd
             assert any("enablePullRequestAutoMerge" in arg and "expectedHeadOid: $head" in arg for arg in cmd)
@@ -247,6 +249,8 @@ def test_watch_polls_then_disarms_on_blockers(monkeypatch, conflict):
     findings = asyncio.run(flow._watch_auto_merge(CONFIG, 42, "PR_node", HEAD))
     sleep.assert_awaited_once_with(300)
     disarm.assert_called_once_with(REPO, "PR_node")
+    # Watch polling made exactly the expected gh calls across the two
+    # rounds: no extra round trips.
     assert len(calls) == 6
     assert findings[0] == ("Merge conflict with main" if conflict else "CI FAILURE: test")
     assert len(findings) == 2 and "fix this" in findings[1]

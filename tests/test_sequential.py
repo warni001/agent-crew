@@ -203,6 +203,8 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     outputs = asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     assert [str(o) for o in outputs] == ['Files: ["crew/roles.py"]\nplan is ready' + _BEHAVIOR, "got it", "ok", "done"]
+    # The builder ran exactly once in prepare mode: no re-plan loop,
+    # no retry.
     assert len(roles["builder"].calls) == 1
     received = _contents(roles["builder"].calls[0])
     calls = {c.call_id for c in received if c.type == "function_call"}
