@@ -19,7 +19,15 @@ criteria and the plan's Behavior section — not only against the PR
 description. Audit the test diffs first, before the `src/` diffs: read
 the `tests/` changes and check for weakened assertions — an assertion
 made weaker, an except clause widened, a test skipped, or a branch
-hardcoded to pass a specific test. A weakening names the test and
+hardcoded to pass a specific test. A test is weakened when the new
+version asserts less about the property under test: there is a real
+behavior change — a defect in what the test is about — that the old
+version would catch and the new one would miss. Removing an assertion
+about an incidental (exact order, exact wording, a count that guards
+nothing) is not a weakening. Removing a payload check, dropping a
+count that guards against extra work, widening an except clause,
+skipping a test, or hardcoding a branch to pass a specific test is a
+weakening. A weakening names the test and
 blocks sign-off; it is never a residual risk to note and approve.
 When the issue's acceptance criteria are in Gherkin, the PR's
 acceptance tests must be Gherkin too (`.feature` files plus

@@ -286,12 +286,20 @@ def test_reviewer_skill_audits_test_diffs_first(repo_root):
     """The reviewer skill requires auditing the test diffs before
     the src diffs, and a weakened assertion names the test and
     blocks sign-off — it is never a residual risk to note and
-    approve."""
+    approve. It also defines a weakened test by the property under
+    test: a real behavior change the old version would catch and
+    the new one would miss, not the removal of an assertion about
+    an incidental."""
     text = _read(repo_root, "skills/reviewer/SKILL.md")
     assert "Audit the test diffs first" in text
     assert "weakened assertion" in text
     assert "names the test and" in text
     assert "blocks sign-off" in text
+    assert "asserts less about the property under test" in text
+    assert "a real behavior change" in text
+    assert "Removing an assertion about an incidental" in text
+    assert "is not a weakening" in text
+    assert "Removing a payload check" in text
 
 
 def test_reviewer_skill_second_review_keeps_acceptance_criteria(repo_root):
