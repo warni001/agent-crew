@@ -471,6 +471,10 @@ def test_changes_requested_sign_off_records_stalled(main_mod, config_mod, ledger
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in task_events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
     stalled_event = next(e for e in task_events if e["event"] == "task_stalled")
     assert stalled_event["reason"] == "review"
     stalled.assert_called_once()
@@ -577,6 +581,10 @@ def test_unreadable_sign_off_ledger_stalls(
     assert main_mod.run_one_task(config, ledger, "task") == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
     stalled_event = next(e for e in events if e["event"] == "task_stalled")
     assert stalled_event["reason"] == "review_unavailable"
     stalled.assert_called_once()
@@ -610,6 +618,10 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_finished"} <= {e["event"] for e in task_events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in task_events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_finished"]
     stalled.assert_not_called()
 
 
@@ -629,6 +641,10 @@ def test_no_sign_off_records_stalled(main_mod, config_mod, ledger_mod, tmp_path,
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in task_events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
     stalled_event = next(e for e in task_events if e["event"] == "task_stalled")
     assert stalled_event["reason"] == "no_review"
     assert stalled.call_args.kwargs["reason"] == "no_review"
@@ -674,6 +690,10 @@ def test_builder_no_action_stalls(main_mod, config_mod, ledger_mod, tmp_path, mo
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in task_events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
     stalled_event = next(e for e in task_events if e["event"] == "task_stalled")
     assert stalled_event["reason"] == "builder_no_action"
     assert stalled.call_args.kwargs["reason"] == "builder_no_action"
@@ -693,6 +713,10 @@ def test_approved_sign_off_finishes(main_mod, config_mod, ledger_mod, tmp_path, 
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_finished"} <= {e["event"] for e in task_events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in task_events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_finished"]
 
 
 def test_stale_sign_off_before_run_is_ignored(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -756,6 +780,10 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     main_mod.close_task_issue.assert_not_called()
     task_events = [e["event"] for e in ledger_mod.Ledger(path).entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_finished"} <= set(task_events)
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e for e in task_events
+                if e in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_finished"]
     run_task.assert_awaited_once()
     assert run_task.await_args.args[1].startswith(
         "do the thing\n\nWork on branch: crew/task-"
@@ -912,6 +940,10 @@ def test_review_unavailable_stall_closes_source_issue_once(
     assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
     stalled_event = next(e for e in events if e["event"] == "task_stalled")
     assert stalled_event["reason"] == "review_unavailable"
     stalled.assert_called_once()
@@ -998,6 +1030,10 @@ def test_stall_tolerates_close_and_label_failure(main_mod, config_mod, ledger_mo
     assert "could not close task issue #42" in caplog.text
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Settled exactly once: one terminal event, and no other.
+    terminal = [e["event"] for e in task_events
+                if e["event"] in ("task_stalled", "task_finished", "task_failed")]
+    assert terminal == ["task_stalled"]
 
 
 def test_next_task_issue_returns_number(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
