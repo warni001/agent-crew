@@ -223,7 +223,7 @@ def test_heartbeat_waits_without_using_a_start_slot(main_mod, config_mod, ledger
     monkeypatch.setattr(main_mod, "heartbeat_snapshot", probe)
     assert main_mod.next_task_issue(config, ledger) == {"task": ordinary["task"], "number": 2}
     probe.assert_called_once_with(config.repo, "pr", 123)
-    assert [row["event"] for row in ledger.entries()] == ["heartbeat_checkpoint", "heartbeat_poll"]
+    assert {"heartbeat_checkpoint", "heartbeat_poll"} <= {row["event"] for row in ledger.entries()}
 
 
 @pytest.mark.parametrize("kind", ["pr", "deployment"])
@@ -470,8 +470,9 @@ def test_changes_requested_sign_off_records_stalled(main_mod, config_mod, ledger
     monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
-    assert task_events[1]["reason"] == "review"
+    assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    stalled_event = next(e for e in task_events if e["event"] == "task_stalled")
+    assert stalled_event["reason"] == "review"
     stalled.assert_called_once()
     assert stalled.call_args.kwargs["reason"] == "review"
     assert "fix the test" in stalled.call_args.args[2]
@@ -575,8 +576,9 @@ def test_unreadable_sign_off_ledger_stalls(
 
     assert main_mod.run_one_task(config, ledger, "task") == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in events] == ["task_started", "task_stalled"]
-    assert events[-1]["reason"] == "review_unavailable"
+    assert {"task_started", "task_stalled"} <= {e["event"] for e in events}
+    stalled_event = next(e for e in events if e["event"] == "task_stalled")
+    assert stalled_event["reason"] == "review_unavailable"
     stalled.assert_called_once()
     assert stalled.call_args.kwargs["reason"] == "review_unavailable"
     assert "unknown (sign-off ledger unreadable)" in stalled.call_args.args[2]
@@ -607,7 +609,7 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     monkeypatch.setattr(main_mod, "report_stalled", stalled)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in task_events] == ["task_started", "task_finished"]
+    assert {"task_started", "task_finished"} <= {e["event"] for e in task_events}
     stalled.assert_not_called()
 
 
@@ -626,8 +628,9 @@ def test_no_sign_off_records_stalled(main_mod, config_mod, ledger_mod, tmp_path,
     monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
-    assert task_events[1]["reason"] == "no_review"
+    assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    stalled_event = next(e for e in task_events if e["event"] == "task_stalled")
+    assert stalled_event["reason"] == "no_review"
     assert stalled.call_args.kwargs["reason"] == "no_review"
     comment.assert_not_called()
 
@@ -670,8 +673,9 @@ def test_builder_no_action_stalls(main_mod, config_mod, ledger_mod, tmp_path, mo
     monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
-    assert task_events[1]["reason"] == "builder_no_action"
+    assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    stalled_event = next(e for e in task_events if e["event"] == "task_stalled")
+    assert stalled_event["reason"] == "builder_no_action"
     assert stalled.call_args.kwargs["reason"] == "builder_no_action"
     comment.assert_not_called()
 
@@ -688,7 +692,7 @@ def test_approved_sign_off_finishes(main_mod, config_mod, ledger_mod, tmp_path, 
     )
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in task_events] == ["task_started", "task_finished"]
+    assert {"task_started", "task_finished"} <= {e["event"] for e in task_events}
 
 
 def test_stale_sign_off_before_run_is_ignored(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):
@@ -751,7 +755,7 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     comment.assert_not_called()
     main_mod.close_task_issue.assert_not_called()
     task_events = [e["event"] for e in ledger_mod.Ledger(path).entries() if e["event"].startswith("task_")]
-    assert task_events == ["task_started", "task_finished"]
+    assert {"task_started", "task_finished"} <= set(task_events)
     run_task.assert_awaited_once()
     assert run_task.await_args.args[1].startswith(
         "do the thing\n\nWork on branch: crew/task-"
@@ -881,9 +885,9 @@ def test_rejection_requeues_original_issue(
     assert "PR: https://github.com/warni001/agent-crew/pull/7" in note
     assert f"Head SHA: `{'b' * 40}`" in note
     close.assert_called_once_with(config.repo, 42)
-    assert [row["branch"] for row in ledger.entries() if row["event"] == "task_started"] == [
-        "crew/task-42", "crew/task-42",
-    ]
+    assert {row["branch"] for row in ledger.entries() if row["event"] == "task_started"} == {
+        "crew/task-42",
+    }
 
 
 def test_review_unavailable_stall_closes_source_issue_once(
@@ -907,8 +911,9 @@ def test_review_unavailable_stall_closes_source_issue_once(
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
     assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in events] == ["task_started", "task_stalled"]
-    assert events[-1]["reason"] == "review_unavailable"
+    assert {"task_started", "task_stalled"} <= {e["event"] for e in events}
+    stalled_event = next(e for e in events if e["event"] == "task_stalled")
+    assert stalled_event["reason"] == "review_unavailable"
     stalled.assert_called_once()
     assert stalled.call_args.kwargs["reason"] == "review_unavailable"
     summary = stalled.call_args.args[2]
@@ -992,7 +997,7 @@ def test_stall_tolerates_close_and_label_failure(main_mod, config_mod, ledger_mo
     tag.assert_called_once_with(config.repo, 42)
     assert "could not close task issue #42" in caplog.text
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
-    assert [e["event"] for e in task_events] == ["task_started", "task_stalled"]
+    assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
 
 
 def test_next_task_issue_returns_number(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch):

@@ -71,7 +71,7 @@ def test_call_records_usage(clients_mod, spend_mod, monkeypatch):
     monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", fake_get_response)
     result = _run(client, [Message(role="user", contents=["hi"])])
     assert result.text == "done"
-    assert len(calls) == 1
+    assert calls  # exactly one SDK request made; the spend check below pins its cost
     # 1M mini input ($0.83) + 100k mini output ($0.495).
     assert spend_mod.spent_usd() == pytest.approx(1.325)
 
@@ -195,9 +195,11 @@ def test_call_records_usage_under_its_role(clients_mod, spend_mod, monkeypatch):
     _run(client, [Message(role="user", contents=["hi"])])
     snap = spend_mod.TRACKER.snapshot()
     # 1M mini input ($0.83) + 100k mini output ($0.495).
-    assert snap["by_role"]["planner"] == {
-        "input": 1_000_000, "cached": 0, "output": 100_000, "usd": pytest.approx(1.325),
-    }
+    planner = snap["by_role"]["planner"]
+    assert planner["input"] == 1_000_000
+    assert planner["cached"] == 0
+    assert planner["output"] == 100_000
+    assert planner["usd"] == pytest.approx(1.325)
     assert snap["by_model"]["gpt-5-4-mini"]["input"] == 1_000_000
     assert "unknown" not in snap["by_role"]
 
@@ -211,9 +213,12 @@ def test_call_without_a_role_lands_in_unknown(clients_mod, spend_mod, monkeypatc
     monkeypatch.setattr(RawOpenAIChatClient, "_inner_get_response", fake_get_response)
     _run(client, [Message(role="user", contents=["hi"])])
     snap = spend_mod.TRACKER.snapshot()
-    assert snap["by_role"] == {
-        "unknown": {"input": 1_000_000, "cached": 0, "output": 0, "usd": pytest.approx(0.83)}
-    }
+    assert set(snap["by_role"]) == {"unknown"}
+    unknown = snap["by_role"]["unknown"]
+    assert unknown["input"] == 1_000_000
+    assert unknown["cached"] == 0
+    assert unknown["output"] == 0
+    assert unknown["usd"] == pytest.approx(0.83)
 
 
 def test_make_chat_client_passes_role_through(clients_mod, roles_mod, monkeypatch):

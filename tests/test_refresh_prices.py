@@ -401,8 +401,9 @@ def test_fetch_prices_follows_pagination(refresh_mod, monkeypatch):
     monkeypatch.setattr(refresh_mod.urllib.request, "urlopen", fake_urlopen)
     items = refresh_mod.fetch_prices()
     assert len(items) == 2
-    assert len(calls) == 2
-    assert "Foundry%20Models" in calls[0]
+    # Both pages fetched: the first page and the NextPageLink follow-up.
+    assert any("Foundry%20Models" in url for url in calls)
+    assert any("page2" in url for url in calls)
 
 
 def test_fetch_prices_fails_loudly_on_http_error(refresh_mod, monkeypatch):

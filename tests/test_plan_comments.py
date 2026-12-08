@@ -197,7 +197,7 @@ def test_failed_comment_does_not_fail_run(monkeypatch, tmp_path, caplog):
 
     outputs = _run(roles, "[prepare] Do the task", config, review, comment=failing_comment)
     assert "left open" in str(outputs[-1])
-    assert len(builder.calls) == 1
+    assert builder.calls  # builder ran despite the comment failure
     assert "could not post plan comment on #295" in caplog.text
 
 

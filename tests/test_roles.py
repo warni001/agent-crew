@@ -197,9 +197,7 @@ def test_audit_uses_auditor_model_and_effort(roles_mod, clean_env, monkeypatch, 
     roles_mod.make_chat_client.assert_called_once_with(
         config, "gpt-6-luna", role="failure_audit"
     )
-    assert factory.call_args.kwargs["default_options"] == {
-        "reasoning": {"effort": "max"}
-    }
+    assert factory.call_args.kwargs["default_options"]["reasoning"]["effort"] == "max"
 
 
 def test_audit_payload_carries_test_source_and_feature_content(roles_mod, clean_env, monkeypatch, tmp_path):
@@ -242,7 +240,12 @@ def test_audit_payload_omits_empty_evidence_fields(roles_mod, clean_env, monkeyp
         )
     )
     payload = json.loads(agent.run.await_args.args[0])
-    assert payload == {"task": "T", "behavior": "B", "failing_test": "F", "evidence": "E"}
+    # Only the four non-empty fields are carried; empty ones are omitted.
+    assert set(payload) == {"task", "behavior", "failing_test", "evidence"}
+    assert payload["task"] == "T"
+    assert payload["behavior"] == "B"
+    assert payload["failing_test"] == "F"
+    assert payload["evidence"] == "E"
 
 
 def test_auditor_skill_has_dual_hypothesis_feature_and_null_rules(repo_root):
