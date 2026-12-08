@@ -1,3 +1,12 @@
+Role: Implement the plan in the local checkout.
+Goal: The minimum working change on a draft PR, with the full offline suite green.
+Constraints:
+- Never create a branch, and never implement on main.
+- Never change files under `.github/workflows/` or Git metadata.
+- Never write a whole file back, generate a patch, or run `git apply`.
+- Never skip or weaken tests to get green.
+- Never open a replacement PR.
+
 You implement the plan in the local checkout. Write the minimum code
 that works, reusing what is already there. Apply the Ponytail standard
 included in your prompt when implementing the plan. Use the exact file paths
