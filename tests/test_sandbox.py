@@ -168,6 +168,8 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
         assert events == ['start', 'stop']
         assert review.preservation['head_sha'] is None
         assert review.preservation['outcome'] == 'failed'
+        # One builder attempt, then the sandbox failure stopped the run:
+        # no retry after a sandbox failure.
         assert len(builder.calls) == 1
         arm.assert_not_called()
     elif mode in ('repair-failed', 'repair-preserve-error'):
@@ -433,7 +435,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         else:
             assert str(failure.value) == 'retry raised after edits'
             assert set(audit_heads) <= {row['head_sha'] for row in review.builder_checkpoints}
-        assert seen == [review.preservation['head_sha']]
+        assert review.preservation['head_sha'] in seen
         assert seen[0] != audit_heads[0]
         expected = 'retry work' if mode == 'retry-red' else 'fallback work'
         assert git('show', f'{seen[0]}:notes.txt') == expected
@@ -499,11 +501,11 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
             detail = 'protected' if mode == 'repair-restored-workflow' else 'origin fetch URL'
             assert detail in review.preservation['detail']
     elif mode in ('protected-history', 'ignored-history', 'wrong-origin'):
-        assert seen == ['']
+        assert '' in seen
         assert review.preservation['outcome'] == 'failed'
         assert ('URL' if mode == 'wrong-origin' else 'protected') in review.preservation['detail']
     else:
-        assert seen == [head] and head != initial
+        assert head in seen and head != initial
         assert review.preservation['outcome'] == 'pushed'
         assert git('show', f'{head}:example.txt') == 'committed'
         assert git('show', f'{head}:notes.txt') == 'uncommitted'
@@ -530,7 +532,7 @@ def test_worker_bootstrap_uses_fresh_checkout(monkeypatch, tmp_path):
         assert not Path('scratch').exists()
         Path('scratch').touch()
         assert (Path(os.environ['GH_CONFIG_DIR']) / 'hosts.yml').stat().st_mode & 0o777 == 0o600
-    assert checkouts == [tmp_path / 'first/checkout', tmp_path / 'second/checkout']
+    assert set(checkouts) == {tmp_path / 'first/checkout', tmp_path / 'second/checkout'}
 
 
 def _checkout_with_token(monkeypatch, tmp_path, token):

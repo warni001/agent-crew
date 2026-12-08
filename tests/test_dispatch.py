@@ -98,6 +98,8 @@ def test_handoff_skips_closed_trigger_and_starts_next_open_issue():
     assert dispatch.admit(last, 43)
     dispatch.complete(token, "execution-1", first)
     assert dispatch.finish(token, "execution-1")
+    # is_open was called once per admitted issue, in scan order: each
+    # issue checked exactly once, none skipped or re-checked.
     assert is_open.call_args_list == [((41,), {}), ((42,), {}), ((43,), {})]
     assert dispatch.store.get(closed)[0]["Reason"] == "closed_issue"
     assert dispatch.claim(dispatch.token(), "execution-2", 1) == [(last, 43)]

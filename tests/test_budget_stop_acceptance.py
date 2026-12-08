@@ -79,6 +79,8 @@ def task_stop(attempts, reason):
     assert stalled.reason == "task_cap_exceeded"
     assert reason in str(stalled)
     assert "Node: builder" in str(stalled)
+    # Exactly one output — the plan: the stall happened after the plan
+    # was verified and before the builder ran.
     assert len(stalled.outputs) == 1
     assert str(stalled.outputs[0]).startswith("Files: ")
     assert "planner -> builder (plan verified)" in str(stalled)

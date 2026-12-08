@@ -273,6 +273,9 @@ def test_tracker_accumulates_per_role(spend_mod):
     assert tracker.total_usd() == pytest.approx(2.0 + 1.05 + 1.0)
     snap = tracker.snapshot()
     # by_model still aggregates across roles, unchanged.
+    # The dict equalities below are guards, not literals: each snapshot
+    # dict must carry exactly these dimensions — an extra key would mean
+    # a new cost dimension leaking into the ledger.
     assert snap["by_model"]["gpt-6-2-sol"] == {
         "input": 1_500_000, "cached": 500_000, "output": 100_000,
     }
@@ -291,6 +294,8 @@ def test_snapshot_carries_by_role_alongside_by_model(spend_mod):
     tracker.record("gpt-5-4-mini", MINI_IN, role="reviewer")
     snap = tracker.snapshot()
     assert set(snap) == {"usd", "by_model", "by_role"}
+    # Whole-dict equalities: the snapshot carries exactly this model and
+    # this role — no extra model or role may appear.
     assert snap["by_model"] == {"gpt-5-4-mini": {"input": 1_000_000, "cached": 0, "output": 0}}
     assert snap["by_role"] == {
         "reviewer": {"input": 1_000_000, "cached": 0, "output": 0, "usd": pytest.approx(0.83)}
@@ -308,6 +313,8 @@ def test_role_switch_shows_as_cost_change_in_role_bucket(spend_mod):
     assert tracker.snapshot()["by_role"]["reviewer"]["usd"] == pytest.approx(10.0)
     tracker.record("gpt-5-4-mini", MINI_OUT, role="reviewer")  # $4.95
     snap = tracker.snapshot()
+    # Exact dict: the reviewer bucket carries exactly these dimensions
+    # after the switch — the amounts are the cost-change evidence.
     assert snap["by_role"]["reviewer"] == {
         "input": 0, "cached": 0, "output": 2_000_000, "usd": pytest.approx(14.95),
     }
@@ -482,6 +489,8 @@ def test_task_cost_stops_inside_sdk_tool_loop(task_runner, monkeypatch, spend_mo
     # failure): it names the cap, the node, and the routing trace.
     assert failed["reason"] == "task_cap_exceeded"
     assert "task_cost_limit" in failed["evidence"]
+    # Exactly two model calls: the first response and the crossing
+    # response — the run stopped at the cap with no extra calls.
     assert len(calls) == 2
     assert tool_calls == [1]  # the crossing response's tool never runs
     later.create_session.assert_not_called()
