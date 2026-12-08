@@ -63,3 +63,28 @@ Feature: The plan gate checks parsed Gherkin scenarios
     Given a verified file plan with allowed commands and tools
     When the plan gate checks the plan
     Then the plan is accepted
+
+  Scenario: An && chain with a non-allowlisted segment is rejected
+    Given a plan calling for git status && env
+    When the plan gate checks the plan
+    Then the gate rejects the plan as "plan_unexecutable" for "git status && env"
+
+  Scenario: An && chain of allowlisted commands is accepted
+    Given a plan calling for git status && git log
+    When the plan gate checks the plan
+    Then the executability check returns "None"
+
+  Scenario: && inside quotes is not a split point
+    Given a plan calling for git log --grep="x && y"
+    When the plan gate checks the plan
+    Then the executability check returns "None"
+
+  Scenario: A backtick inside a quoted command is rejected
+    Given a plan calling for git log --grep="x `y` z"
+    When the plan gate checks the plan
+    Then the gate rejects the plan as "plan_unexecutable" for a command with a backtick inside quotes
+
+  Scenario: A command spanning two lines is rejected
+    Given a plan calling across two lines for git status and env
+    When the plan gate checks the plan
+    Then the gate rejects the plan as "plan_unexecutable" for a command spanning two lines

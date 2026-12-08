@@ -332,10 +332,13 @@ def _shell_command_allowed(command: str) -> bool:
     things we really don't want (git apply, custom indexes, find's
     destructive forms, credential paths, the token file) — a command
     the allowlist admits but the denylist refuses passes this check
-    and is caught at runtime. Pipelines are checked segment by
-    segment, mirroring _builder_shell_decision.
+    and is caught at runtime. Use the runtime's quote-aware parser
+    to reject unsupported operators and check each `|` or `&&` segment.
     """
-    for segment in command.split("|"):
+    segments, refused = tools._split_pipeline(command)
+    if refused is not None:
+        return False
+    for segment in segments:
         seg = segment.strip()
         if not seg:
             return False
@@ -346,6 +349,38 @@ def _shell_command_allowed(command: str) -> bool:
         ):
             return False
     return True
+
+
+def _plan_spans(text: str) -> list[str]:
+    """Backticked spans in plan text, rejoined when a backtick splits one.
+
+    A backtick inside a double-quoted command (`git log --grep="x `y` z"`)
+    splits the command at each backtick, so the pieces are rejoined
+    while the accumulated text has an unterminated double quote — the
+    operator then reaches the shell check instead of hiding between
+    spans. Pieces split by anything else (`, `, ` and `) stay separate:
+    only an open quote joins them, and never across a line break.
+    Spans may run over lines: a newline inside a span is a refused
+    operator for the shell check, not a reason to skip it.
+    """
+    spans: list[str] = []
+    matches = list(re.finditer(r"`([^`]+)`", text))
+    index = 0
+    while index < len(matches):
+        content = matches[index].group(1)
+        end = matches[index].end()
+        while (
+            len(re.findall(r'(?<!\\)"', content)) % 2 == 1
+            and index + 1 < len(matches)
+            and "\n" not in text[end:matches[index + 1].start()]
+        ):
+            nxt = matches[index + 1]
+            content += "`" + text[end:nxt.start()] + "`" + nxt.group(1)
+            end = nxt.end()
+            index += 1
+        spans.append(content)
+        index += 1
+    return spans
 
 
 def _plan_executability_problem(text: str) -> PlanProblem | None:
@@ -363,11 +398,14 @@ def _plan_executability_problem(text: str) -> PlanProblem | None:
     segment against the allowlist only. A span shaped like a call
     (`name(...)`) is a signature, not a command, and is skipped; a
     span exactly matching a known shell-log counting key is a
-    mention, not a command, and is skipped too.
+    mention, not a command, and is skipped too. A span may run over
+    lines, and pieces of one command split by a backtick inside a
+    double-quoted string are rejoined (see _plan_spans) — either way
+    the whole command reaches the shell check.
     """
     builder_tools = {f.__name__ for f in tools.BUILD_FUNCTIONS}
     all_tools = {t.name for t in tools.ALL_TOOLS} | builder_tools
-    for span in re.findall(r"`([^`\n]+)`", text):
+    for span in _plan_spans(text):
         span = span.strip()
         if not span:
             continue

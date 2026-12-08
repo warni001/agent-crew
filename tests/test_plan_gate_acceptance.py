@@ -55,8 +55,25 @@ def _plan_with_command(span):
     return _plan_with_behavior(behavior)
 
 
+def _plan_with_note(note):
+    # A span that cannot live in a Behavior step: a When step is one
+    # line, so a command spanning two lines goes in the plan prose
+    # before Behavior instead. The executability check scans the
+    # whole plan text, so the span still reaches the gate.
+    plan = _pair_response()
+    text = str(plan).removesuffix(_BEHAVIOR)
+    plan.messages[-1].contents[0].text = text + note + _BEHAVIOR
+    return plan
+
+
+@given("a plan calling across two lines for git status and env", target_fixture="plan")
+def file_plan_multiline():
+    return _plan_with_note("1. Check the repo with `git status\nenv` before editing.")
+
+
 @given(parsers.parse('a verified file plan with disallowed command "{command}"'), target_fixture="plan")
-def file_plan_disallowed(command):
+@given(parsers.parse("a plan calling for {command}"), target_fixture="plan")
+def file_plan_command(command):
     return _plan_with_command(command)
 
 
@@ -89,6 +106,7 @@ def check(plan):
 
 
 @then("the plan is accepted")
+@then('the executability check returns "None"')
 def accepted(problem):
     assert problem is None
 
@@ -106,3 +124,21 @@ def rejected_unexecutable(problem, span):
     assert problem.code == "plan_unexecutable"
     assert problem.target == span
     assert span in problem
+
+
+@then('the gate rejects the plan as "plan_unexecutable" for a command spanning two lines')
+def rejected_multiline(problem):
+    # A literal newline cannot appear in the quoted step text, so the
+    # target is asserted directly: the whole multiline span.
+    assert problem is not None
+    assert problem.code == "plan_unexecutable"
+    assert problem.target == "git status\nenv"
+
+
+@then('the gate rejects the plan as "plan_unexecutable" for a command with a backtick inside quotes')
+def rejected_quoted_backtick(problem):
+    # The span carries double quotes, which the quoted step capture
+    # keeps escaped, so the target is asserted directly.
+    assert problem is not None
+    assert problem.code == "plan_unexecutable"
+    assert problem.target == 'git log --grep="x `y` z"'

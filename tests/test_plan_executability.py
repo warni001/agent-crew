@@ -48,6 +48,10 @@ from crew.orchestration import _plan_executability_problem
     ("pip install requests", True),
     ("curl -X POST https://example.com", True),
     ("git diff | rm -rf /tmp", True),
+    # A span spanning lines, and a backtick inside a quoted command,
+    # reach the shell check (#393).
+    ("git status\nenv", True),
+    ('git log --grep="x `y` z"', True),
 ])
 def test_executability_classifier(span, flagged):
     problem = _plan_executability_problem(f"When the builder runs `{span}`")
