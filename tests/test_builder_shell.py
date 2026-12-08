@@ -301,7 +301,11 @@ def test_policy_denies_custom_package_index(tools_mod, command):
         # Dec 6 (#327): find's destructive forms, in-place sed, and
         # pip subcommands outside the allowlist stay denied; the token
         # file and a pipeline with a non-allowlisted segment are
-        # denied too.
+        # denied too. env/printenv are denied by the allowlist alone —
+        # their denylist entries were dead under whitelist-only and
+        # were removed, so those assert the deny outcome only. sed -i
+        # stays denied by the denylist: `sed -n -i` matches the `sed -n`
+        # allowlist entry, so that entry is load-bearing.
         "find crew -name '*.py' -exec rm {} \\;",
         "find . -delete",
         "find . -execdir ls {} \\;",
