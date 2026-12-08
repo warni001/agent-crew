@@ -332,10 +332,13 @@ def _shell_command_allowed(command: str) -> bool:
     things we really don't want (git apply, custom indexes, find's
     destructive forms, credential paths, the token file) — a command
     the allowlist admits but the denylist refuses passes this check
-    and is caught at runtime. Pipelines are checked segment by
-    segment, mirroring _builder_shell_decision.
+    and is caught at runtime. Use the runtime's quote-aware parser
+    to reject unsupported operators and check each `|` or `&&` segment.
     """
-    for segment in command.split("|"):
+    segments, refused = tools._split_pipeline(command)
+    if refused is not None:
+        return False
+    for segment in segments:
         seg = segment.strip()
         if not seg:
             return False

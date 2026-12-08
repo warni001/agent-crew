@@ -56,7 +56,8 @@ def _plan_with_command(span):
 
 
 @given(parsers.parse('a verified file plan with disallowed command "{command}"'), target_fixture="plan")
-def file_plan_disallowed(command):
+@given(parsers.parse("a plan calling for {command}"), target_fixture="plan")
+def file_plan_command(command):
     return _plan_with_command(command)
 
 
@@ -89,6 +90,7 @@ def check(plan):
 
 
 @then("the plan is accepted")
+@then('the executability check returns "None"')
 def accepted(problem):
     assert problem is None
 
