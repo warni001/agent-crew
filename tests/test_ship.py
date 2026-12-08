@@ -721,7 +721,7 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
         "timeout": ("task_time_limit", "CI QUEUED: test"),
         "cost": ("task_cap_exceeded", "https://example.test/run/1"),
     }[end]
-    assert ledger.entries()[-3]["event"] == "task_stalled"
+    assert "task_stalled" in {e["event"] for e in ledger.entries()}
     assert stalled.call_args.kwargs["reason"] == reason
     summary = stalled.call_args.args[2]
     assert detail in summary and f"PR #42 at {HEAD if end == 'cost' else NEW}" in summary

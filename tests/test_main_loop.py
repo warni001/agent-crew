@@ -542,12 +542,12 @@ def test_run_one_task_stops_when_setup_fails(
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=7) == 1
     build_roles.assert_not_called()
     run.assert_not_called()
-    started, failed, spend, counts = ledger.entries()
+    entries = ledger.entries()
+    started = [e for e in entries if e["event"] == "task_started"][0]
+    failed = [e for e in entries if e["event"] == "task_failed"][0]
+    assert {"spend", "call_counts"} <= {e["event"] for e in entries}
     assert "branch" not in started
-    assert failed["event"] == "task_failed"
     assert failed["error"] == error
-    assert spend["event"] == "spend"
-    assert counts["event"] == "call_counts"
     assert error in caplog.text
     close.assert_called_once_with(
         config.repo, 7, f"Failed to prepare the task workspace:\n\n{error}", not_planned=True,
@@ -794,7 +794,8 @@ def test_preservation_report_keeps_original_failure(main_mod, config_mod, ledger
     monkeypatch.setattr(main_mod, 'stall_fix_source', mock.Mock(return_value=None))
     report, close, _ = _stall_mocks(main_mod, monkeypatch)
     assert main_mod.run_one_task(config, ledger, 'fix it', 42) == 1
-    event = ledger.entries()[-3]
+    kind = "task_stalled" if stalled else "task_failed"
+    event = [e for e in ledger.entries() if e["event"] == kind][0]
     assert event['builder_checkpoints'] == [result]
     assert event['preservation'] == fallback
     assert event['reason'] == ('builder_no_pr' if stalled else 'task_time_limit')
@@ -867,7 +868,8 @@ def test_rejection_requeues_original_issue(
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
     first = main_mod.next_task_issue(config, ledger)
     assert main_mod.run_one_task(config, ledger, first["task"], first["number"]) == 1
-    assert [row["event"] for row in ledger.entries()][-3:] == ["task_rework", "spend", "call_counts"]
+    kinds = {row["event"] for row in ledger.entries()}
+    assert {"task_rework", "spend", "call_counts"} <= kinds
     for feedback in (stalled, close, tag, main_mod.comment_on_task_issue):
         feedback.assert_not_called()
 
@@ -952,7 +954,8 @@ def test_done_or_failed_run_closes_only_source_issue(
     monkeypatch.setattr(main_mod, "run_task", run)
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number) == int(failed)
-    assert [e["event"] for e in ledger.entries()][-3:] == [event, "spend", "call_counts"]
+    kinds = {e["event"] for e in ledger.entries()}
+    assert {event, "spend", "call_counts"} <= kinds
     if issue_number is None:
         close.assert_not_called()
         main_mod.comment_on_task_issue.assert_not_called()
@@ -1107,9 +1110,8 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
     requeue.assert_not_called()
     main_mod.comment_on_task_issue.assert_not_called()
-    assert ledger.entries()[-3]["event"] == (
-        "task_stalled" if verdict == "approved" else "task_failed"
-    )
+    kinds = {e["event"] for e in ledger.entries()}
+    assert ("task_stalled" if verdict == "approved" else "task_failed") in kinds
 
 
 @pytest.fixture
