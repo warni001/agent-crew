@@ -260,7 +260,8 @@ On start it loads config from the environment only, reads its token
 from Key Vault `kv-agentcrew-wi3vr36i`, and picks up its next task
 from GitHub issues in this repo. Roles: Planner (GPT-6.2 Sol) plans,
 Builder (GPT-6.2 Sol) implements and opens the PR, Reviewer
-(GPT-6.2 Sol) reviews against Ponytail and signs off, and Merger
+(GPT-6 Luna) reviews against Ponytail and signs off, Auditor (GPT-6.2 Sol)
+checks builder failures against the planned behavior, and Merger
 (GPT-6.2 Sol) reports delivery status. See `docs/crew-instructions.md`
 for operating instructions and `ponytail.md` for coding rules.
 
@@ -295,9 +296,11 @@ GHCR push never uses the crew token. The flow is:
    runs the new image, and the smoke Job in the watch step is the
    proof the new image works — a Succeeded smoke execution plus a
    `smoke` ledger event means healthy, otherwise the watch rolls
-   back to the last good revision. The deploy job updates the app image only — the four Jobs keep
-   the image `deploy.sh` last applied (updating them on merge needs
-   the human workflow diff). Never deploy `:latest`: updating with an
+   back to the last good revision. On every merge to `main`, the deploy
+   job updates the app image and the crew (`ca-agent-crew-job`), liveness
+   (`ca-agent-crew-liveness`), and smoke (`ca-agent-crew-smoke`) Jobs.
+   Only the builder sandbox Job still keeps the image `deploy.sh` last
+   applied. Never deploy `:latest`: updating with an
    unchanged `:latest` string mints no new revision, and a `:latest`
    pull can resolve to a stale cached manifest. A sha tag can only
    ever point at one digest. An app deploy restarts the receiver
