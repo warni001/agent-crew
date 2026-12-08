@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ROLES = ("planner", "builder", "reviewer", "merger")
+ROLES = ("planner", "builder", "reviewer", "merger", "auditor", "diagnosis")
 
 
 def _header_lines(role: str) -> tuple[str, str, list[str]]:
@@ -32,13 +32,25 @@ def _header_lines(role: str) -> tuple[str, str, list[str]]:
             bullets.append(line[len("- "):])
         else:
             break
-    assert bullets, f"{role} skill must list at least one constraint"
+    assert any(bullet.strip() for bullet in bullets), (
+        f"{role} skill must list at least one constraint"
+    )
     return lines[0], lines[1], bullets
 
 
 @pytest.mark.parametrize("role", ROLES)
 def test_role_skill_starts_with_header(role):
     _header_lines(role)
+
+
+def test_header_rejects_blank_constraint(tmp_path, monkeypatch):
+    skill = tmp_path / "skills" / "auditor" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Role: Auditor\nGoal: Give a prescription\nConstraints:\n- \n", encoding="utf-8")
+    monkeypatch.setitem(_header_lines.__globals__, "REPO_ROOT", tmp_path)
+
+    with pytest.raises(AssertionError, match="must list at least one constraint"):
+        _header_lines("auditor")
 
 
 def test_merger_goal_states_delivery_reporting():

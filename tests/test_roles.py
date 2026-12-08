@@ -45,27 +45,6 @@ def test_merger_instructions_do_not_include_ponytail(roles_mod, ponytail_file):
     assert roles_mod.PONYTAIL_CHECKLIST not in roles_mod._role_instructions("merger")
 
 
-@pytest.mark.parametrize(
-    ("role", "description"),
-    [
-        (
-            "auditor",
-            "Description: Use this skill when deciding whether a builder failure calls "
-            "for a change to the test, plan, or implementation.",
-        ),
-        (
-            "diagnosis",
-            "Description: Use this skill when deciding whether stall evidence identifies "
-            "a defect in the crew loop.",
-        ),
-    ],
-    ids=["auditor", "diagnosis"],
-)
-def test_diagnostic_skill_starts_with_description(repo_root, role, description):
-    with (repo_root / "skills" / role / "SKILL.md").open(encoding="utf-8") as skill:
-        assert skill.readline().startswith(description)
-
-
 @pytest.mark.parametrize("role", ["auditor", "diagnosis"])
 @pytest.mark.parametrize("reply_kind", ["valid", "non-JSON", "invalid fields"])
 def test_diagnostic_turn_loads_skill_and_validates_reply(
