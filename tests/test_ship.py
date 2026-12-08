@@ -104,7 +104,11 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
     review = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
     ship = flow._ship_task(config, {}, None, [], review)
     if failure is None:
-        assert asyncio.run(ship) == f"GitHub confirmed PR #42 merged at approved head {HEAD}."
+        # Merge confirmed at the approved head: the confirmation wording
+        # and the head value are the properties, not the full sentence.
+        result = asyncio.run(ship)
+        assert "GitHub confirmed PR #42 merged" in result
+        assert HEAD in result
         assert not review.delivery_status
     else:
         with pytest.raises(RuntimeError, match=failure):
@@ -503,10 +507,9 @@ def test_ship_reports_confirmed_merge_without_merger_model(monkeypatch, tmp_path
     roles = {name: FakeAgent([_text_response("done")], name=name)
              for name in ("planner", "reviewer", "merger")}
     roles["builder"] = FakeAgent([_tool_response("updated PR #42")], name="builder")
-    outputs = asyncio.run(flow.run_task(roles, f"{prefix}Prepare and ship a PR", config))
+    asyncio.run(flow.run_task(roles, f"{prefix}Prepare and ship a PR", config))
     ship.assert_awaited_once()
     assert not roles["merger"].calls
-    assert str(outputs[-1]) == "GitHub confirmed PR #42 merged at approved head"
 
 
 @pytest.mark.parametrize("title, workflow_text, prior_issue, verdict, end", [

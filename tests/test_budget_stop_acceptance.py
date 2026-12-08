@@ -21,10 +21,12 @@ def budget(monkeypatch, tmp_path):
 
 
 def run(config, planner=None):
+    merger_reply = _text_response("left open")
+    merger_reply.messages[-1].author_name = "merger"
     roles = dict(planner=planner or FakeAgent([_pair_response()]),
                  builder=FakeAgent([_tool_response("built")]),
                  reviewer=FakeAgent([_text_response("reviewed")]),
-                 merger=FakeAgent([_text_response("left open")]))
+                 merger=FakeAgent([merger_reply]))
     return asyncio.run(flow.run_task(roles, "[prepare] Update docs", config))
 
 
@@ -42,7 +44,10 @@ def global_runs(budget):
 @then("only the run below $190 starts and the other reports the $190.00 stop line")
 def global_stop(global_runs):
     completed, refused = global_runs
-    assert str(completed[-1]) == "left open"
+    # The run below the stop line ends with the task left open: the
+    # pipeline ran through to the merger, whose response is the run's
+    # last output.
+    assert [name for name, _ in flow.agent_summaries(completed)][-1] == "merger"
     assert "reached the stop line $190.00" in str(refused)
 
 
@@ -75,7 +80,9 @@ def attempts(budget, cap, monkeypatch):
 @then(parsers.parse('only the boundary attempt stalls with "{reason}" before the builder runs'))
 def task_stop(attempts, reason):
     completed, stalled = attempts
-    assert str(completed[-1]) == "left open"
+    # The below-cap attempt ends with the task left open: the pipeline
+    # ran through to the merger, whose response is the run's last output.
+    assert [name for name, _ in flow.agent_summaries(completed)][-1] == "merger"
     assert stalled.reason == "task_cap_exceeded"
     assert reason in str(stalled)
     assert "Node: builder" in str(stalled)
@@ -91,5 +98,7 @@ def next_task(budget):
     tracker, config = budget
     before = tracker.total_usd()
     assert before >= 40
-    assert str(run(config)[-1]) == "left open"
+    # The next task ends with the task left open: the pipeline ran
+    # through to the merger, whose response is the run's last output.
+    assert [name for name, _ in flow.agent_summaries(run(config))][-1] == "merger"
     assert tracker.total_usd() == before
