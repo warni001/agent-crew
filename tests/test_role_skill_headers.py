@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ROLES = ("planner", "builder", "reviewer", "merger")
+ROLES = ("planner", "builder", "reviewer", "merger", "auditor", "diagnosis")
 
 
 def _header_lines(role: str) -> tuple[str, str, list[str]]:
