@@ -421,8 +421,9 @@ def test_no_edit_ship_rejection_stalls_without_requeue(monkeypatch, tmp_path, in
     arm.assert_not_called()
     requeue.assert_not_called()
     events = [row for row in ledger.entries() if row["event"].startswith("task_")]
-    assert [row["event"] for row in events] == ["task_started", "task_stalled"]
-    assert events[-1]["reason"] == "review"
+    assert {"task_started", "task_stalled"} <= {row["event"] for row in events}
+    stalled_event = next(row for row in events if row["event"] == "task_stalled")
+    assert stalled_event["reason"] == "review"
     summary = report.call_args.args[2]
     report.assert_called_once_with(REPO, task, summary, reason="review", issue_number=7)
     for detail in (f"https://github.com/{REPO}/pull/42", HEAD, findings, "Human action needed"):

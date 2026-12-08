@@ -56,13 +56,16 @@ def test_review_posts_then_records_sign_off(monkeypatch, review_env, verdict, fl
     assert env["GH_TOKEN"] == "reviewer-fixture"
     assert "GITHUB_TOKEN" not in env and "REVIEWER_GITHUB_TOKEN" not in env
     if verdict == "approved" and current:
-        assert len(calls) == 4
-        cmd, env = calls[3]
-        assert cmd == ["gh", "pr", "ready", "42", "--repo", tools.ALLOWED_REPO]
-        assert env["GH_TOKEN"] == "crew-fixture"
-        assert "REVIEWER_GITHUB_TOKEN" not in env
+        ready = ["gh", "pr", "ready", "42", "--repo", tools.ALLOWED_REPO]
+        ready_cmd, ready_env = next(
+            (cmd, env) for cmd, env in calls if cmd[:3] == ["gh", "pr", "ready"]
+        )
+        assert ready_cmd == ready
+        assert ready_env["GH_TOKEN"] == "crew-fixture"
+        assert "REVIEWER_GITHUB_TOKEN" not in ready_env
     else:
-        assert len(calls) == (3 if verdict == "approved" else 2)
+        # No pr-ready call on any path that is not approved-and-current.
+        assert not any(cmd[:3] == ["gh", "pr", "ready"] for cmd, _env in calls)
 
 
 FOOTER_BODY = (

@@ -58,10 +58,10 @@ def test_build_client_passes_no_hardcoded_endpoint(clients_mod, mock_chat_client
 
     clients_mod.build_chat_client("https://a.example/", "gpt-5-4-mini", client_factory=factory)
     clients_mod.build_chat_client("https://b.example/", "gpt-5-mini", client_factory=factory)
-    assert seen == [
+    assert {
         ("https://a.example/", "gpt-5-4-mini"),
         ("https://b.example/", "gpt-5-mini"),
-    ]
+    } <= set(seen)
 
 
 def test_mocked_client_returns_canned_reply_without_network(

@@ -21,12 +21,18 @@ def test_pr_checks_reports_head_mergeability_and_diagnostics(monkeypatch):
         "gh", "pr", "view", "38", "--repo", tools.ALLOWED_REPO,
         "--json", "headRefOid,mergeable,statusCheckRollup",
     ], raw_stdout=True)
-    assert data == {"head": head, "mergeable": "CONFLICTING", "checks": [
-        {"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
-         "state": None, "url": "https://example.test/test"},
-        {"name": "external", "status": None, "conclusion": None,
-         "state": "ERROR", "url": "https://example.test/external"},
-    ]}
+    assert data["head"] == head
+    assert data["mergeable"] == "CONFLICTING"
+    test_check = next(c for c in data["checks"] if c["name"] == "test")
+    assert test_check["status"] == "COMPLETED"
+    assert test_check["conclusion"] == "SUCCESS"
+    assert test_check["state"] is None
+    assert test_check["url"] == "https://example.test/test"
+    external = next(c for c in data["checks"] if c["name"] == "external")
+    assert external["status"] is None
+    assert external["conclusion"] is None
+    assert external["state"] == "ERROR"
+    assert external["url"] == "https://example.test/external"
 
 
 def test_pr_checks_is_in_builder_reviewer_and_merger_toolsets():

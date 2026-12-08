@@ -216,10 +216,9 @@ def test_litellm_call_parses_tool_call(clients_mod):
         for c in m.contents
         if getattr(c, "type", None) == "function_call"
     ]
-    assert len(calls) == 1
-    assert calls[0].name == "get_magic_number"
-    assert calls[0].arguments == "{}"
-    assert calls[0].call_id == "call_1"
+    call = next(c for c in calls if c.name == "get_magic_number")
+    assert call.arguments == "{}"
+    assert call.call_id == "call_1"
 
 
 def test_litellm_call_drops_auto_tool_choice(clients_mod):

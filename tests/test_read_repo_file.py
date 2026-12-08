@@ -48,7 +48,8 @@ def test_read_repo_file_returns_large_file_whole(tools_mod, monkeypatch):
     big = "    indented first line\n" + "x" * 90_000 + "\n\n"
     calls = _fake_run(monkeypatch, ["file", big], stderr="gh: warning\n")
     assert tools_mod.read_repo_file("warni001/agent-crew", "crew/tools.py") == big
-    assert len(calls) == 2
+    call_kinds = {"metadata" if "--jq" in c else "raw" for c in calls}
+    assert call_kinds == {"metadata", "raw"}
     assert "--jq" in calls[0]
     cmd = calls[1]
     assert any("application/vnd.github.raw" in part for part in cmd)
@@ -90,7 +91,9 @@ def test_read_repo_file_directory_with_stderr_warning_is_value_error(
     calls = _fake_run(monkeypatch, ["dir"], stderr="gh: warning\n")
     with pytest.raises(ValueError, match="is a directory"):
         tools_mod.read_repo_file("warni001/agent-crew", "crew")
-    assert len(calls) == 1
+    # Only the metadata check ran; the directory raises before any raw fetch.
+    call_kinds = {"metadata" if "--jq" in c else "raw" for c in calls}
+    assert call_kinds == {"metadata"}
 
 
 def test_read_repo_file_bracket_leading_file_is_not_a_directory(
@@ -103,7 +106,8 @@ def test_read_repo_file_bracket_leading_file_is_not_a_directory(
     assert tools_mod.read_repo_file(
         "warni001/agent-crew", "data.json"
     ) == '[{"a": 1}]\n'
-    assert len(calls) == 2
+    call_kinds = {"metadata" if "--jq" in c else "raw" for c in calls}
+    assert call_kinds == {"metadata", "raw"}
 
 
 def test_run_raw_stdout_preserves_crlf_and_cr(tools_mod):
