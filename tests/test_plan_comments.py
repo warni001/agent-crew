@@ -77,6 +77,7 @@ def test_first_plan_posts_comment(monkeypatch, tmp_path):
     builder.run = recording_run
     outputs = _run(roles, "[prepare] Do the task", config, review, comment=record)
     assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
+    # Only the first plan posts: reject duplicate or unsolicited comments.
     assert len(posted) == 1
     # The plan comment lands before the builder's first call.
     assert timeline[0][0] == "comment" and timeline[1] == "builder"
@@ -107,6 +108,7 @@ def test_audit_prescription_posts_before_amended_plan(monkeypatch, tmp_path):
     outputs = _run(roles, "[prepare] Do the task", config, review, audit=audit, comment=record)
     assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert audit.await_count == 1
+    # Only the two plans and prescription post: reject duplicate or unsolicited comments.
     assert len(posted) == 3
     # The first plan posts before the builder runs; the prescription
     # posts after the builder fails, before the amended plan.
@@ -152,6 +154,7 @@ def test_amended_plan_after_loop_diagnosis_posts_comment(monkeypatch, tmp_path):
     assert [name for name, _ in flow.agent_summaries(outputs[-1:])] == ["merger"]
     assert audit.await_count == 1  # the repeat failure was caught by the loop check, not audited
     assert diagnose.await_count == 1
+    # Only the three plans and prescription post: reject duplicate or unsolicited comments.
     assert len(posted) == 4
     first_plan, prescription, after_audit, after_loop = posted
     assert first_plan.startswith("## Plan 1 — first plan (builder attempt 1)\n\n")

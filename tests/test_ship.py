@@ -81,6 +81,7 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
             return Mock(returncode=1, communicate=Mock(return_value=(json.dumps(data).encode(),
                                                                      f"gh: {error}\n".encode())))
         elif "PUT" in cmd:
+            # The merge PUT is call 11: reject extra pre-merge round trips.
             assert merged is not None and len(calls) == 11
             assert cmd == merge_cmd
             if failure == "Head SHA changed after preflight":
@@ -116,6 +117,7 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
     assert review.merged is (merged is True)
     watch.assert_not_awaited()
     assert calls.count(merge_cmd) == (merged is not None)
+    # Only the verified path gets the fallback revalidation read; reject extra PR views.
     assert sum(cmd[:4] == ["gh", "pr", "view", "42"] for cmd in calls) == (3 if verified else 2)
 
 
@@ -257,6 +259,7 @@ def test_watch_polls_then_disarms_on_blockers(monkeypatch, conflict):
     # rounds: no extra round trips.
     assert len(calls) == 6
     assert findings[0] == ("Merge conflict with main" if conflict else "CI FAILURE: test")
+    # Reject extra findings from human comments or stale heads.
     assert len(findings) == 2 and "fix this" in findings[1]
 
 
@@ -469,7 +472,9 @@ def test_empty_plan_cannot_select_existing_pr(monkeypatch, task):
              "merger": FakeAgent([_text_response("done")])}
     outputs = asyncio.run(flow.run_task(roles, task, CONFIG))
     assert "done" in str(outputs[-1])
+    # Reject any further replan after replacing the empty plan.
     assert len(roles["planner"].calls) == 2
+    # Reject a duplicate build on the replacement plan.
     assert len(roles["builder"].calls) == 1
     view.assert_not_called()
 
@@ -710,6 +715,7 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
     monkeypatch.setattr(tools, "merge_pr", arm := Mock())
 
     assert main.run_one_task(config, ledger, "[prepare] Prepare a PR", issue_number=7) == (end != "green")
+    # Reject a second repair; the single repair reuses the build session.
     assert len(builder.calls) == 2 and builder.sessions[0] is builder.sessions[1]
     assert "CI FAILURE: test https://example.test/run/1" in builder.calls[1][0].text
     arm.assert_not_called()
@@ -733,7 +739,10 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
         "timeout": ("task_time_limit", "CI QUEUED: test"),
         "cost": ("task_cap_exceeded", "https://example.test/run/1"),
     }[end]
-    assert "task_stalled" in {e["event"] for e in ledger.entries()}
+    # Reject conflicting terminal outcomes and duplicate writes of the same outcome.
+    terminal = [e["event"] for e in ledger.entries()
+                if e["event"] in ("task_finished", "task_stalled", "task_failed")]
+    assert terminal == ["task_stalled"]
     assert stalled.call_args.kwargs["reason"] == reason
     summary = stalled.call_args.args[2]
     assert detail in summary and f"PR #42 at {HEAD if end == 'cost' else NEW}" in summary
