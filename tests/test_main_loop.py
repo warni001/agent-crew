@@ -517,7 +517,7 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
     assert len(seen) == 1
     prompt = seen[0]
     assert prompt.splitlines()[0] == "do the thing"
-    assert "Work on branch: crew/task-7" in prompt
+    assert prompt.partition("Work on branch:")[2].split()[:1] == ["crew/task-7"]
     assert "checked out for this task" in prompt
     assert "do not create another branch" in prompt
     started = [e for e in ledger.entries() if e["event"] == "task_started"][0]

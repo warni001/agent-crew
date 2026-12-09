@@ -236,7 +236,7 @@ def check_baseline_sites(scoped):
         assert len(seen) == 1
         prompt = seen[0]
         assert prompt.splitlines()[0] == "do the thing"
-        assert "Work on branch: crew/task-7" in prompt
+        assert prompt.partition("Work on branch:")[2].split()[:1] == ["crew/task-7"]
         assert "checked out for this task" in prompt
         assert "do not create another branch" in prompt
     ''')
@@ -263,14 +263,13 @@ def check_baseline_sites(scoped):
         assert edited["rationale"] == "Edited reason"
     ''')
     scoped("sandbox", "test_sandbox_lifecycle_through_shipping", '''
-        # Reject an extra build or repair, and check which turns share a session.
-        assert len(builder.calls) == 3
+        # The replacement build gets a fresh session; the repair reuses it.
         assert builder.sessions[0] is not builder.sessions[1]
         assert builder.sessions[2] is builder.sessions[1]
     ''')
     scoped("sandbox", "test_preserves_failed_builder_work_before_teardown", '''
         # Repeated observations are fine; reject auditing a second head before teardown.
-        assert audit_heads and len(set(audit_heads)) == 1
+        assert len(set(audit_heads)) == 1
     ''')
 
 
@@ -366,12 +365,11 @@ def check_deliberate_keeps(scoped):
         # no retry after a sandbox failure.
         assert len(builder.calls) == 1
     ''')
-    # The exact three-turn guard stays; the separately scoped session check now checks identity.
+    # The three-turn count stays; only the session half of the old compound assertion changes.
     scoped("sandbox", lifecycle, '''
         # Three builder turns (empty, build, repair) on two
         # sessions: each new builder invocation gets a fresh
         # session, and the repair reuses the build's session.
-        # Reject an extra build or repair, and check which turns share a session.
         assert len(builder.calls) == 3
     ''')
     scoped("table_ledger", "test_repair_shell_audit_and_counts_in_jsonl", '''
