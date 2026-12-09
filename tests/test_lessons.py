@@ -17,13 +17,17 @@ def test_active_lessons_resolve_state_before_capping(tmp_path):
     ledger.record_lesson(other, "0", "Other correction", "Other reason")
     ledger.record_lesson(repo, "0", "Edited correction", "Edited reason")
     ledger.retire_lesson(repo, "6", "Enforced in code")
-    assert ledger.entries()[-1]["reason"] == "Enforced in code"
+    # Check the matching retirement, regardless of its append position.
+    retirement = next(row for row in ledger.entries() if row["event"] == "lesson_retired"
+                      and row["repo"] == repo and row["lesson_id"] == "6")
+    assert retirement["reason"] == "Enforced in code"
     reopened = Ledger(ledger.path)
     lessons = reopened.active_lessons(repo)
     assert [row["lesson_id"] for row in lessons] == ["0", "5", "4", "3", "2"]
-    assert lessons[0] == {
-        "lesson_id": "0", "correction": "Edited correction", "rationale": "Edited reason",
-    }
+    # Check the edited payload by ID, without pinning unrelated fields.
+    edited = next(row for row in lessons if row["lesson_id"] == "0")
+    assert edited["correction"] == "Edited correction"
+    assert edited["rationale"] == "Edited reason"
     assert [row["lesson_id"] for row in reopened.active_lessons(repo, limit=None)] == [
         "0", "5", "4", "3", "2", "1",
     ]

@@ -191,7 +191,10 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
             # Three builder turns (empty, build, repair) on two
             # sessions: each new builder invocation gets a fresh
             # session, and the repair reuses the build's session.
-            assert len(builder.calls) == 3 and len(set(map(id, builder.sessions))) == 2
+            # Reject an extra build or repair, and check which turns share a session.
+            assert len(builder.calls) == 3
+            assert builder.sessions[0] is not builder.sessions[1]
+            assert builder.sessions[2] is builder.sessions[1]
             arm.assert_called_once_with(config.repo, 42, new)
         else:
             assert events == [old] and not builder.calls
@@ -426,7 +429,7 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         return
     if mode in ('retry-red', 'retry-exception'):
         assert attempts == 2
-        # The audit ran on a single head.
+        # Repeated observations are fine; reject auditing a second head before teardown.
         assert audit_heads and len(set(audit_heads)) == 1
         if mode == 'retry-red':
             assert failure.value.reason == 'task_loop_detected'

@@ -110,21 +110,26 @@ def test_verify_only_findings_route_back_to_planner(monkeypatch, tmp_path):
                           verdict="approved", head_sha=HEAD)
         return _text_response("review complete")
 
+    merger_reply = _text_response("merger did its part")
+    merger_reply.messages[-1].author_name = "merger"
     roles = {
         "planner": FakeAgent([_text_response("Verify PR #42"),
                               _pair_response("fix the PR")], name="planner"),
         "builder": FakeAgent([_tool_response("builder fixed it")], name="builder"),
         "reviewer": Mock(run=review),
-        "merger": FakeAgent([_text_response("merger did its part")], name="merger"),
+        "merger": FakeAgent([merger_reply], name="merger"),
     }
     outputs = asyncio.run(flow.run_task(
         roles, "[prepare] Give the auditor skill a Role header", config,
         review=attempt, comment=lambda repo, issue, body: comments.append(body)))
-    assert str(outputs[-1]) == "merger did its part"
+    # Check who completed the flow, not the wording of the reply.
+    assert [name for name, _ in flow.agent_summaries(outputs)][-1] == "merger"
+    # Reject any replan beyond the one prompted by the findings.
     assert len(roles["planner"].calls) == 2
     second_input = " ".join(
         c.text for m in roles["planner"].calls[1] for c in m.contents if c.type == "text")
     assert FINDINGS in second_input
+    # Reject a duplicate build after the findings-driven replan.
     assert len(roles["builder"].calls) == 1
     assert calls["review"] == 2
     assert ("reviewer", "planner", "reviewer_verify_insufficient: " + FINDINGS) in attempt.transitions
@@ -155,5 +160,6 @@ def test_verify_only_bad_declaration_replans(monkeypatch, tmp_path, bad_pr):
         asyncio.run(flow.run_task(
             roles, "Give the auditor skill a Role header", config, review=attempt))
     assert err.value.reason == "planner_question"
+    # The one replan escalates; another planner turn would be extra work.
     assert len(roles["planner"].calls) == 2
     roles["builder"].run.assert_not_called()

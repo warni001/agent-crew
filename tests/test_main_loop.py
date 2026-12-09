@@ -273,6 +273,7 @@ def test_heartbeat_requires_verified_change_and_stays_released(
     monkeypatch.setattr(main_mod, "default_task_done", lambda repo: False)
     assert main_mod.next_task_issue(config, ledger)["number"] is None
     assert ledger.heartbeat_checkpoint(42, prefix)["phase"] == "released"
+    # One audit write per exercised poll: reject missing or duplicate writes.
     assert sum(row["event"] == "heartbeat_poll" for row in ledger.entries()) == 5
     calls = probe.call_count
     monkeypatch.setattr(main_mod, "default_task_done", lambda repo: True)
@@ -512,11 +513,13 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
     monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=7) == 0
     ensure.assert_called_once_with("crew/task-7", path)
-    assert seen == [
-        "do the thing\n\nWork on branch: crew/task-7 (already created and "
-        "checked out for this task — do not create another branch; "
-        "confirm with `git branch --show-current` if unsure)."
-    ]
+    # A duplicate workflow invocation would execute the task twice.
+    assert len(seen) == 1
+    prompt = seen[0]
+    assert prompt.splitlines()[0] == "do the thing"
+    assert "Work on branch: crew/task-7" in prompt
+    assert "checked out for this task" in prompt
+    assert "do not create another branch" in prompt
     started = [e for e in ledger.entries() if e["event"] == "task_started"][0]
     assert started["task"] == "do the thing"
     assert started["branch"] == "crew/task-7"
@@ -991,8 +994,12 @@ def test_done_or_failed_run_closes_only_source_issue(
     monkeypatch.setattr(main_mod, "run_task", run)
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number) == int(failed)
-    kinds = {e["event"] for e in ledger.entries()}
-    assert {event, "spend", "call_counts"} <= kinds
+    rows = ledger.entries()
+    assert {"spend", "call_counts"} <= {e["event"] for e in rows}
+    # Reject conflicting terminal outcomes and duplicate writes of the same outcome.
+    terminal = [e["event"] for e in rows
+                if e["event"] in ("task_finished", "task_stalled", "task_failed")]
+    assert terminal == [event]
     if issue_number is None:
         close.assert_not_called()
         main_mod.comment_on_task_issue.assert_not_called()
@@ -1151,8 +1158,10 @@ def test_unverified_verdict_cannot_finish_or_requeue(
     assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
     requeue.assert_not_called()
     main_mod.comment_on_task_issue.assert_not_called()
-    kinds = {e["event"] for e in ledger.entries()}
-    assert ("task_stalled" if verdict == "approved" else "task_failed") in kinds
+    # Reject conflicting terminal outcomes and duplicate writes of the same outcome.
+    terminal = [e["event"] for e in ledger.entries()
+                if e["event"] in ("task_finished", "task_stalled", "task_failed")]
+    assert terminal == ["task_stalled" if verdict == "approved" else "task_failed"]
 
 
 @pytest.fixture
