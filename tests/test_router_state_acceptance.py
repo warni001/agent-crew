@@ -233,3 +233,26 @@ def one_test_pins_mapping_and_suite_passes(context, count):
         )
     # The suite passing is established by this module itself running green
     # under pytest; a failure anywhere in it fails this step's run.
+
+
+def test_pick_next_agent_walks_the_table(monkeypatch):
+    """The table drives routing: replacing it changes the decision.
+
+    Regression for the Copilot review of #426 — pick_next_agent used
+    to hard-code the three branches and never read TRANSITIONS, so
+    the table could drift from the routing without any test failing.
+    """
+    import crew.router as router_mod
+
+    marker = {
+        "name": "marker",
+        "state": "any state",
+        "decide": lambda state: {
+            "agent": "merger",
+            "builder_invocations": 0,
+            "findings": [],
+            "purpose": "marker",
+        },
+    }
+    monkeypatch.setattr(router_mod, "TRANSITIONS", [marker])
+    assert router_mod.pick_next_agent({})["agent"] == "merger"
