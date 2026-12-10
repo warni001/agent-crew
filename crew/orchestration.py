@@ -1368,16 +1368,34 @@ def _delegation_message(role: str, objective: str, output_format: str,
     return _user_message("\n".join(lines))
 
 
-async def _run_reviewer(agent, previous, session, review, config, outputs):
-    target = review.target
-    try:
-        review.before = len(review_ledger(config.ledger_path).sign_offs(target.number))
-    except (OSError, ValueError, AttributeError) as exc:
-        raise TaskStalled("review_unavailable", str(exc), outputs) from exc
-    messages = _input_messages(previous)
+def _builder_final_text(previous: Any) -> Any | None:
+    """The builder's final text message, without its tool transcript:
+    the last message whose contents are all text. A response with no
+    text message falls back to its text as a single user message, so
+    the reviewer still has something to review."""
+    for message in reversed(getattr(previous, "messages", None) or []):
+        contents = getattr(message, "contents", None) or []
+        if contents and all(getattr(c, "type", None) == "text" for c in contents):
+            return message
+    text = str(previous)
+    return _user_message(text) if text else None
+
+
+def _curated_reviewer_input(previous: Any, plan_text: str | None,
+                            target: Any, decisions: dict[str, str] | None,
+                            issue_number: int | None) -> list[Any]:
+    """The reviewer's working context (issue #420): the plan, the
+    verified PR, the builder's final text, and the failing-test
+    decisions — never the builder's raw tool call/result pairs.
+    The transcript stays in the run record and the container log,
+    where it belongs; it stops being the reviewer's working context.
+    """
+    messages: list[Any] = []
+    if plan_text:
+        messages.append(_user_message(f"Plan:\n{plan_text}"))
     issue_line = (
-        f"Source issue: #{review.issue_number}."
-        if review.issue_number is not None else ""
+        f" Source issue: #{issue_number}."
+        if issue_number is not None else ""
     )
     # The delegation message replaces the old appended instruction:
     # it carries the same facts (branch, PR, head, moved-head stop),
@@ -1396,6 +1414,26 @@ async def _run_reviewer(agent, previous, session, review, config, outputs):
         ),
         extra=issue_line,
     ))
+    if (final_text := _builder_final_text(previous)) is not None:
+        messages.append(final_text)
+    if decisions:
+        lines = "\n".join(
+            f"- {node}: {decisions[node]}" for node in sorted(decisions)
+        )
+        messages.append(_user_message(f"Failing-test decisions:\n{lines}"))
+    return messages
+
+
+async def _run_reviewer(agent, previous, session, review, config, outputs,
+                        plan_text: str | None = None,
+                        decisions: dict[str, str] | None = None):
+    target = review.target
+    try:
+        review.before = len(review_ledger(config.ledger_path).sign_offs(target.number))
+    except (OSError, ValueError, AttributeError) as exc:
+        raise TaskStalled("review_unavailable", str(exc), outputs) from exc
+    messages = _curated_reviewer_input(
+        previous, plan_text, target, decisions, review.issue_number)
     with tools.review_task_issue(review.issue_number, target):
         response = await agent.run(messages=messages, session=session)
     _count_response_tool_calls(response)
@@ -1703,11 +1741,14 @@ async def _run_task(
     previous agent's response messages — the same last-agent-only
     passing the old SequentialBuilder did, which is what keeps a
     foreign tool transcript out of the next agent's chain. The
-    planner gets the task string; every later agent gets the
-    previous response's messages verbatim (matched call+result
-    pairs intact, never an orphan function_result), with the
-    router's delegation message prepended first: objective, output
-    format, boundaries, composed in code from structured fields.
+    planner gets the task string; the builder gets the previous
+    response's messages verbatim (matched call+result pairs
+    intact, never an orphan function_result), with the router's
+    delegation message prepended first: objective, output format,
+    boundaries, composed in code from structured fields. The
+    reviewer gets a curated handoff instead — plan, verified PR,
+    builder's final text, failing-test decisions, no raw tool
+    transcript.
     Planner and Builder also get the same labeled lesson snapshot
     as a separate user message, not as part of the handoff.
 
@@ -2146,7 +2187,8 @@ async def _run_task(
             agent = roles["reviewer"]
             session = agent.create_session()
             try:
-                response = await _run_reviewer(agent, previous, session, review, config, outputs)
+                response = await _run_reviewer(agent, previous, session, review, config, outputs,
+                                               plan_text=plan_text, decisions=pytest_decisions)
             except TaskLimitExceeded as exc:
                 raise cap_stall(exc) from exc
             outputs.append(response)
