@@ -10,6 +10,14 @@
 #   - Run on your Mac (where `az` lives), not on the assistant VM.
 #
 # What it does:
+#   0. Pulls the current checkout (git pull --rebase) before anything
+#      else, so the template deployed is the latest main, not whatever
+#      this checkout last pulled (Dec 10, 2026: a run deployed the
+#      pre-#443 template because the checkout was stale). The pull
+#      targets the repo root — the script cds into infra/ below, so
+#      it must happen before that cd. A failed pull stops the run
+#      loudly and deploys nothing; it never rewrites history,
+#      stashes, or discards local changes to make the pull succeed.
 #   1. Creates the resource group (before the deploy SP step — the
 #      Contributor role assignment needs the resource group to exist).
 #   2. Ensures the deploy service principal `github-agent-crew-deploy`
@@ -36,16 +44,22 @@
 #      (CREW_CONTAINER_IMAGE overrides it), and model capacities come
 #      from the environment (GPT_SOL_CAPACITY, GPT_MINI_CAPACITY,
 #      GPT_LUNA_CAPACITY, GPT_ASTRA_CAPACITY, CLAUDE_CAPACITY). Before
-#      deploying, the script lists the live model deployments: when
-#      all of them already match the template, the model step is
-#      skipped (deployModels=false) — a re-PUT touches the deployment
-#      even when nothing changed, and steady-state runs should not
-#      re-deploy the models. Otherwise the full deploy runs, with the
-#      GPT deployments chained in main.bicep so one run installs all
-#      of them in order. A deployment that reports Failed does not stop
-#      the script by itself: the RequestConflict tolerance below is
-#      kept as a safety net, and the script continues unless some
-#      operation failed for another reason.
+#      deploying, the script lists the live model deployments and
+#      compares each one with the template: a GPT model that already
+#      matches is skipped with its per-model toggle (deployMini /
+#      deploySol / deployLuna / deployAstra = false for that model
+#      only), and only the models that differ or are missing are
+#      deployed — a re-PUT touches the deployment even when nothing
+#      changed, and steady-state runs should not re-deploy the models
+#      that are already right. When all of them already match, the
+#      model step is skipped entirely (deployModels=false). Sonnet has
+#      no per-model toggle, so a Sonnet mismatch means a full deploy
+#      (all models re-PUT). The GPT deployments are chained in
+#      main.bicep so one run installs all of them in order. A
+#      deployment that reports Failed does not stop the script by
+#      itself: the RequestConflict tolerance below is kept as a safety
+#      net, and the script continues unless some operation failed for
+#      another reason.
 #   6. Stores the crew's classic PAT (repo scope) in the Key Vault as
 #      foundry-agent-crew-gh-pat-repo — from GITHUB_CREW_TOKEN in the
 #      environment (or a repo-root .env, never committed). Warns and
@@ -77,6 +91,22 @@ if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--prepare-ledger" ]; }; then
   exit 2
 fi
 PREPARE_LEDGER="${1:-}"
+
+# Pull first: deploy the template from the latest checkout, not a
+# stale one (Dec 10, 2026: a run deployed the pre-#443 template
+# because the checkout had not been pulled). The pull targets the
+# repo root — the script cds into infra/ below, so it must happen
+# here, not there. Same shape as resume-bot's deploy-bot.sh
+# (git pull --rebase at the top). A failed pull stops the run loudly
+# and deploys nothing: a dirty tree, a divergence, no remote, or a
+# copy that is not a git checkout all fail here, and the script never
+# rewrites history, stashes, or discards local changes to force the
+# pull through.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if ! git -C "$REPO_ROOT" pull --rebase; then
+  echo "error: git pull --rebase failed in $REPO_ROOT — the checkout may be dirty, diverged, or not a git checkout, or the remote may be unreachable. Nothing was deployed; fix the checkout and re-run." >&2
+  exit 1
+fi
 
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-agent-crew}"
 LOCATION="${LOCATION:-westus3}"
@@ -280,23 +310,29 @@ fi
 # Check-first: compare the live model deployments with the template
 # before deploying. main.bicep manages four GPT deployments (mini,
 # sol, luna, astra) and one Claude deployment (sonnet, on a separate
-# account). When every one of them already matches the template —
-# same model, version, SKU, and capacity — the model step is skipped
-# (deployModels=false): a re-PUT touches the deployment even when
+# account). Each GPT model is compared on its own — same model,
+# version, SKU, and capacity — and a model that already matches is
+# skipped with its per-model toggle (deployMini/deploySol/deployLuna/
+# deployAstra=false): a re-PUT touches the deployment even when
 # nothing changed, so steady-state runs should not re-deploy the
-# models at all, and skipping the model step makes the run faster.
-# The desired values are read from main.bicep and main.bicepparam
-# (capacities via the same environment variables the bicepparam
-# reads), not hardcoded here — a future template change flows
-# through the same comparison. Fail safe: any unreadable list, or
-# any mismatch, means a full deploy. deepseek-v4 exists live but is
-# not in the template, so it is ignored here.
+# models that are already right, and a run that installs one new
+# model no longer re-PUTs the other three. When every one of them
+# already matches, the model step is skipped entirely
+# (deployModels=false). Sonnet has no per-model toggle, so a Sonnet
+# mismatch means a full deploy with no per-model flags. The desired
+# values are read from main.bicep and main.bicepparam (capacities via
+# the same environment variables the bicepparam reads), not hardcoded
+# here — a future template change flows through the same comparison.
+# Fail safe: any unreadable list, or any template that cannot be
+# read, means a full deploy. deepseek-v4 exists live but is not in
+# the template, so it is ignored here.
 models_match_template() {
   # $1: live GPT deployments JSON; $2: live Claude deployments JSON
-  # (empty when the Claude account does not exist yet). Prints
-  # "all-match" when every template-managed deployment matches live,
-  # otherwise one line per mismatch. Exits non-zero when the template
-  # cannot be read, so the caller runs a full deploy.
+  # (empty when the Claude account does not exist yet). Prints one
+  # line per template-managed deployment — "<key> match",
+  # "<key> mismatch: <detail>", or "sonnet not-wanted" when Sonnet
+  # is not wanted — and exits non-zero when the template cannot be
+  # read, so the caller runs a full deploy.
   python3 - "$1" "$2" <<'PYEOF'
 import json, os, re, sys
 
@@ -348,31 +384,34 @@ def desired(block):
         "capacity": capacity_of(block),
     }
 
-# (resource, live deployments): the four GPT deployments plus Sonnet
-# on its own account. Sonnet is only wanted when the organization
-# name is set — otherwise the template skips it and so does this
-# check, so a skip never strands a Sonnet that should be installed.
+# (key, resource, live deployments): the four GPT deployments plus
+# Sonnet on its own account. Sonnet is only wanted when the
+# organization name is set — otherwise the template skips it and so
+# does this check, so a skip never strands a Sonnet that should be
+# installed.
 wanted = [
-    ("miniDeployment", live_gpt),
-    ("solDeployment", live_gpt),
-    ("lunaDeployment", live_gpt),
-    ("astraDeployment", live_gpt),
+    ("mini", "miniDeployment", live_gpt),
+    ("sol", "solDeployment", live_gpt),
+    ("luna", "lunaDeployment", live_gpt),
+    ("astra", "astraDeployment", live_gpt),
 ]
-if os.environ.get("CLAUDE_ORGANIZATION_NAME"):
-    wanted.append(("sonnetDeployment", live_claude))
+sonnet_wanted = bool(os.environ.get("CLAUDE_ORGANIZATION_NAME"))
+if sonnet_wanted:
+    wanted.append(("sonnet", "sonnetDeployment", live_claude))
 
 try:
-    mismatches = []
-    for resource, live in wanted:
+    results = []
+    for key, resource, live in wanted:
         block = resource_block(resource)
         name = re.search(r"name:\s*'([^']+)'", block).group(1)
         want = desired(block)
         got = live.get(name)
         if got is None:
-            mismatches.append("%s: not deployed" % name)
+            results.append((key, "mismatch: %s: not deployed" % name))
             continue
         model = got.get("properties", {}).get("model", {})
         sku = got.get("sku", {})
+        mismatches = []
         for field, actual, expected in (
             ("model", model.get("name"), want["model"]),
             ("version", model.get("version"), want["version"]),
@@ -383,15 +422,22 @@ try:
                 mismatches.append(
                     "%s: %s is %r, template wants %r" % (name, field, actual, expected)
                 )
+        if mismatches:
+            results.append((key, "mismatch: " + "; ".join(mismatches)))
+        else:
+            results.append((key, "match"))
+    if not sonnet_wanted:
+        results.append(("sonnet", "not-wanted"))
 except Exception as exc:  # unreadable template shape: fail safe
     print("cannot compare: %s" % exc, file=sys.stderr)
     sys.exit(2)
 
-print("\n".join(mismatches) if mismatches else "all-match")
+print("\n".join("%s %s" % (key, status) for key, status in results))
 PYEOF
 }
 
 MODELS_SKIP=false
+SKIP_ARGS=()
 GPT_ACCOUNT="$(az cognitiveservices account list --resource-group "$RESOURCE_GROUP" --query "[?starts_with(name, 'foundry-gpt')].name | [0]" -o tsv 2>/dev/null || true)"
 CLAUDE_ACCOUNT="$(az cognitiveservices account list --resource-group "$RESOURCE_GROUP" --query "[?starts_with(name, 'foundry-claude')].name | [0]" -o tsv 2>/dev/null || true)"
 if [ -n "$GPT_ACCOUNT" ]; then
@@ -402,12 +448,47 @@ if [ -n "$GPT_ACCOUNT" ]; then
   fi
   if [ -n "$LIVE_GPT_JSON" ]; then
     if CHECK_RESULT="$(models_match_template "$LIVE_GPT_JSON" "$LIVE_CLAUDE_JSON")"; then
-      if [ "$CHECK_RESULT" = "all-match" ]; then
+      # Per-model decisions: each matching GPT model is skipped with
+      # its own toggle. A Sonnet mismatch means a full deploy (Sonnet
+      # has no per-model toggle), and all four GPT models matching
+      # means the whole model step is skipped (deployModels=false).
+      # SKIP_ARGS stays empty when nothing matches, so the guard below
+      # keeps the empty-array expansion off macOS bash 3.2 (set -u).
+      SONNET_MISMATCH=false
+      ALL_GPT_MATCH=true
+      while IFS= read -r line; do
+        case "$line" in
+          "mini match") SKIP_ARGS+=(--parameters deployMini=false) ;;
+          "sol match") SKIP_ARGS+=(--parameters deploySol=false) ;;
+          "luna match") SKIP_ARGS+=(--parameters deployLuna=false) ;;
+          "astra match") SKIP_ARGS+=(--parameters deployAstra=false) ;;
+          "mini mismatch"*|"sol mismatch"*|"luna mismatch"*|"astra mismatch"*)
+            ALL_GPT_MATCH=false
+            printf '  %s\n' "$line" ;;
+          "sonnet mismatch"*)
+            SONNET_MISMATCH=true
+            printf '  %s\n' "$line" ;;
+        esac
+      done <<< "$CHECK_RESULT"
+      if [ "$SONNET_MISMATCH" = true ]; then
+        # Full deploy: Sonnet has no per-model toggle, so the GPT
+        # skip flags must not apply either — clear them.
+        SKIP_ARGS=()
+        echo "Sonnet differs from the template and has no per-model toggle; deploying all models."
+      elif [ "$ALL_GPT_MATCH" = true ]; then
         MODELS_SKIP=true
         echo "All model deployments already match the template; skipping the model step (deployModels=false)."
       else
-        echo "Model deployments differ from the template; deploying all models:"
-        printf '%s\n' "$CHECK_RESULT" | sed 's/^/  /'
+        echo "Skipping the model deployments that already match the template; deploying the rest:"
+        if [ "${#SKIP_ARGS[@]}" -gt 0 ]; then
+          # SKIP_ARGS holds ("--parameters", "deployX=false") pairs;
+          # print the flag names, not the --parameters words.
+          i=0
+          while [ "$i" -lt "${#SKIP_ARGS[@]}" ]; do
+            echo "  skipped: ${SKIP_ARGS[$((i + 1))]}"
+            i=$((i + 2))
+          done
+        fi
       fi
     else
       echo "warning: could not compare live model deployments with the template; deploying all models." >&2
@@ -423,7 +504,7 @@ fi
 # landed: the GPT model deployments used to race each other (parallel
 # PUTs on one Cognitive Services account) and the loser failed with
 # RequestConflict. They are chained in main.bicep now, and the
-# check-first step above skips them when they already match — but
+# check-first step above skips the ones that already match — but
 # the tolerance stays as a safety net for any residual conflict.
 # Under set -e that Failed record used to kill the script here,
 # before the token and webhook sections ever ran (Dec 2, 2026: the
@@ -434,6 +515,11 @@ fi
 DEPLOY_ARGS=(--resource-group "$RESOURCE_GROUP" --template-file main.bicep --parameters main.bicepparam)
 if [ "$MODELS_SKIP" = true ]; then
   DEPLOY_ARGS+=(--parameters deployModels=false)
+elif [ "${#SKIP_ARGS[@]}" -gt 0 ]; then
+  # Per-model skips only: later --parameters override the bicepparam
+  # values for the same parameter, so a matching model is skipped
+  # while the rest deploy normally.
+  DEPLOY_ARGS+=("${SKIP_ARGS[@]}")
 fi
 set +e
 RESULT="$(az deployment group create \
