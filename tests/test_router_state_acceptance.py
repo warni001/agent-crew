@@ -37,7 +37,7 @@ the gaps are flagged in the task report:
   requiring every transition to name the state it responds to.
 - "Every new transition ships with an offline test" is tested by requiring
   the per-transition coverage registry in this module to list exactly one
-  pinning test per transition.
+  pinning test per transition, and that the named test exists in this module.
 """
 
 import pytest
@@ -231,8 +231,31 @@ def one_test_pins_mapping_and_suite_passes(context, count):
             f"transition {name!r} has {len(pinned)} pinning tests, "
             f"expected {count}"
         )
+        # The registry value must name a real test in this module, not
+        # just a string: a typo'd or deleted test name used to pass
+        # silently because only the key was checked.
+        test_name = context["coverage"][name]
+        assert callable(globals().get(test_name)), (
+            f"transition {name!r} is pinned to {test_name!r}, "
+            f"which is not a test in this module"
+        )
     # The suite passing is established by this module itself running green
     # under pytest; a failure anywhere in it fails this step's run.
+
+
+def test_coverage_entry_naming_no_test_fails_the_step():
+    """A registry entry pointing at a nonexistent test fails the step.
+
+    Regression for the Copilot omnibus review of 31038e4 — the step
+    used to check only that the transition name was a registry key,
+    so a typo'd or deleted test name passed silently.
+    """
+    context = {
+        "transitions": [{"name": "open-pr-no-findings-to-reviewer"}],
+        "coverage": {"open-pr-no-findings-to-reviewer": "test_no_such_test"},
+    }
+    with pytest.raises(AssertionError, match="not a test in this module"):
+        one_test_pins_mapping_and_suite_passes(context, 1)
 
 
 def test_pick_next_agent_walks_the_table(monkeypatch):
