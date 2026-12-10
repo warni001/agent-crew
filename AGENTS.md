@@ -74,6 +74,8 @@ Planner, Builder, Reviewer, Merger. Read this file first, then
 
 ```text
 crew/               the crew package (Planner/Builder/Reviewer/Merger)
+skills/             role skills — planner, builder, reviewer, auditor,
+                    merger, diagnosis (each role's SKILL.md)
 tests/              pytest suite — offline, mocked, see tests/conftest.py
 docs/               crew-instructions.md — the operating instructions
 infra/              Azure Bicep + deploy.sh (already deployed)

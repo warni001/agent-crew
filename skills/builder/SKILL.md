@@ -68,4 +68,6 @@ open_pr only after tests pass and you push the branch. Record each failing test'
 decision and reason in the new PR description or use comment_on_pr on the
 existing task PR. Keep the draft
 default; recorded approval marks it ready. Your response is the reviewer's
-only context: name the PR number and what changed in it.
+working context only in part: the reviewer gets your final text as part
+of a curated handoff (plan, verified PR, your final text, failing-test
+decisions) — so name the PR number and what changed in it.

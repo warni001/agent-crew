@@ -10,8 +10,11 @@ crew's first task is to build v1 of itself in this repo.
 
 **Status: v1 source is in this repo.** See [`crew/`](crew/) for the
 router-driven Planner → Builder → Reviewer → Merger workflow and
-GitHub issue loop (a state machine with a BDD plan gate, an audit
-turn, and loop detection — see
+GitHub issue loop (a state machine with a Behavior-first BDD plan
+gate, verification-only routing for an already-open PR, a delegation
+message per handoff, a curated reviewer handoff, a structured
+reviewer verdict, a state table that routes by recorded task state,
+an audit turn, and loop detection — see
 [`docs/architecture.md`](docs/architecture.md)),
 [`tests/`](tests/) for offline checks, and
 [`docs/crew-instructions.md`](docs/crew-instructions.md) for operating instructions.
@@ -179,7 +182,8 @@ gpt-5.4-mini's 200K TPM Data Zone quota and gpt-6.2-sol's 1M TPM
 Global Standard pool (subscription allocation, not the deployment
 ceiling) were verified (Nov 27); eastus2 hosts all three Claude
 families. Capacity is 200 (thousands of TPM) for the mini
-deployment and 500 for the Sol deployment.
+deployment, 500 for the Sol deployment, and 500 for the Luna
+deployment (the reviewer's model).
 
 Open questions, flagged in the template rather than guessed:
 
