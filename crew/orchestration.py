@@ -496,7 +496,8 @@ def _plan_read_problem(response: Any, *, no_edit_ship: bool = False) -> PlanProb
     `plan_no_files` when the Files list is empty or missing,
     `plan_off_scope` when the plan targets the wrong files or
     approach, `plan_incomplete` when a required part is missing or
-    malformed. The target is the file or plan part at fault."""
+    malformed, `plan_behavior_last` when the Behavior section is
+    not the first section. The target is the file or plan part at fault."""
     contents = [c for m in response.messages for c in m.contents]
     results = {c.call_id: c for c in contents if c.type == "function_result"}
     verified = set()
@@ -569,6 +570,17 @@ def _plan_read_problem(response: Any, *, no_edit_ship: bool = False) -> PlanProb
                 f"Planner's Question section is missing: {', '.join(missing)}.",
                 "plan_incomplete", "Question")
         return None
+    # Behavior-first order, continued (Copilot review of ad4a12a): the
+    # Gherkin contract is the first section, so prose before it is the
+    # same old shape as Behavior after Files — a summary of detail
+    # already written. Blank lines before it are fine. Escalations
+    # return above, so they keep their exemption.
+    if behavior_idx is not None and any(
+            line.strip() for line in lines[:behavior_idx]):
+        return PlanProblem(
+            "Content precedes the Behavior section — "
+            "write the Gherkin contract first, then the Files list and the work detail.",
+            "plan_behavior_last", "Behavior")
     if not paths and not no_edit_ship:
         return PlanProblem("Planner's Files list must contain the paths to change.",
                            "plan_no_files", "Files")

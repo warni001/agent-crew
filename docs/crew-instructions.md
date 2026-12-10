@@ -803,7 +803,7 @@ the gate rejects it as `plan_behavior_last`.
 
 In a plan, emit the example's contents without the Markdown fence. Start
 `Behavior:` with a `Feature:` line. Do not add bullets or a separate
-`Negative:` heading. Put explanatory prose before `Behavior:`.
+`Negative:` heading. Put explanatory prose after the Files list, as the work detail — never before `Behavior:`.
 
 ```gherkin
 Behavior:
