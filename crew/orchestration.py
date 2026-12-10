@@ -87,6 +87,7 @@ from .codes import (
 from .config import ALLOWED_REPO, CrewConfig
 from .credit import should_stop, stop_reason
 from .ledger import review_ledger
+from .router import pick_next_agent
 from .sandbox import SandboxUnavailable, _ACTIVE
 from .spend import TaskLimitExceeded, TaskTimeLimitExceeded, check_task_cost, record_tool_call, remaining_task_seconds, spent_usd, task_limits
 
@@ -1696,6 +1697,40 @@ async def _preserve_builder_work(review: ReviewAttempt, *, checkpoint: bool = Fa
                                      'checkpoint' if checkpoint else 'preservation', result)
 
 
+def _recorded_task_state(review: ReviewAttempt, config: CrewConfig) -> dict:
+    """The task state the router can read without a model call
+    (issue #417): whether an open PR is recorded on the task branch,
+    the latest recorded verdict on it, and any findings outstanding
+    against its current head. Findings count only when the latest
+    sign-off is a changes_requested verdict for this issue at the
+    verified head — a verdict on a moved head is stale, and the
+    reviewer re-decides it. A ledger read that fails leaves the
+    state at its defaults, and the router falls back to the planner."""
+    state: dict[str, Any] = {
+        "branch": review.branch,
+        "open_pr": review.target is not None,
+        "review_verdict": None,
+        "outstanding_findings": [],
+        "ci_state": None,
+    }
+    if review.target is None:
+        return state
+    try:
+        rows = review_ledger(config.ledger_path).sign_offs(review.target.number)
+    except (OSError, ValueError, AttributeError):
+        return state
+    latest = rows[-1] if rows else {}
+    verdict = latest.get("verdict")
+    if verdict in ("approved", "changes_requested"):
+        state["review_verdict"] = verdict
+    if (verdict == "changes_requested"
+            and latest.get("head_sha") == review.target.head
+            and latest.get("issue_number") == review.issue_number
+            and (notes := latest.get("notes") or "")):
+        state["outstanding_findings"] = [notes]
+    return state
+
+
 async def run_task(
     roles: dict[str, Any], task: str, config: CrewConfig, *, review: ReviewAttempt | None = None,
     lessons: list[dict] | None = None, diagnose: Any = None, audit: Any = None,
@@ -2096,6 +2131,27 @@ async def _run_task(
                         FailureSignature("plan", "Files", "plan_incomplete"),
                         plan_text,
                         label="verification request rejected",
+                    )
+                    continue
+                # State-driven routing (issue #417): the verified PR
+                # is recorded state, so the table picks the next
+                # agent. Outstanding findings recorded against this
+                # head send the task back to the planner with the
+                # findings attached instead of to the reviewer to
+                # rediscover them; no findings means the reviewer,
+                # as before.
+                decision = pick_next_agent(_recorded_task_state(review, config))
+                if decision["agent"] == "planner":
+                    findings = decision["findings"]
+                    review.verify_only = False
+                    review.target = None
+                    await replan(
+                        "recorded_findings: " + "; ".join(findings)[:500],
+                        "Reviewer findings recorded against the verified PR:\n" + "\n".join(findings),
+                        FailureSignature("reviewer", _finding_target("\n".join(findings)),
+                                         "review_verify_insufficient"),
+                        "\n".join(findings),
+                        label="verification findings",
                     )
                     continue
                 review.verify_only = True
