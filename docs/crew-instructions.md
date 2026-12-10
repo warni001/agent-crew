@@ -139,9 +139,10 @@ and is forbidden regardless — the push belongs to Actions.
 sha-tagged image for the current checkout by default, so a re-run
 keeps the crew running instead of restoring the placeholder; model
 capacities come from the environment (`GPT_SOL_CAPACITY`,
-`GPT_MINI_CAPACITY`, `CLAUDE_CAPACITY`). It also ensures the webhook
-secret before the deployment and registers the repo webhook after
-it. The workflow still owns the automatic image-only redeploy on
+`GPT_MINI_CAPACITY`, `GPT_LUNA_CAPACITY`, `CLAUDE_CAPACITY`).
+`GPT_LUNA_CAPACITY` defaults to 500, mirroring Sol, when unset. It
+also ensures the webhook secret before the deployment and registers
+the repo webhook after it. The workflow still owns the automatic image-only redeploy on
 merge — the app image only; the four Jobs keep the image `deploy.sh`
 last applied (updating them on merge needs the human workflow diff).
 
