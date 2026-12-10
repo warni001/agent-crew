@@ -27,9 +27,12 @@ def _worked_example() -> str:
 
 
 def _example_files(example: str) -> list[str]:
-    first_line = example.partition("\n")[0]
-    assert first_line.startswith("Files: "), "example plan must start with a Files: line"
-    paths = json.loads(first_line.removeprefix("Files: "))
+    files_line = next(
+        (line for line in example.splitlines() if line.startswith("Files: ")),
+        None,
+    )
+    assert files_line is not None, "example plan must contain a Files: line"
+    paths = json.loads(files_line.removeprefix("Files: "))
     assert isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)
     return paths
 
