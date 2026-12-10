@@ -736,8 +736,9 @@ and a new review. The reviewer does not update the task issue directly.
   reviewer, an open PR with findings recorded against its current
   head means the planner with the findings attached. The state
   comes from the ledger (`_recorded_task_state` reads the latest
-  sign-off for the PR; a failed ledger read falls back to the
-  planner). The router consults the table in the
+  sign-off for the PR; a failed ledger read leaves open_pr as
+  verified, so an open PR with no readable findings goes to the
+  reviewer). The router consults the table in the
   verification-request branch only — it never checks PR existence
   itself; the planner's existence-only check is what establishes
   that an open PR is there. There is no manager agent.

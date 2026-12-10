@@ -1719,8 +1719,9 @@ def _recorded_task_state(review: ReviewAttempt, config: CrewConfig) -> dict:
     against its current head. Findings count only when the latest
     sign-off is a changes_requested verdict for this issue at the
     verified head — a verdict on a moved head is stale, and the
-    reviewer re-decides it. A ledger read that fails leaves the
-    state at its defaults, and the router falls back to the planner."""
+    reviewer re-decides it. A ledger read that fails leaves open_pr
+    as verified, so an open PR with no readable findings goes to the
+    reviewer; only a task with no open PR falls back to the planner."""
     state: dict[str, Any] = {
         "branch": review.branch,
         "open_pr": review.target is not None,
