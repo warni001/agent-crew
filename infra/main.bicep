@@ -294,8 +294,12 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
+  // Serial chain, not parallel: the Cognitive Services RP takes one
+  // write at a time per parent account, so parallel PUTs race and the
+  // losers fail with RequestConflict. Each GPT deployment waits for
+  // the previous one, so one run installs all four in order.
   dependsOn: [
-    gptProject
+    miniDeployment
   ]
 }
 
@@ -320,7 +324,7 @@ resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-1
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
   dependsOn: [
-    gptProject
+    solDeployment
   ]
 }
 
@@ -348,7 +352,7 @@ resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
   dependsOn: [
-    gptProject
+    lunaDeployment
   ]
 }
 

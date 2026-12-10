@@ -126,6 +126,37 @@ def test_deploy_sh_keeps_crew_image_and_env_capacities(repo_root):
     assert "a capacity raised only live by cli is reset by the next deploy run" in readme
 
 
+def test_bicep_chains_model_deployments(repo_root):
+    # The Cognitive Services RP takes one write at a time per parent
+    # account, so parallel model PUTs race (RequestConflict). The four
+    # GPT deployments must wait for each other in declaration order,
+    # so one run installs all of them; Sonnet is on a separate
+    # account and stays out of the chain.
+    bicep = _read(repo_root, "infra/main.bicep")
+    for resource, predecessor in (
+        ("solDeployment", "miniDeployment"),
+        ("lunaDeployment", "solDeployment"),
+        ("astraDeployment", "lunaDeployment"),
+    ):
+        assert re.search(
+            r"resource %s .*?dependsOn: \[ %s \]" % (resource, predecessor),
+            bicep,
+        ), f"{resource} must wait for {predecessor}"
+    assert re.search(
+        r"resource sonnetDeployment .*?dependsOn: \[ claudeProject \]", bicep
+    )
+
+
+def test_deploy_sh_skips_matching_models(repo_root):
+    # Check-first: deploy.sh lists the live model deployments and
+    # skips the model step (deployModels=false) when they already
+    # match the template, instead of re-PUTing them every run.
+    deploy = _read(repo_root, "infra/deploy.sh")
+    assert "cognitiveservices account deployment list" in deploy
+    assert "deployModels=false" in deploy
+    assert "all-match" in deploy
+
+
 def test_bicep_declares_diagnostic_settings(repo_root):
     bicep = _read(repo_root, "infra/main.bicep")
     assert "Microsoft.Insights/diagnosticSettings" in bicep
