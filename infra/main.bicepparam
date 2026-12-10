@@ -15,12 +15,14 @@ param deployModels = true
 // next deploy run. GPT_SOL_CAPACITY default 500 is the live Sol capacity
 // (raised Nov 28); GPT_MINI_CAPACITY default 200; CLAUDE_CAPACITY
 // default 10; GPT_LUNA_CAPACITY default 500, mirroring Sol (the Luna
-// pool is 1M TPM, portal Dec 5, 2026).
+// pool is 1M TPM, portal Dec 5, 2026); GPT_ASTRA_CAPACITY default 500,
+// mirroring Sol and Luna.
 // readEnvironmentVariable only returns strings, so the defaults are
 // string literals wrapped in int().
 param gptMiniCapacity = int(readEnvironmentVariable('GPT_MINI_CAPACITY', '200'))
 param gptSolCapacity = int(readEnvironmentVariable('GPT_SOL_CAPACITY', '500'))
 param gptLunaCapacity = int(readEnvironmentVariable('GPT_LUNA_CAPACITY', '500'))
+param gptAstraCapacity = int(readEnvironmentVariable('GPT_ASTRA_CAPACITY', '500'))
 param claudeCapacity = int(readEnvironmentVariable('CLAUDE_CAPACITY', '10'))
 param claudeModelVersion = '1'
 

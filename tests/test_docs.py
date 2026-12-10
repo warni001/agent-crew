@@ -114,8 +114,12 @@ def test_deploy_sh_keeps_crew_image_and_env_capacities(repo_root):
         r"int\(readEnvironmentVariable\('GPT_MINI_CAPACITY', '\d+'\)\)", params
     )
     assert re.search(
+        r"int\(readEnvironmentVariable\('GPT_ASTRA_CAPACITY', '\d+'\)\)", params
+    )
+    assert re.search(
         r"int\(readEnvironmentVariable\('CLAUDE_CAPACITY', '\d+'\)\)", params
     )
+    assert "GPT_ASTRA_CAPACITY" in deploy
     assert "readEnvironmentVariable('CREW_CONTAINER_IMAGE'" in params
     readme = _read(repo_root, "README.md").lower()
     assert "keeps the crew running" in readme

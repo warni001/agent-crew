@@ -35,7 +35,7 @@
 #      container image is the sha-tagged image for the current checkout
 #      (CREW_CONTAINER_IMAGE overrides it), and model capacities come
 #      from the environment (GPT_SOL_CAPACITY, GPT_MINI_CAPACITY,
-#      GPT_LUNA_CAPACITY, CLAUDE_CAPACITY). A deployment that reports Failed does not stop
+#      GPT_LUNA_CAPACITY, GPT_ASTRA_CAPACITY, CLAUDE_CAPACITY). A deployment that reports Failed does not stop
 #      the script by itself: the Sol/mini model deployments race
 #      (parallel PUTs on one Cognitive Services account) and the loser
 #      fails with RequestConflict, a no-op — the script continues
@@ -94,7 +94,7 @@ echo "Tenant: $TENANT_ID"
 # Local .env (repo root, never committed): CLAUDE_ORGANIZATION_NAME,
 # CLAUDE_COUNTRY_CODE, CLAUDE_INDUSTRY, BUDGET_NOTIFY_EMAIL,
 # GITHUB_CREW_TOKEN, REVIEWER_GITHUB_TOKEN, GPT_SOL_CAPACITY,
-# GPT_MINI_CAPACITY, GPT_LUNA_CAPACITY, CLAUDE_CAPACITY,
+# GPT_MINI_CAPACITY, GPT_LUNA_CAPACITY, GPT_ASTRA_CAPACITY, CLAUDE_CAPACITY,
 # CREW_MODEL_REVIEWER, CREW_MODEL_AUDITOR, CREW_MODEL_REVIEWER_EFFORT,
 # CREW_MODEL_AUDITOR_EFFORT, CREW_CONTAINER_IMAGE,
 # CREW_CONTAINER_REVISION_SUFFIX. The bicepparam file reads the Claude
@@ -109,7 +109,7 @@ fi
 # A blank value in .env must not override a bicepparam default:
 # readEnvironmentVariable treats a set-but-empty variable as '' and
 # int('') fails the deployment. Unset the empties so the defaults apply.
-for _var in GPT_SOL_CAPACITY GPT_MINI_CAPACITY GPT_LUNA_CAPACITY CLAUDE_CAPACITY CREW_CONTAINER_IMAGE CREW_CONTAINER_REVISION_SUFFIX; do
+for _var in GPT_SOL_CAPACITY GPT_MINI_CAPACITY GPT_LUNA_CAPACITY GPT_ASTRA_CAPACITY CLAUDE_CAPACITY CREW_CONTAINER_IMAGE CREW_CONTAINER_REVISION_SUFFIX; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
 
