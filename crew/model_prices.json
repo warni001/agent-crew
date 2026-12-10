@@ -57,7 +57,8 @@
   },
   "catalog_names": {
     "deepseek-v4": "DeepSeek-V4-Pro",
-    "gpt-6-luna": "6-luna"
+    "gpt-6-luna": "6-luna",
+    "gpt-6-2-astra": "6.2-astra"
   },
   "aliases": {
     "gpt-5.4-mini": "gpt-5-4-mini",
