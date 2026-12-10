@@ -164,6 +164,12 @@ def row_from_kinds(kinds: dict[str, float]) -> dict[str, float] | None:
     }
 
 
+#: Deployments with short/long context tiers from Std Global meters.
+#: Luna and Astra both price above a 272K input-token threshold, so
+#: their tiered meters need the same treatment here.
+TIERED_DEPLOYMENTS = frozenset({"gpt-6-luna", "gpt-6-2-astra"})
+
+
 def rates_for_deployments(
     meters: dict[str, float], deployments: dict[str, str]
 ) -> tuple[dict[str, PriceRow], list[str]]:
@@ -180,8 +186,11 @@ def rates_for_deployments(
     that are not recognizable chat-token meters.
     """
     by_model: dict[str, dict[str, dict[str, float]]] = {}
-    luna_display = deployments.get("gpt-6-luna")
-    luna_model = normalize_name(luna_display) if luna_display else None
+    tiered_models = {
+        normalize_name(deployments[deployment])
+        for deployment in TIERED_DEPLOYMENTS
+        if deployment in deployments
+    }
     skipped: list[str] = []
     for meter_name, price_per_1m in meters.items():
         parsed = _parse_meter(meter_name)
@@ -190,7 +199,7 @@ def rates_for_deployments(
             continue
         model, kind, context, service, zone = parsed
         if context or service:
-            if model != luna_model or not context or (service, zone) != ("std", "gl"):
+            if model not in tiered_models or not context or (service, zone) != ("std", "gl"):
                 continue
         # Empty context preserves untiered meters' cross-zone dedup.
         entry = by_model.setdefault(model, {}).setdefault(context, {})
@@ -199,7 +208,7 @@ def rates_for_deployments(
     rates: dict[str, PriceRow] = {}
     for deployment, display in deployments.items():
         contexts = by_model.get(normalize_name(display), {})
-        if deployment == "gpt-6-luna":
+        if deployment in TIERED_DEPLOYMENTS:
             shortco = row_from_kinds(contexts.get("short", {}))
             longco = row_from_kinds(contexts.get("long", {}))
             if shortco is not None and longco is not None:

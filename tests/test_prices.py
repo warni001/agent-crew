@@ -192,6 +192,39 @@ def test_fetch_luna_global_standard_both_context_tiers(prices_mod):
     assert prices_mod.fetch_deployment_rates("6-lun", items=LUNA_METERS) is None
 
 
+# Astra prices the same two tiers as Luna, from "6.2-astra" meters.
+# (The catalog also carries "6-astra" — GPT-6 Astra, a separate,
+# pricier model — which must not match this deployment.)
+ASTRA_METERS = [
+    _item("6.2-astra ShortCo Inp Std Gl 1M Tokens", 8.0, unit="1M"),
+    _item("6.2-astra ShortCo Cd Inp Std Gl 1M Tokens", 0.4, unit="1M"),
+    _item("6.2-astra ShortCo Cd Wr Std Gl 1M Tokens", 10.0, unit="1M"),
+    _item("6.2-astra ShortCo Opt Std Gl 1M Tokens", 40.0, unit="1M"),
+    _item("6.2-astra LoCo Inp Std Gl 1M Tokens", 16.0, unit="1M"),
+    _item("6.2-astra LongCo Cd Inp Std Gl 1M Tokens", 0.8, unit="1M"),
+    _item("6.2-astra LongCo Cd Wr Std Gl 1M Tokens", 20.0, unit="1M"),
+    _item("6.2-astra LongCo Opt Std Gl 1M Tokens", 60.0, unit="1M"),
+]
+ASTRA_RATES = {
+    "input_token_threshold": 272_000,
+    "shortco": {"input": 8.0, "cached_input": 0.4, "cache_write_input": 10.0, "output": 40.0},
+    "longco": {"input": 16.0, "cached_input": 0.8, "cache_write_input": 20.0, "output": 60.0},
+}
+
+
+def test_fetch_astra_global_standard_both_context_tiers(prices_mod):
+    assert prices_mod.fetch_deployment_rates("gpt-6-2-astra", items=ASTRA_METERS) == ASTRA_RATES
+    assert prices_mod.fetch_deployment_rates("6-astr", items=ASTRA_METERS) is None
+
+
+def test_astra_6_meters_do_not_price_6_2_astra(prices_mod):
+    items = [
+        {**item, "meterName": item["meterName"].replace("6.2-astra", "6-astra")}
+        for item in ASTRA_METERS
+    ]
+    assert prices_mod.rates_for_deployment(items, "gpt-6-2-astra") is None
+
+
 def test_tiered_rates_prefer_global_over_cheaper_data_zone(prices_mod):
     items = LUNA_METERS + [
         _item("6-luna ShortCo Inp Std DZ 1M Tokens", 0.08, unit="1M"),
