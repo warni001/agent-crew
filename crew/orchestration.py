@@ -5,12 +5,15 @@ prepare-only opt-out, and one repair round, as before.
 
 Wiring verified against the installed agent-framework 1.26.0 package:
 `run_task` runs the four role agents directly, each on its own fresh
-session, each receiving only the previous agent's response messages
-as its handoff. That is the same "last agent" message passing the
-old SequentialBuilder provided with `chain_only_agent_responses=True`,
-now in plain code — because the builder needs a gate between its
-turn and the reviewer's, and a fixed workflow chain has nowhere to
-put one. The router is a small state machine over the four roles:
+session. The planner gets the task string; the builder gets the
+previous agent's response messages verbatim, with the router's
+delegation message prepended first; the reviewer gets a curated
+handoff instead of the raw transcript. That is the same "last agent"
+message passing the old SequentialBuilder provided with
+`chain_only_agent_responses=True`, now in plain code — because the
+builder needs a gate between its turn and the reviewer's, and a
+fixed workflow chain has nowhere to put one. The router is a small
+state machine over the four roles:
 each transition is an explicit named rule (condition -> next role),
 logged so the run summary and ledger show which transitions fired.
 The rules map directly onto LangGraph conditional edges in the
@@ -1801,18 +1804,17 @@ async def _run_task(
       reviewer -> merger on approval (ship gate, unchanged).
       merger -> done on a confirmed merge, or on a rework verdict.
 
-    Each agent runs on its own fresh session and receives only the
-    previous agent's response messages — the same last-agent-only
-    passing the old SequentialBuilder did, which is what keeps a
-    foreign tool transcript out of the next agent's chain. The
-    planner gets the task string; the builder gets the previous
-    response's messages verbatim (matched call+result pairs
-    intact, never an orphan function_result), with the router's
-    delegation message prepended first: objective, output format,
-    boundaries, composed in code from structured fields. The
-    reviewer gets a curated handoff instead — plan, verified PR,
-    builder's final text, failing-test decisions, no raw tool
-    transcript.
+    Each agent runs on its own fresh session. The planner gets the
+    task string; the builder gets the previous response's messages
+    verbatim (matched call+result pairs intact, never an orphan
+    function_result), with the router's delegation message
+    prepended first: objective, output format, boundaries,
+    composed in code from structured fields. The reviewer gets a
+    curated handoff instead — plan, verified PR, builder's final
+    text, failing-test decisions, no raw tool transcript. That is
+    the same last-agent-only passing the old SequentialBuilder
+    did, which is what keeps a foreign tool transcript out of the
+    next agent's chain.
     Planner and Builder also get the same labeled lesson snapshot
     as a separate user message, not as part of the handoff.
 

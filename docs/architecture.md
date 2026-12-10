@@ -13,12 +13,14 @@ flowchart TD
     DISP["Dispatch Table<br/>CrewLedgerEvents, partition 'dispatch'"]
     BATCH["Batch Job<br/>python -m crew --run-batch<br/>one-shot, then exits"]
     ROUTER["Router: _run_task state machine<br/>named, logged transitions<br/>over planner, builder, reviewer, merger"]
-    PLAN["Planner - GPT-6.2 Sol<br/>Behavior: Gherkin Scenario blocks<br/>concrete values + negative case"]
-    GATE["Plan gate: verified plan<br/>or re-plan; a question escalates<br/>to a stall (planner_question)"]
+    PLAN["Planner - GPT-6.2 Sol<br/>Behavior first: Gherkin Scenario blocks<br/>concrete values + negative case"]
+    GATE["Plan gate: verified plan<br/>or re-plan; Behavior after Files<br/>rejected (plan_behavior_last);<br/>a question escalates<br/>to a stall (planner_question)"]
+    VER["Verification-only: planner finds<br/>an open PR on the task branch,<br/>posts `Verify PR #n` instead of a plan;<br/>router sends it straight to review"]
+    DELEG["Delegation message: router composes<br/>one per handoff, in code — objective,<br/>output format, boundaries — and<br/>prepends it to the next role's input"]
     BUILD["Builder - GPT-6.2 Sol<br/>sandboxed (diagram 2)<br/>implements, tests, opens the PR<br/>at most 3 invocations"]
     AUDIT["Audit turn - tool-free<br/>planner's model, strict JSON<br/>verdict + prescription<br/>always routes to the planner"]
     LOOP["Loop detection: same<br/>(transition, failure) twice<br/>stalls as task_loop_detected"]
-    REV["Reviewer - GPT-6.2 Sol<br/>Ponytail check; sign-off is the merge gate<br/>plan fault routes to planner"]
+    REV["Reviewer - GPT-6 Luna, max effort<br/>Ponytail check; sign-off is the merge gate<br/>curated handoff, no raw transcript<br/>fault_target plan routes to planner"]
     MERG["Merger - GPT-6.2 Sol<br/>ships by default (auto-merge)<br/>already-eligible PRs merge direct<br/>pinned to the approved head"]
     PR["PR merged, done note on the issue,<br/>issue closed"]
     PRES["Per-failure push + settle-time preserve<br/>WIP commit + push, so a stalled<br/>run's branch survives"]
@@ -26,6 +28,7 @@ flowchart TD
     LIVE["Liveness Job, every 30 min<br/>crew --liveness: rescues stuck<br/>batches only, never admits new work"]
     COLD["Cold receiver: GitHub gives up at 10s,<br/>container takes ~23s to be ready -<br/>the payload is lost"]
     PULL["Startup-pull: on wake, the receiver lists<br/>open crew-task issues and admits any<br/>the dispatch Table is missing"]
+    STATE["State table: crew/router.py<br/>TRANSITIONS + pick_next_agent<br/>no open PR -> planner;<br/>open PR, no findings -> reviewer;<br/>findings at the head -> planner"]
 
     GH --> RX
     RX --> DISP
@@ -34,12 +37,19 @@ flowchart TD
     ROUTER --> PLAN
     PLAN --> GATE
     GATE --> BUILD
+    PLAN -.->|"open PR exists"| VER
+    VER -.->|"no findings at the head"| REV
+    VER -.->|"findings at the head"| PLAN
+    VER -.-> STATE
+    ROUTER -.-> DELEG
+    DELEG -.-> BUILD
+    DELEG -.-> REV
     BUILD --> REV
     REV --> MERG
     MERG --> PR
     BUILD -.->|"no PR, test failures,<br/>no tool calls, blocked tool"| AUDIT
     AUDIT -.->|"verdict + prescription"| PLAN
-    REV -.->|"plan fault"| PLAN
+    REV -.->|"fault_target plan"| PLAN
     REV -.->|"changes requested,<br/>one repair round"| BUILD
     ROUTER -.-> LOOP
     BUILD -.-> PRES
@@ -55,11 +65,14 @@ Notes:
 
 - The webhook is a wake-up ping, not delivery. A cold start loses the payload, and the startup-pull recovers the work — that is the guarantee underneath.
 - The `crew-task` label is the authorization. The crew never tags its own fix issues.
-- The router is a state machine, not a chain: a failure re-runs only the failed role (with an audit and a re-plan first for the builder), never the whole run. Each agent runs on its own fresh session and receives only the previous agent's response messages.
-- The plan gate parses Gherkin `Scenario:` blocks in `Behavior:` and checks for concrete outcomes and a negative case. See the [plan Behavior format](crew-instructions.md#plan-behavior-format) for an example. The builder uses the same shell policy for every task.
-- Every failure carries a structured signature — (gate, target, reason code) — from one shared registry in `crew/codes.py`. A failure no code covers is `unclassified`, and `unclassified` never matches anything, so it cannot false-positive a loop. The audit turn judges the failing test against the behavior in the plan (BDD, not TDD) and always routes to the planner; a retry without an audit and a re-plan is a repeat, and the router does not do it.
-- A run stalls only when the per-task spend ($3.00) or time (59 min) cap is exhausted, the planner escalates a question, the router detects a loop, or the builder exhausts its 3 invocations (`builder_failed`). On a stall the debugger turn runs, and the diagnostic carries the failing excerpt itself — bounded at 4 KB, truncated, secrets-redacted. A shell-policy denial names the exact denied command in the stall evidence (#298).
-- Every step writes ledger events to `CrewLedgerEvents` (`task_started`, `task_finished`, `spend`, `review_sign_off`, `smoke`). The ledger is the real-time cost source. Spend snapshots carry `by_model` and, for runs after the #294 deploy, `by_role` — the per-role cost breakdown, forward-only.
+- The router is a state machine, not a chain: a failure re-runs only the failed role (with an audit and a re-plan first for the builder), never the whole run. Each agent runs on its own fresh session. The planner gets the task string; the builder gets the previous response's messages verbatim, with the router's delegation message prepended first (objective, output format, boundaries, composed in code from structured fields); the reviewer gets a curated handoff instead of the raw transcript — the plan, the verified PR number and head, the builder's final text, and the failing-test decisions, with zero raw tool call/result pairs. The transcript stays in the run record and the container log.
+- The plan gate parses Gherkin `Scenario:` blocks in `Behavior:` and checks for concrete outcomes and a negative case. The plan is Behavior-first: the Gherkin contract comes before the Files list and the work detail, and a Behavior section after the Files list is rejected as `plan_behavior_last`. See the [plan Behavior format](crew-instructions.md#plan-behavior-format) for an example. The builder uses the same shell policy for every task.
+- Verification-only: when the planner finds an open PR already on the task branch, it posts `Verify PR #<n>` instead of a plan. The gate never sees it — the planner only checked that the PR exists; whether it satisfies the issue is the reviewer's verdict alone. The router then consults the state table (`crew/router.py`): recorded findings against that PR at its current head send the task back to the planner with the findings attached; no findings means the reviewer, as before. The router never checks PR existence itself.
+- State-driven routing (`crew/router.py`): the transitions live in a `TRANSITIONS` table, and `pick_next_agent` maps recorded task state to the next agent — no open PR means the planner for a coding plan, an open PR with no outstanding findings means the reviewer, an open PR with findings at its current head means the planner with the findings attached. The state comes from the ledger (`_recorded_task_state` reads the latest sign-off for the PR; a failed ledger read falls back to the planner). The table is consulted in the verification-request branch only; the entry default is planner-first. There is no manager agent.
+- The reviewer's verdict is structured: `record_sign_off` takes a `fault_target` of `"plan"` or `"build"` (any other value is rejected), and the router reads that field, not the `Plan fault:` line in the notes. The marker stays in the notes as the human-readable signal; a build fault that quotes it in passing still goes to the builder.
+- Every failure carries a structured signature — (gate, target, reason code) — from one shared registry in `crew/codes.py`. A failure no code covers is `unclassified`, and `unclassified` never matches anything, so it cannot false-positive a loop. The audit turn judges the failing test against the behavior in the plan (BDD, not TDD) — it reads the behavior description, the failing test's node id and source, the `.feature` content, and the failure evidence — and always routes to the planner with a verdict plus a prescription (owner: test, plan, or builder). The loop check runs first, so no audit call is spent on a failure already known to repeat; a retry without an audit and a re-plan is a repeat, and the router does not do it (with no audit function available the run stalls instead of blind-retrying).
+- A run stalls only when the per-task spend ($3.00) or time (59 min) cap is exhausted, the planner escalates a question, the router detects a loop, or the builder exhausts its 3 invocations (`builder_failed`). On a loop stall the diagnosis turn runs, and the diagnostic carries the failing excerpt itself — bounded at 4 KB, truncated, secrets-redacted — and a validated diagnosis can rescue the run by routing to the planner with the proposal. A shell-policy denial names the exact denied command in the stall evidence (#298).
+- Every step writes ledger events to `CrewLedgerEvents` (`task_started`, `task_finished`, `spend`, `review_sign_off`, `smoke`). The ledger is the real-time cost source. Spend snapshots carry `by_model` and `by_role` — the per-role cost breakdown, with each role's token counts plus its dollars.
 - Each verified plan and each audit prescription posts as a comment on the task issue (#295), so the issue reads prescription, then amended plan. Comments fire `issue_comment`, which the webhook never admits, so posting cannot re-queue the task.
 - Since #233, tasks ship by default. `[prepare]` is the opt-out; `[ship]` in the title is now redundant.
 
@@ -79,7 +92,7 @@ flowchart TD
     TBL["Storage: stagentcrewwi3vr36i<br/>Table CrewLedgerEvents<br/>ledger events + dispatch rows"]
     KV["Key Vault: kv-agentcrew-wi3vr36i<br/>GitHub PAT, reviewer token,<br/>webhook secret, GitHub App PEM"]
     GHCR["GHCR: ghcr.io/warni001/agent-crew<br/>:sha-abcdef0 and :latest"]
-    FND["Foundry: foundry-gpt-wi3vr36i<br/>gpt-6-2-sol, all roles<br/>gpt-5-4-mini fallback<br/>LiteLLM azure_ai/ routing live"]
+    FND["Foundry: foundry-gpt-wi3vr36i<br/>gpt-6-2-sol, all roles except reviewer<br/>reviewer: gpt-6-luna, max effort<br/>gpt-5.4-mini deployed, no role uses it<br/>no automatic failover"]
     GHA["GitHub Actions<br/>crew-image.yml"]
 
     SUB --> RG
@@ -159,7 +172,7 @@ What happens on every push to main.
 ```mermaid
 flowchart TD
     PUSH["Push to main"]
-    CI["CI: test<br/>offline pytest, 892 tests"]
+    CI["CI: test<br/>offline pytest, 1334 tests"]
     BP["build-and-push<br/>build image, push :sha-tag to GHCR<br/>smoke-test the image"]
     DEP["deploy job"]
     WAIT["Wait for CI on this commit"]

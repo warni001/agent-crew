@@ -310,17 +310,19 @@ def build_roles(config: CrewConfig) -> dict[str, Agent]:
     _reasoning_options), and unset means the framework default, as
     before. That is safe here because the sequential orchestrator
     gives each agent
-    its own chain and passes only the previous agent's response
-    messages forward (chain_only_agent_responses=True) — a foreign
-    tool transcript enters a fresh chain as a matched call+result
-    pair on the first, stateless call, so it lands in that chain
-    intact and Azure never sees an orphan function_result. The old
-    store=False workaround (Nov 19) is gone: it re-sent the full
-    history on every call and burned ~4.5M prompt tokens for zero
-    PRs on the #10 run. With chaining, each call sends only new
-    content. There is no manager agent: sequential runs the four
-    roles in order, with the reviewer as the gate. The ship path can
-    repeat builder and reviewer once.
+    its own chain and passes the previous agent's response messages
+    forward (chain_only_agent_responses=True), with the router's
+    delegation message prepended first for the builder and a
+    curated handoff for the reviewer instead of the raw transcript
+    — a foreign tool transcript enters a fresh chain as a matched
+    call+result pair on the first, stateless call, so it lands in
+    that chain intact and Azure never sees an orphan
+    function_result. The old store=False workaround (Nov 19) is
+    gone: it re-sent the full history on every call and burned
+    ~4.5M prompt tokens for zero PRs on the #10 run. With chaining,
+    each call sends only new content. There is no manager agent:
+    sequential runs the four roles in order, with the reviewer as
+    the gate. The ship path can repeat builder and reviewer once.
     """
     planner = Agent(
         make_chat_client(config, config.planner_model, role="planner"),

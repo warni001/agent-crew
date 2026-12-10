@@ -11,7 +11,7 @@ and `ponytail.md` alongside this file.
 |---|---|---|
 | Planner | GPT-6.2 Sol (`gpt-6-2-sol`) | Breaks a task into small, ordered steps. Writes the plan into the task issue. |
 | Builder | GPT-6.2 Sol (`gpt-6-2-sol`) | Implements one step at a time, smallest change that works, with a test. Opens the PR. |
-| Reviewer | GPT-6.2 Sol (`gpt-6-2-sol`) | Reviews the PR against Ponytail and the plan. Sign-off is the merge gate — see below. |
+| Reviewer | GPT-6.2 Sol (`gpt-6-2-sol`), deployed as GPT-6 Luna (`gpt-6-luna`) | Reviews the PR against Ponytail and the plan. Sign-off is the merge gate — see below. |
 | Auditor | GPT-6.2 Sol (`gpt-6-2-sol`) | Decides whether a failing test or the code is wrong and prescribes the fix for the next builder attempt. |
 | Merger | GPT-6.2 Sol (`gpt-6-2-sol`) | Reports delivery status. The workflow ships by default and leaves the reviewed PR open in prepare-only mode. |
 
@@ -677,33 +677,70 @@ and a new review. The reviewer does not update the task issue directly.
   machine over the four roles — planner, builder, reviewer,
   merger — with explicit named transitions, each logged. A failure
   re-runs only the failed role instead of restarting the whole
-  chain. Each agent runs on its own fresh session, each receiving
-  only the previous agent's response messages, not the full
-  conversation. That is the same last-agent message passing
+  chain. Each agent runs on its own fresh session. The planner gets
+  the task string; the builder gets the previous agent's response
+  messages verbatim, with the router's delegation message
+  prepended first (objective, output format, boundaries, composed
+  in code from structured fields); the reviewer gets a curated
+  handoff instead of the raw transcript — the plan, the verified
+  PR number and head, the builder's final text, and the
+  failing-test decisions, with zero raw tool call/result pairs.
+  That is the same last-agent message passing
   `chain_only_agent_responses=True` used to give, now in plain code
   — because the builder needs a gate between its turn and the
   reviewer's, and a fixed workflow chain has nowhere to put one.
-  Passing only the previous response keeps each agent's Responses
-  chain free of other agents' tool transcripts (a foreign tool
-  result in your chain 400s: "No tool call found for function
-  call output"). Each agent runs with the framework default
-  `store=True`; do not set `store=False` — that was the Nov 19
-  Magentic workaround, and it re-sends the full history on every
-  call.
+  Passing only the previous response (plus the router's delegation
+  message, or the curated handoff for the reviewer) keeps each
+  agent's Responses chain free of other agents' tool transcripts
+  (a foreign tool result in your chain 400s: "No tool call found
+  for function call output"). Each agent runs with the framework
+  default `store=True`; do not set `store=False` — that was the
+  Nov 19 Magentic workaround, and it re-sends the full history on
+  every call.
 - Transitions: planner -> builder on a verified plan; builder ->
   reviewer on a verified PR; builder -> planner on any builder
   failure (no tool calls, test failures, no verified PR, a blocked
   tool) — via the audit turn and a re-plan with the failure evidence
   and the audit's verdict plus prescription; reviewer -> builder
   on changes_requested (one shared repair round, then a fresh
-  review); reviewer -> planner when the findings fault the plan
-  (mark them `Plan fault:`); reviewer -> merger on approval. A
+  review); reviewer -> planner when the findings fault the plan —
+  the sign-off carries a structured `fault_target` of `"plan"`,
+  and the router reads that field, not the `Plan fault:` line in
+  the notes (the marker stays as the human-readable signal);
+  reviewer -> merger on approval. A
   stall issue is filed only when the per-task spend ($3.00) or time
   (59 min) cap is exhausted, the planner escalates a question
-  needing a human decision, the router detects a loop, the builder
-  or exhausts its 3 invocations (`builder_failed`). The plan gate requires a
+  needing a human decision, the router detects a loop, or the builder
+  exhausts its 3 invocations (`builder_failed`). The plan gate requires a
   `Behavior:` section in [Gherkin format](#plan-behavior-format) — the behavior
-  specification the tests are derived from.
+  specification the tests are derived from — written first, before
+  the Files list and the work detail; a Behavior section after the
+  Files list is rejected as `plan_behavior_last`.
+- Verification-only routing: when you start planning and an open PR
+  already exists on the task branch, and you have no failure
+  evidence or reviewer findings saying work remains, do not write
+  a plan: post a verification request instead. Start your response
+  with exactly `Verify PR #<number>` — that is the whole request.
+  Checking that the PR exists on the task branch is the whole
+  check; do not judge whether the PR satisfies the issue — that
+  judgment is the reviewer's alone. The gate never sees a
+  verification request. Once you have failure evidence or reviewer
+  findings, plan the remaining work with a real Files list instead
+  of requesting verification again. If the reviewer finds the
+  verified PR insufficient, the task goes back to the planner for
+  a real plan with Files; a plan fault ends verification-only too.
+- State-driven routing (`crew/router.py`): the transitions live in
+  a `TRANSITIONS` table, and `pick_next_agent` maps recorded task
+  state to the next agent — no open PR means the planner for a
+  coding plan, an open PR with no outstanding findings means the
+  reviewer, an open PR with findings recorded against its current
+  head means the planner with the findings attached. The state
+  comes from the ledger (`_recorded_task_state` reads the latest
+  sign-off for the PR; a failed ledger read falls back to the
+  planner). The router consults the table in the
+  verification-request branch only — it never checks PR existence
+  itself; the planner's existence-only check is what establishes
+  that an open PR is there. There is no manager agent.
 - Failure codes and loop detection (part 2): every failure the
   router sees carries a structured signature — (gate, target,
   reason code) — from one shared registry in `crew/codes.py`
@@ -724,10 +761,16 @@ and a new review. The reviewer does not update the task issue directly.
   follows from the issue's goal; a test asserting an incidental
   property of its setup gets a finding naming the test as wrong, not
   the implementation. Between builder retries, the router invokes a
-  tool-free audit turn that reads the failing test, the behavior
-  description in the plan, the issue goal, and the failure evidence,
-  and returns a verdict plus a prescription as a message to the
-  planner — always to the planner, never directly to the builder.
+  tool-free audit turn that reads the failing test (its node id and
+  its source), the `.feature` content, the behavior description in
+  the plan, the issue goal, and the failure evidence, and returns a
+  verdict plus a prescription (owner: test, plan, or builder) as a
+  message to the planner — always to the planner, never directly to
+  the builder. The loop check runs first, so no audit call is spent
+  on a failure already known to repeat; with no audit function
+  available the run stalls instead of blind-retrying. The auditor
+  judges the test against the behavior, never the other way around,
+  and returns null when the evidence does not support a verdict.
 - Builder action gate (Nov 27, #75): after the builder's turn,
   `run_task` counts the function calls in its response. Zero means
   it did not act, so the run routes to the planner for a re-plan
@@ -752,7 +795,11 @@ what must not happen. The gate looks for whole words in step text
 (`not`, `never`, `no`, `without`, `fails`, `rejects`, `refuses`, `cannot`),
 ignoring case. Every other scenario needs a digit, double quote, or
 backtick in a `Then` step to name a concrete outcome. These checks are
-heuristics, not verification of the behavior.
+heuristics, not verification of the behavior. Write the Behavior
+section first, before the Files list and the work detail — the
+contract before the spec. A Behavior section after the Files list
+is the old shape (prose summarizing detail already written) and
+the gate rejects it as `plan_behavior_last`.
 
 In a plan, emit the example's contents without the Markdown fence. Start
 `Behavior:` with a `Feature:` line. Do not add bullets or a separate
@@ -794,7 +841,9 @@ in the same PR.
   it. A finished task settles on its own issue (full done note as
   the final comment, then close); no new issue is opened.
 - `crew.tools.ALLOWED_REPOS = frozenset({"warni001/agent-crew"})`,
-  `crew.tools.GHCR_IMAGE = "ghcr.io/warni001/agent-crew:latest"`,
+  `crew.tools.GHCR_IMAGE = "ghcr.io/warni001/agent-crew"` (no tag —
+  `crew.tools.image_for_commit(sha)` builds `:sha-<sha>` from it;
+  `:latest` is never used),
   `crew.tools.assert_repo_allowed(repo)` raising `ValueError`.
 - `crew.tools.build_builder_shell_policy() -> ShellPolicy` — the
   builder's shell policy (framework `LocalShellTool`, stateless, one
