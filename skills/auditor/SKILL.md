@@ -21,7 +21,14 @@ whether its setup (mocks, fixtures) contaminates what it measures —
 instead of guessing from the test's node name. When `feature_content`
 is supplied, check it against the unit tests and the codebase
 invariants; when a scenario conflicts with the test or the code, name
-that scenario in `prescription.change`. Answer: what is the failing
+that scenario in `prescription.change`. When `implementation_source`
+is supplied, judge the implementation against the behavior as well
+as the test: if the assertion follows the behavior but the code does
+not, the implementation is at fault (owner `"builder"`); if the
+assertion contradicts the behavior but matches the code, the test is
+at fault (owner `"test"`). Judge all three together — the test's
+assertion, the behavior description, and the implementation — and
+name which side the evidence supports. Answer: what is the failing
 test asserting? Does that assertion follow from the goal? Is the setup
 (mocks, fixtures) contaminating what the test measures? Is the behavior
 description concrete enough to be auditable? What should change before

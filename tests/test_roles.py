@@ -254,5 +254,8 @@ def test_auditor_skill_has_dual_hypothesis_feature_and_null_rules(repo_root):
     assert "the implementation is at fault" in skill
     assert "the test suite or Gherkin spec is at fault" in skill
     assert "feature_content" in skill
+    assert "implementation_source" in skill
+    assert ("if the assertion follows the behavior but the code does\nnot" in skill
+            or "if the assertion follows the behavior but the code does not" in skill)
     assert "name\nthat scenario in `prescription.change`" in skill or "name that scenario in `prescription.change`" in skill
     assert "return `null` rather than guessing" in skill
