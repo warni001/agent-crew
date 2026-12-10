@@ -80,6 +80,20 @@ def behavior_last():
     return plan
 
 
+@given("a plan with prose before the Behavior section", target_fixture="plan")
+def preamble():
+    return _plan_with_text(
+        "Some explanation first.\n" + _BEHAVIOR.strip()
+        + '\nFiles: ["crew/roles.py"]\nplan is ready')
+
+
+@given("a planner escalation plan with no Behavior section", target_fixture="plan")
+def escalation():
+    return _plan_with_text(
+        "Files: []\nQuestion: Which approach should the builder take?\n"
+        "Options: A or B\nRecommendation: A")
+
+
 @given("the planner skill's worked example", target_fixture="plan")
 def worked_example():
     return _worked_example()
