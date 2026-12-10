@@ -261,14 +261,18 @@ def _parse_audit_reply(reply: object) -> dict | None:
 
 async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
                                 failing_test: str, evidence: str,
-                                test_source: str = "", feature_content: str = "") -> dict | None:
+                                test_source: str = "", feature_content: str = "",
+                                implementation_source: str = "") -> dict | None:
     """One counted, tool-free audit turn (thin routing, part 2): a
     BDD check, not a TDD one. Judges the failing test against the
     behavior description in the plan — the behavior is the
     authority, the test is judged against it, not the other way
-    around. The audit reads the failing test, the behavior
-    description, the issue goal, and the failure evidence (the
-    delivery error plus the bounded failing excerpt), and returns a
+    around — and against the implementation source for the plan's
+    files (issue #425), so the verdict can name which side is at
+    fault from all three together: the test's assertion, the
+    behavior, and the code. The audit reads the failing test, the
+    behavior description, the issue goal, and the failure evidence
+    (the delivery error plus the bounded failing excerpt), and returns a
     verdict plus a prescription — what to change and who should
     change it — or None when the model does not return a usable
     one. The router delivers the verdict plus prescription to the
@@ -281,9 +285,13 @@ async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
     (bounded) so the auditor can judge what the test asserts and
     whether its setup contaminates the measurement, instead of
     guessing from a node name; `feature_content` is the Gherkin
-    spec the test is judged against. Either is omitted from the
-    payload when empty, so a run with no test source or no .feature
-    file sends exactly the payload it sent before."""
+    spec the test is judged against; `implementation_source` is
+    the implementation source for the plan's files (bounded to
+    20KB total), so the auditor can judge whether the code follows
+    the behavior instead of arguing that side from a failure
+    excerpt alone. Each is omitted from the payload when empty, so
+    a run with no readable implementation source sends exactly the
+    payload it sent before."""
     async with asyncio.timeout(remaining_task_seconds()):
         agent = Agent(
             make_chat_client(config, config.auditor_model, role="failure_audit"), name="failure_audit",
@@ -300,6 +308,8 @@ async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
             payload_dict["test_source"] = test_source
         if feature_content:
             payload_dict["feature_content"] = feature_content
+        if implementation_source:
+            payload_dict["implementation_source"] = implementation_source
         payload = json.dumps(payload_dict)
         reply = await agent.run(payload, session=agent.create_session())
         remaining_task_seconds()

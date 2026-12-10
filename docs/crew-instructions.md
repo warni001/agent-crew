@@ -765,15 +765,17 @@ and a new review. The reviewer does not update the task issue directly.
   property of its setup gets a finding naming the test as wrong, not
   the implementation. Between builder retries, the router invokes a
   tool-free audit turn that reads the failing test (its node id and
-  its source), the `.feature` content, the behavior description in
+  its source), the `.feature` content, the implementation source
+  for the plan's files (bounded to 20KB), the behavior description in
   the plan, the issue goal, and the failure evidence, and returns a
   verdict plus a prescription (owner: test, plan, or builder) as a
   message to the planner — always to the planner, never directly to
   the builder. The loop check runs first, so no audit call is spent
   on a failure already known to repeat; with no audit function
   available the run stalls instead of blind-retrying. The auditor
-  judges the test against the behavior, never the other way around,
-  and returns null when the evidence does not support a verdict.
+  judges the test against the behavior and the implementation, never
+  the other way around, and returns null when the evidence does not
+  support a verdict.
 - Builder action gate (Nov 27, #75): after the builder's turn,
   `run_task` counts the function calls in its response. Zero means
   it did not act, so the run routes to the planner for a re-plan

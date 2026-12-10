@@ -975,19 +975,28 @@ def _format_audit_message(result: dict) -> str:
 _AUDIT_EVIDENCE_BOUND = 20_000
 
 
-def _audit_evidence_files(pytest_failures: set[str]) -> tuple[str, str]:
+def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "") -> tuple[str, str, str]:
     """The evidence the audit turn judges from, beyond the node
-    name and the failure detail: the failing test's source and the
-    Gherkin spec on the task branch. The failing test is a pytest
+    name and the failure detail: the failing test's source, the
+    Gherkin spec on the task branch, and the implementation source
+    for the plan's files (issue #425). The failing test is a pytest
     node ID (`tests/test_x.py::test_y`); the file is the part
     before the first `::`, read from the local checkout and
     bounded to 20KB — the same read bound as the other audit
     inputs. The .feature files are every `tests/features/*.feature`
     on the task branch, joined with a filename header and bounded
-    to 20KB total. Either value is "" when it cannot be read, and
-    the audit payload omits an empty value, so a run with no
-    readable test source or no .feature file sends exactly the
-    payload it sent before."""
+    to 20KB total. The implementation source is the plan's `Files:`
+    list entries that name implementation files — every entry except
+    ones under `tests/` (the test and its spec are already covered
+    above), plain paths and single-key `{"create": ...}` dicts alike
+    — read from the local checkout in plan order, joined with a
+    `# <path>` header per file and bounded to 20KB total, with the
+    same truncation marker as the other evidence. Entries that
+    cannot be read (a create target that does not exist yet, a
+    missing file) are skipped. Any of the three values is "" when
+    it cannot be read, and the audit payload omits an empty value,
+    so a run with no readable implementation source sends exactly
+    the payload it sent before."""
     test_source = ""
     if pytest_failures:
         node = sorted(pytest_failures)[0]
@@ -1028,7 +1037,45 @@ def _audit_evidence_files(pytest_failures: set[str]) -> tuple[str, str]:
         feature_content = "\n".join(parts)
         if truncated:
             feature_content += "\n... (truncated to 20000 characters)"
-    return test_source, feature_content
+    implementation_source = ""
+    files_line = _plan_files_line(plan_text) if plan_text else None
+    if files_line is not None:
+        try:
+            entries = json.loads(files_line.removeprefix("Files: "))
+        except ValueError:
+            entries = []
+        if not isinstance(entries, list):
+            entries = []
+        parts = []
+        used = 0
+        truncated = False
+        seen: set[str] = set()
+        for entry in entries:
+            create = isinstance(entry, dict) and entry.keys() == {"create"}
+            path = entry["create"] if create else entry
+            if not isinstance(path, str) or not path.strip() or path in seen:
+                continue
+            seen.add(path)
+            if Path(path).parts and Path(path).parts[0] == "tests":
+                continue
+            try:
+                text = tools._inside_repo(path).read_text(encoding="utf-8")
+            except (ValueError, OSError, RuntimeError):
+                continue
+            chunk = f"# {path}\n{text}"
+            if used + len(chunk) > _AUDIT_EVIDENCE_BOUND:
+                chunk = chunk[: max(0, _AUDIT_EVIDENCE_BOUND - used)]
+                if chunk:
+                    parts.append(chunk)
+                truncated = True
+                break
+            parts.append(chunk)
+            used += len(chunk)
+        if parts:
+            implementation_source = "\n".join(parts)
+            if truncated:
+                implementation_source += "\n... (truncated to 20000 characters)"
+    return test_source, feature_content, implementation_source
 
 
 def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_text: str) -> str:
@@ -2123,7 +2170,9 @@ async def _run_task(
                 return
         if audit is None:
             raise builder_stall(outcome, detail)
-        test_source, feature_content = _audit_evidence_files(pytest_failures)
+        test_source, feature_content, implementation_source = _audit_evidence_files(
+            pytest_failures, plan_text or ""
+        )
         audit_result = await audit(
             config, task=task,
             behavior=_behavior_section(plan_text or ""),
@@ -2131,6 +2180,7 @@ async def _run_task(
             evidence=detail,
             test_source=test_source,
             feature_content=feature_content,
+            implementation_source=implementation_source,
         )
         audit_message = _format_audit_message(audit_result) if audit_result else None
         if audit_message is not None:
