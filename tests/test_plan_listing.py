@@ -63,7 +63,7 @@ def _plan_response(*, listing=None, reads=(), files, list_exception=None,
         messages.append(msg)
         messages.append(result(cid, None if exc is not None else "file contents", exc))
     messages.append(Message(role="assistant", contents=[
-        Content.from_text(f"Files: {json.dumps(files)}\nplan is ready{_BEHAVIOR}"),
+        Content.from_text(f"{_BEHAVIOR.strip()}\nFiles: {json.dumps(files)}\nplan is ready"),
     ]))
     return AgentResponse(messages=messages, response_id="resp-plan")
 
@@ -299,5 +299,11 @@ def test_legacy_declarations_after_behavior_are_inert(legacy):
 def test_trailing_metadata_does_not_hide_malformed_gherkin():
     check = require_crew("orchestration")._plan_read_problem
     response = _plan_response(reads=("crew/roles.py",), files=["crew/roles.py"])
-    response.messages[-1].contents[0].text += '\nThen: malformed step\nGrants: []'
+    # The malformed step sits at the end of the Behavior section,
+    # before the Files list — the trailing-metadata trim must not
+    # pop it along with the metadata line after it.
+    text = response.messages[-1].contents[0].text
+    head, sep, rest = text.partition("\nFiles: ")
+    response.messages[-1].contents[0].text = (
+        head + "\nThen: malformed step\nGrants: []" + sep + rest)
     assert "invalid Gherkin" in check(response)

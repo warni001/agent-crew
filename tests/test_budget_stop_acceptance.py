@@ -89,7 +89,8 @@ def task_stop(attempts, reason):
     # Exactly one output — the plan: the stall happened after the plan
     # was verified and before the builder ran.
     assert len(stalled.outputs) == 1
-    assert str(stalled.outputs[0]).startswith("Files: ")
+    assert str(stalled.outputs[0]).startswith("Behavior:")
+    assert 'Files: ["crew/roles.py"]' in str(stalled.outputs[0])
     assert "planner -> builder (plan verified)" in str(stalled)
 
 

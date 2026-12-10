@@ -45,7 +45,10 @@ def file_plan(defect=None):
 
 def _plan_with_behavior(behavior):
     plan = _pair_response()
-    plan.messages[-1].contents[0].text = str(plan).removesuffix(_BEHAVIOR) + behavior
+    # The plan is "{behavior}\nFiles: ...\n{detail}"; swap the
+    # Behavior block, keeping the Files list and work detail.
+    rest = str(plan)[len(_BEHAVIOR.strip()):]
+    plan.messages[-1].contents[0].text = behavior.strip() + rest
     return plan
 
 
@@ -57,12 +60,11 @@ def _plan_with_command(span):
 
 def _plan_with_note(note):
     # A span that cannot live in a Behavior step: a When step is one
-    # line, so a command spanning two lines goes in the plan prose
-    # before Behavior instead. The executability check scans the
+    # line, so a command spanning two lines goes in the work detail
+    # after the Files list instead. The executability check scans the
     # whole plan text, so the span still reaches the gate.
     plan = _pair_response()
-    text = str(plan).removesuffix(_BEHAVIOR)
-    plan.messages[-1].contents[0].text = text + note + _BEHAVIOR
+    plan.messages[-1].contents[0].text = str(plan) + "\n" + note
     return plan
 
 

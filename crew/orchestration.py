@@ -218,6 +218,16 @@ class ReviewAttempt:
         return latest
 
 
+def _plan_files_line(text: str) -> str | None:
+    """The plan's `Files: ` line, wherever it sits. Behavior-first
+    plans put it after the Behavior section, so the first line is
+    no longer the Files line."""
+    return next(
+        (line for line in text.splitlines() if line.startswith("Files: ")),
+        None,
+    )
+
+
 def _behavior_section(text: str) -> str:
     """The plan's `Behavior:` section, or "" when the plan has none.
     Part 2's audit reads this section — it is the behavior
@@ -227,6 +237,11 @@ def _behavior_section(text: str) -> str:
     if start is None:
         return ""
     section = lines[start + 1:]
+    # The Behavior section ends where the next plan section begins —
+    # Behavior-first plans put the Files list after it.
+    end = next((i for i, line in enumerate(section)
+                if line.startswith(("Files:", "Question:"))), len(section))
+    section = section[:end]
     # shortcut: only unindented, single-line metadata at the end is
     # ignored; use an explicit section delimiter if multiline metadata is
     # needed. Leave Gherkin headings to the parser even if out of order.
@@ -512,12 +527,26 @@ def _plan_read_problem(response: Any, *, no_edit_ship: bool = False) -> PlanProb
             if listed is None:
                 listed = set()
             listed.update(line for line in value.splitlines() if line)
-    first_line = str(response).partition("\n")[0]
-    if not first_line.startswith("Files: "):
+    lines = str(response).splitlines()
+    files_line = _plan_files_line(str(response))
+    if files_line is None:
         return PlanProblem("Planner did not declare the files to change in a Files list.",
                            "plan_no_files", "Files")
+    # Behavior-first order (issue #410): the Gherkin contract comes
+    # before the Files list and the work detail. A Behavior section
+    # after the Files list is the old shape — prose summarizing
+    # detail already written — and the gate rejects it.
+    behavior_idx = next((i for i, line in enumerate(lines)
+                         if line.startswith("Behavior:")), None)
+    files_idx = next(i for i, line in enumerate(lines)
+                     if line.startswith("Files: "))
+    if behavior_idx is not None and behavior_idx > files_idx:
+        return PlanProblem(
+            "Behavior section follows the Files list and work detail — "
+            "write the Gherkin contract first, then the Files list and the work detail.",
+            "plan_behavior_last", "Behavior")
     try:
-        paths = json.loads(first_line.removeprefix("Files: "))
+        paths = json.loads(files_line.removeprefix("Files: "))
     except ValueError:
         return PlanProblem("Planner's Files list is not valid JSON.",
                            "plan_incomplete", "Files")
@@ -1916,7 +1945,8 @@ async def _run_task(
             try:
                 proposal = await diagnose(
                     config, "task_loop_detected", detail, task=task,
-                    planner_declaration=(plan_text or "").partition("\n")[0] if plan_text else None,
+                    planner_declaration=(_plan_files_line(plan_text)
+                                         if plan_text else None),
                 )
             except Exception:  # noqa: BLE001 - a failed diagnosis does not change the stall
                 proposal = None
@@ -2112,7 +2142,7 @@ async def _run_task(
                 sandbox_open = True
             builder_session = session
             messages = _input_messages(previous)
-            files_line = (plan_text or "Files: []").partition("\n")[0]
+            files_line = _plan_files_line(plan_text or "") or "Files: []"
             messages.insert(0, _delegation_message(
                 "builder",
                 objective=title,

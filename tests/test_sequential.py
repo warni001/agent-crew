@@ -95,7 +95,8 @@ def _pair_response(text="plan is ready", *, result="file contents", path="crew/r
             Message(role="tool", contents=[
                 Content.from_function_result(call_id="call_1", result=result, exception=exception),
             ]),
-            Message(role="assistant", contents=[Content.from_text(f'Files: ["crew/roles.py"]\n{text}{_BEHAVIOR}')]),
+            Message(role="assistant", contents=[Content.from_text(
+                f'{_BEHAVIOR.strip()}\nFiles: ["crew/roles.py"]\n{text}')]),
         ],
         response_id="resp-1",
     )
@@ -157,7 +158,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     task = "[prepare] do the thing"
     outputs = asyncio.run(orch_mod.run_task(roles, task, config))
     assert [str(o) for o in outputs] == [
-        'Files: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR,
+        _BEHAVIOR.strip() + '\nFiles: ["crew/roles.py"]\nplanner did its part',
         "builder did its part",
         "reviewer did its part",
         "merger did its part",
@@ -173,7 +174,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     assert planner_input[0].role == "user"
     assert _contents(planner_input)[0].text == task
     builder_texts = [c.text for c in _contents(roles["builder"].calls[0]) if c.type == "text"]
-    assert builder_texts[1] == 'Files: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR
+    assert builder_texts[1] == _BEHAVIOR.strip() + '\nFiles: ["crew/roles.py"]\nplanner did its part'
     assert builder_texts[0].startswith("Delegation: you are the builder.")
     assert task in builder_texts[0]
     assert 'Files: ["crew/roles.py"]' in builder_texts[0]
@@ -183,7 +184,7 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     assert "Review only PR #42" in reviewer_texts[0]
     assert f"at head {'a' * 40}" in reviewer_texts[0]
     assert f"on branch {orch_mod.tools.task_branch_name(None, task)}" in reviewer_texts[0]
-    assert reviewer_texts[1] == 'Plan:\nFiles: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR
+    assert reviewer_texts[1] == 'Plan:\n' + _BEHAVIOR.strip() + '\nFiles: ["crew/roles.py"]\nplanner did its part'
     assert reviewer_texts[2] == "builder did its part"
     assert [c.text for c in _contents(roles["merger"].calls[0]) if c.type == "text"] == [
         "reviewer did its part"
