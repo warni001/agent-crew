@@ -472,6 +472,8 @@ def test_changes_requested_sign_off_records_stalled(main_mod, config_mod, ledger
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in task_events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in task_events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -520,7 +522,7 @@ def test_run_one_task_sets_up_the_task_branch(main_mod, config_mod, ledger_mod, 
     assert prompt.partition("Work on branch:")[2].split()[:1] == ["crew/task-7"]
     assert "checked out for this task" in prompt
     assert "do not create another branch" in prompt
-    started = [e for e in ledger.entries() if e["event"] == "task_started"][0]
+    [started] = [e for e in ledger.entries() if e["event"] == "task_started"]
     assert started["task"] == "do the thing"
     assert started["branch"] == "crew/task-7"
     # The run settles on its own issue: the full done note as a
@@ -551,7 +553,7 @@ def test_run_one_task_stops_when_setup_fails(
     build_roles.assert_not_called()
     run.assert_not_called()
     entries = ledger.entries()
-    started = [e for e in entries if e["event"] == "task_started"][0]
+    [started] = [e for e in entries if e["event"] == "task_started"]
     failed = [e for e in entries if e["event"] == "task_failed"][0]
     assert {"spend", "call_counts"} <= {e["event"] for e in entries}
     assert "branch" not in started
@@ -584,6 +586,8 @@ def test_unreadable_sign_off_ledger_stalls(
     assert main_mod.run_one_task(config, ledger, "task") == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -621,6 +625,8 @@ def test_changes_requested_plus_approved_finishes(main_mod, config_mod, ledger_m
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_finished"} <= {e["event"] for e in task_events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in task_events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in task_events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -644,6 +650,8 @@ def test_no_sign_off_records_stalled(main_mod, config_mod, ledger_mod, tmp_path,
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in task_events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in task_events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -693,6 +701,8 @@ def test_builder_no_action_stalls(main_mod, config_mod, ledger_mod, tmp_path, mo
     assert main_mod.run_one_task(config, ledger, "do the thing") == 1
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in task_events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in task_events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -716,6 +726,8 @@ def test_approved_sign_off_finishes(main_mod, config_mod, ledger_mod, tmp_path, 
     assert main_mod.run_one_task(config, ledger, "do the thing") == 0
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_finished"} <= {e["event"] for e in task_events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in task_events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in task_events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -783,6 +795,8 @@ def test_main_explicit_task_runs_once(main_mod, ledger_mod, tmp_path, monkeypatc
     main_mod.close_task_issue.assert_not_called()
     task_events = [e["event"] for e in ledger_mod.Ledger(path).entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_finished"} <= set(task_events)
+    # Started exactly once: one start per run.
+    assert task_events.count("task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e for e in task_events
                 if e in ("task_stalled", "task_finished", "task_failed")]
@@ -943,6 +957,8 @@ def test_review_unavailable_stall_closes_source_issue_once(
     assert main_mod.run_one_task(config, ledger, "task", issue_number=42) == 1
     events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
@@ -1037,6 +1053,8 @@ def test_stall_tolerates_close_and_label_failure(main_mod, config_mod, ledger_mo
     assert "could not close task issue #42" in caplog.text
     task_events = [e for e in ledger.entries() if e["event"].startswith("task_")]
     assert {"task_started", "task_stalled"} <= {e["event"] for e in task_events}
+    # Started exactly once: one start per run.
+    assert sum(1 for e in task_events if e["event"] == "task_started") == 1
     # Settled exactly once: one terminal event, and no other.
     terminal = [e["event"] for e in task_events
                 if e["event"] in ("task_stalled", "task_finished", "task_failed")]
