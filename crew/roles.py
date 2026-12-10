@@ -219,6 +219,46 @@ async def diagnose_stall(config: CrewConfig, reason: str, evidence: str, *, task
     return proposal
 
 
+def _parse_audit_reply(reply: object) -> dict | None:
+    """Parse one auditor reply into the normalized verdict + prescription.
+
+    Returns None when the reply is not usable JSON, or when any field
+    fails the contract: verdict and prescription must be dicts,
+    test_follows_goal None or bool, behavior_concrete bool, summary
+    and change non-empty lines, owner one of "test" | "plan" | "builder".
+    """
+    try:
+        result = json.loads(str(reply))
+    except ValueError:
+        return None
+    if not isinstance(result, dict):
+        return None
+    verdict = result.get("verdict")
+    prescription = result.get("prescription")
+    if not isinstance(verdict, dict) or not isinstance(prescription, dict):
+        return None
+    test_follows = verdict.get("test_follows_goal")
+    behavior_concrete = verdict.get("behavior_concrete")
+    summary = verdict.get("summary")
+    change = prescription.get("change")
+    owner = prescription.get("owner")
+    if not (test_follows is None or isinstance(test_follows, bool)):
+        return None
+    if not isinstance(behavior_concrete, bool):
+        return None
+    if not (_nonempty_line(summary) and _nonempty_line(change)
+            and owner in ("test", "plan", "builder")):
+        return None
+    return {
+        "verdict": {
+            "test_follows_goal": test_follows,
+            "behavior_concrete": behavior_concrete,
+            "summary": summary.strip(),
+        },
+        "prescription": {"change": change.strip(), "owner": owner},
+    }
+
+
 async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
                                 failing_test: str, evidence: str,
                                 test_source: str = "", feature_content: str = "") -> dict | None:
@@ -264,36 +304,7 @@ async def audit_builder_failure(config: CrewConfig, *, task: str, behavior: str,
         reply = await agent.run(payload, session=agent.create_session())
         remaining_task_seconds()
         check_task_cost()
-    try:
-        result = json.loads(str(reply))
-    except ValueError:
-        return None
-    if not isinstance(result, dict):
-        return None
-    verdict = result.get("verdict")
-    prescription = result.get("prescription")
-    if not isinstance(verdict, dict) or not isinstance(prescription, dict):
-        return None
-    test_follows = verdict.get("test_follows_goal")
-    behavior_concrete = verdict.get("behavior_concrete")
-    summary = verdict.get("summary")
-    change = prescription.get("change")
-    owner = prescription.get("owner")
-    if not (test_follows is None or isinstance(test_follows, bool)):
-        return None
-    if not isinstance(behavior_concrete, bool):
-        return None
-    if not (_nonempty_line(summary) and _nonempty_line(change)
-            and owner in ("test", "plan", "builder")):
-        return None
-    return {
-        "verdict": {
-            "test_follows_goal": test_follows,
-            "behavior_concrete": behavior_concrete,
-            "summary": summary.strip(),
-        },
-        "prescription": {"change": change.strip(), "owner": owner},
-    }
+    return _parse_audit_reply(reply)
 
 
 class _Roles(dict):

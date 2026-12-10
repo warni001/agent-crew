@@ -44,3 +44,26 @@ contaminates the measurement, return `null` rather than guessing.
 - `prescription`: `change` (what to change, one line) and `owner` (`"test"`
   when the builder updates the test, `"plan"` when the planner amends the
   behavior description, `"builder"` when the builder fixes its code).
+
+Worked example — copy this shape, not this task. An audit that finds
+the test wrong returns only this JSON: a verdict judging the test
+against the behavior, and a prescription naming what changes and who
+changes it. The summary argues both sides first — one sentence that
+the implementation is at fault, one that the test is — and the verdict
+follows whichever the evidence supports. This audit is the one from
+PR #435 (Dec 10): the failing test asserted the superseded capacity
+claim, and the prescription sent the change to the test.
+
+```json
+{
+  "verdict": {
+    "test_follows_goal": false,
+    "behavior_concrete": true,
+    "summary": "The implementation would be at fault if deploy.sh ignored .env and let a CLI-only raise survive a re-run. The test is at fault: it asserts the superseded claim that a re-run never downgrades a CLI-raised capacity, which the corrected behavior contradicts."
+  },
+  "prescription": {
+    "change": "Update the test to assert the corrected claim: a capacity raised only live by CLI is reset by the next deploy run.",
+    "owner": "test"
+  }
+}
+```

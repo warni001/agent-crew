@@ -82,3 +82,24 @@ not the implementation, and state where the fix belongs — the test
 itself or the plan. A test that measures its own scaffolding is a
 defective test, not a defective build; do not send the builder to
 fix code that the goal never required.
+
+Worked example — copy this shape, not this task. A sign-off that routes
+a plan fault names the verified PR and head, carries verdict
+`changes_requested`, sets `fault_target` to `"plan"`, and starts the
+notes with a `Plan fault:` line. The notes below are verbatim from the
+ledger's `review_sign_off` for PR #374 (Dec 7); the router reads
+`fault_target`, not the marker line — a `Plan fault:` line without the
+field routes to the builder instead. Your response carries the same
+`Plan fault:` line and names the PR and your verdict.
+
+```signoff
+{
+  "pr_number": 374,
+  "verdict": "changes_requested",
+  "head_sha": "d30ff4569747599d28c7a934e735d415733a76fa",
+  "notes": "Plan fault: The issue's acceptance criteria are Gherkin, but the plan named only tests/test_table_ledger.py and omitted the Gherkin feature and acceptance-test module required to exercise acceptance behavior. This PR adds test_builder_shell_audit_survives_table_reopen as a plain-pytest end-to-end assertion of the allowed/denied durable logging outcome; no .feature file or Gherkin acceptance module is present in the diff. Add the relevant .feature scenario(s) and pytest-bdd acceptance module, while retaining plain pytest for wiring-level coverage. This is an explicit acceptance-test format requirement, not a request to convert low-level tests. No weakened assertions found in the test diff. The PR head matches the handoff; CI checks passed. Latest reviewer sign-off was none.",
+  "fault_target": "plan"
+}
+```
+
+Response: `PR #374 — changes_requested. Plan fault: the plan omits the Gherkin acceptance coverage the issue requires; re-plan with a .feature file and acceptance module.`
