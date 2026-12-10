@@ -67,3 +67,32 @@ def check_response_text(outputs):
 def check_logged(outputs, caplog):
     for name in ("planner", "builder", "reviewer", "merger"):
         assert f"{name} response:" in caplog.text
+
+
+def _logged_response(records, name):
+    """The text logged under `{name} response:`.
+
+    Fails the test when the run logged that role zero times or more
+    than once — one log line per role is part of the contract.
+    """
+    marker = f"{name} response:"
+    matches = [record.getMessage() for record in records
+               if record.getMessage().startswith(marker)]
+    assert len(matches) == 1, (
+        f"expected exactly one {marker} log record, got {len(matches)}")
+    return matches[0][len(marker):]
+
+
+@then("each role's returned output contains its expected response, "
+      "and so does its log line")
+def check_returned_matches_logged(outputs, caplog):
+    orch_mod, run_outputs = outputs
+    expected = {name: f"{name} did its part"
+                for name in ("planner", "builder", "reviewer", "merger")}
+    summaries = dict(orch_mod.agent_summaries(run_outputs))
+    assert set(summaries) == set(expected)
+    for name, text in expected.items():
+        assert text in summaries[name], (
+            f"{name} returned output does not contain its response {text!r}")
+        assert text in _logged_response(caplog.records, name), (
+            f"{name} log line does not contain its response {text!r}")
