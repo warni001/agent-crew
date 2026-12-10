@@ -3,7 +3,8 @@ one pass, each agent seeing only the previous agent's response.
 
 Contract (see crew/orchestration.py): `run_task` runs the four role
 agents directly, in order, each on its own fresh session, each
-receiving only the previous agent's response messages. That is the
+receiving the router's delegation message first and then only the
+previous agent's response messages. That is the
 whole 400 fix — Magentic shared every participant's tool transcript
 with every other participant, and under Responses chaining a foreign
 function_result with no function_call in the chain 400s. The
@@ -160,19 +161,24 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
         "merger did its part",
     ]
     # The planner gets the task as one user message; every later
-    # agent gets only the previous response's messages.
+    # agent gets the router's delegation message first, then only
+    # the previous response's messages.
     planner_input = roles["planner"].calls[0]
     assert len(planner_input) == 1
     assert planner_input[0].role == "user"
     assert _contents(planner_input)[0].text == task
-    assert [c.text for c in _contents(roles["builder"].calls[0]) if c.type == "text"] == [
-        'Files: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR
-    ]
-    assert [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"] == [
-        "builder did its part",
-        f"Verified task branch: {orch_mod.tools.task_branch_name(None, task)}. "
-        f"Review only PR #42 at head {'a' * 40}. If the head moved, stop and report it.",
-    ]
+    builder_texts = [c.text for c in _contents(roles["builder"].calls[0]) if c.type == "text"]
+    assert builder_texts[1] == 'Files: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR
+    assert builder_texts[0].startswith("Delegation: you are the builder.")
+    assert task in builder_texts[0]
+    assert 'Files: ["crew/roles.py"]' in builder_texts[0]
+    assert "at most 3 builder attempts" in builder_texts[0]
+    reviewer_texts = [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"]
+    assert reviewer_texts[1] == "builder did its part"
+    assert reviewer_texts[0].startswith("Delegation: you are the reviewer.")
+    assert "Review only PR #42" in reviewer_texts[0]
+    assert f"at head {'a' * 40}" in reviewer_texts[0]
+    assert f"on branch {orch_mod.tools.task_branch_name(None, task)}" in reviewer_texts[0]
     assert [c.text for c in _contents(roles["merger"].calls[0]) if c.type == "text"] == [
         "reviewer did its part"
     ]
@@ -216,7 +222,9 @@ def test_next_agent_gets_matched_call_and_result_pair(monkeypatch):
 
 def test_next_agent_gets_only_the_previous_response(monkeypatch):
     """The sequence passes response messages, not the full
-    conversation: the receiver never sees the original task."""
+    conversation: the original task reaches the receiver only as
+    the router's delegation objective, never as the task string
+    or the planner's own wording."""
     orch_mod = require_crew("orchestration")
     config_mod = require_crew("config")
     monkeypatch.setattr(orch_mod, "_verify_builder_pr", lambda repo, branch: orch_mod.tools.TaskPR(branch, 42, "a" * 40))
@@ -230,8 +238,9 @@ def test_next_agent_gets_only_the_previous_response(monkeypatch):
     config = config_mod.CrewConfig(foundry_project_endpoint=PROJECT_ENDPOINT)
     asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config))
     received = roles["builder"].calls[0]
-    assert len(received) == 3  # call, result, text — nothing else
-    assert not any("do the thing" in (c.text or "") for c in _contents(received))
+    assert len(received) == 4  # delegation, call, result, text — nothing else
+    assert "do the thing" in (_contents(received)[0].text or "")
+    assert not any("do the thing" in (c.text or "") for c in _contents(received[1:]))
 
 
 def test_roles_are_four_chained_agents_no_manager():

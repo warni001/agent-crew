@@ -330,7 +330,7 @@ def test_no_edit_ship_reviews_existing_head_without_builder(monkeypatch, tmp_pat
 
     async def review(messages, *, session):
         assert tools._review_context.get().target == target
-        assert f"PR #42 at head {HEAD}" in messages[-1].text
+        assert f"PR #42 at head {HEAD}" in messages[0].text
         if end != "stale approval":
             ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
         return _text_response("review complete")
@@ -379,7 +379,7 @@ def test_no_edit_ship_accepts_default_ship_merge_titles(monkeypatch, tmp_path, t
 
     async def review(messages, *, session):
         assert tools._review_context.get().target == target
-        assert f"PR #42 at head {HEAD}" in messages[-1].text
+        assert f"PR #42 at head {HEAD}" in messages[0].text
         ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
         return _text_response("review complete")
 
@@ -690,7 +690,7 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
 
     async def approve(messages, *, session):
         assert observed == [pending, failure, queued, last]
-        assert NEW in messages[-1].text
+        assert NEW in messages[0].text
         ledger.record("review_sign_off", issue_number=7, pr_number=42, verdict="approved", head_sha=NEW)
         return _text_response("approved")
 
