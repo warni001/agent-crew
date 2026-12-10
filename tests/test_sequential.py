@@ -3,8 +3,10 @@ one pass, each agent seeing only the previous agent's response.
 
 Contract (see crew/orchestration.py): `run_task` runs the four role
 agents directly, in order, each on its own fresh session, each
-receiving the router's delegation message first and then only the
-previous agent's response messages. That is the
+receiving the router's delegation message first. The builder
+receives only the previous agent's response messages; the
+reviewer receives a curated handoff instead — plan, verified
+PR, builder's final text, no raw tool transcript. That is the
 whole 400 fix — Magentic shared every participant's tool transcript
 with every other participant, and under Responses chaining a foreign
 function_result with no function_call in the chain 400s. The
@@ -160,9 +162,12 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
         "reviewer did its part",
         "merger did its part",
     ]
-    # The planner gets the task as one user message; every later
-    # agent gets the router's delegation message first, then only
-    # the previous response's messages.
+    # The planner gets the task as one user message; the builder
+    # gets the router's delegation message first, then only the
+    # previous response's messages; the reviewer gets the
+    # delegation message first, then a curated handoff — plan,
+    # verified PR, builder's final text — with no raw tool
+    # transcript.
     planner_input = roles["planner"].calls[0]
     assert len(planner_input) == 1
     assert planner_input[0].role == "user"
@@ -174,11 +179,12 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     assert 'Files: ["crew/roles.py"]' in builder_texts[0]
     assert "at most 3 builder attempts" in builder_texts[0]
     reviewer_texts = [c.text for c in _contents(roles["reviewer"].calls[0]) if c.type == "text"]
-    assert reviewer_texts[1] == "builder did its part"
     assert reviewer_texts[0].startswith("Delegation: you are the reviewer.")
     assert "Review only PR #42" in reviewer_texts[0]
     assert f"at head {'a' * 40}" in reviewer_texts[0]
     assert f"on branch {orch_mod.tools.task_branch_name(None, task)}" in reviewer_texts[0]
+    assert reviewer_texts[1] == 'Plan:\nFiles: ["crew/roles.py"]\nplanner did its part' + _BEHAVIOR
+    assert reviewer_texts[2] == "builder did its part"
     assert [c.text for c in _contents(roles["merger"].calls[0]) if c.type == "text"] == [
         "reviewer did its part"
     ]
