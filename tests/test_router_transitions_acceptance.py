@@ -31,7 +31,9 @@ def text(messages):
 class Script:
     plans: list = field(default_factory=lambda: [_pair_response("original plan")])
     builds: list = field(default_factory=lambda: ["delivered"])
-    verdicts: list = field(default_factory=lambda: [("approved", "")])
+    # (verdict, notes, fault_target): fault_target is None for an
+    # approved sign-off and for a build fault with no target set.
+    verdicts: list = field(default_factory=lambda: [("approved", "", None)])
     audit: object = null_audit
     error: flow.TaskStalled | None = None
     planner_inputs: list = field(default_factory=list)
@@ -117,17 +119,17 @@ def missing_feature_twice(script, monkeypatch):
 
 @given("the reviewer requests changes and approves the repaired head")
 def changes(script):
-    script.verdicts.insert(0, ("changes_requested", FINDING))
+    script.verdicts.insert(0, ("changes_requested", FINDING, "build"))
 
 
 @given("the reviewer repeats the finding on the repaired head")
 def repeated_review(script):
-    script.verdicts = [("changes_requested", FINDING)] * 2
+    script.verdicts = [("changes_requested", FINDING, "build")] * 2
 
 
 @given("the reviewer finds fault with the plan rather than the build")
 def plan_fault(script):
-    script.verdicts.insert(0, ("changes_requested", "Plan fault: wrong files"))
+    script.verdicts.insert(0, ("changes_requested", "Plan fault: wrong files", "plan"))
     script.plans.append(_pair_response("amended plan"))
     script.builds.append("delivered")
 
@@ -195,11 +197,11 @@ def process(script, monkeypatch, tmp_path):
     verdicts = iter(script.verdicts)
 
     async def review_pr(messages, *, session):
-        verdict, notes = next(verdicts)
+        verdict, notes, fault_target = next(verdicts)
         target = review.target
         assert f"at head {target.head}" in text(messages)
         ledger.record("review_sign_off", pr_number=target.number, head_sha=target.head,
-                      verdict=verdict, notes=notes)
+                      verdict=verdict, notes=notes, fault_target=fault_target)
         response = _text_response(f"{verdict} at {target.head}")
         response.messages[-1].author_name = "reviewer"
         return response

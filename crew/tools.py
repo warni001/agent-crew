@@ -909,17 +909,25 @@ def review_task_issue(issue_number: int | None, target: TaskPR):
         _review_context.reset(token)
 
 
-def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "") -> str:
+def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "",
+                    fault_target: str | None = None) -> str:
     """Post a formal GitHub review for the exact head SHA returned by read_pr.
 
     Verdict is 'approved' or 'changes_requested'. Requires the dedicated
     REVIEWER_GITHUB_TOKEN; never uses the crew token to post a review.
     After recording approval, mark an open draft at the approved head ready.
+
+    fault_target is the structured routing signal for a changes_requested
+    verdict: "plan" when the findings fault the plan, "build" when they
+    fault the build. The router reads this field, not the "Plan fault:"
+    line in the notes. An approved sign-off needs no fault target.
     """
     if type(pr_number) is not int or pr_number <= 0:
         raise ValueError("expected a positive integer PR number")
     if verdict not in ("approved", "changes_requested"):
         raise ValueError(f"verdict must be 'approved' or 'changes_requested', got {verdict!r}")
+    if fault_target is not None and fault_target not in ("plan", "build"):
+        raise ValueError(f"fault_target must be 'plan' or 'build', got {fault_target!r}")
     if not _valid_sha(head_sha):
         raise ValueError("expected a full reviewed head SHA from read_pr")
     token = os.environ.get("REVIEWER_GITHUB_TOKEN", "").strip()
@@ -951,6 +959,7 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
     ], review_token=token)
     entry = review_ledger().record(
         "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
+        fault_target=fault_target,
         **({"issue_number": issue_number} if issue_number is not None else {}),
     )
     result = f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
