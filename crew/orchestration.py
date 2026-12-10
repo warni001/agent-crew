@@ -2123,9 +2123,13 @@ async def _run_task(
                 continue
             if verdict == "changes_requested":
                 # Plan fault: the findings fault the plan, not the
-                # build (wrong files, wrong approach). The reviewer
-                # marks it with an explicit "Plan fault:" line.
-                if "Plan fault:" in notes or "Plan fault:" in text:
+                # build (wrong files, wrong approach). The router
+                # reads the sign-off's structured fault_target
+                # field, not the "Plan fault:" line in the notes —
+                # a build fault that quotes the marker in passing
+                # must not misroute to the planner. A sign-off
+                # with no fault_target is a build fault, as before.
+                if sign_off.get("fault_target") == "plan":
                     if review.verify_only:
                         # A plan fault ends verification-only too: the
                         # next plan is a coding plan, not another
