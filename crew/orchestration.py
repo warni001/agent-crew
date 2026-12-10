@@ -1343,6 +1343,31 @@ def _user_message(text: str) -> Message:
     return Message(role="user", contents=[Content.from_text(text)])
 
 
+def _delegation_message(role: str, objective: str, output_format: str,
+                        boundaries: str, *, extra: str = "") -> Message:
+    """The router's delegation message for a handoff (issue #419).
+
+    Composed by the router in code from structured fields it already
+    has — never copied from the previous agent's prose — so the next
+    role is told its objective, output format, and boundaries up
+    front. The previous agent's messages still ride along after it,
+    for evidence.
+    """
+    lines = [
+        f"Delegation: you are the {role}.",
+        f"Objective: {objective}",
+        f"Output format: {output_format}",
+        f"Boundaries: {boundaries}",
+    ]
+    if extra:
+        lines.append(extra)
+    lines.append(
+        "Act on this delegation message. The messages that follow are "
+        "the previous agent's work, for evidence."
+    )
+    return _user_message("\n".join(lines))
+
+
 async def _run_reviewer(agent, previous, session, review, config, outputs):
     target = review.target
     try:
@@ -1351,12 +1376,25 @@ async def _run_reviewer(agent, previous, session, review, config, outputs):
         raise TaskStalled("review_unavailable", str(exc), outputs) from exc
     messages = _input_messages(previous)
     issue_line = (
-        f" Source issue: #{review.issue_number}."
+        f"Source issue: #{review.issue_number}."
         if review.issue_number is not None else ""
     )
-    messages.append(_user_message(
-        f"Verified task branch: {target.branch}. Review only PR #{target.number} "
-        f"at head {target.head}.{issue_line} If the head moved, stop and report it."
+    # The delegation message replaces the old appended instruction:
+    # it carries the same facts (branch, PR, head, moved-head stop),
+    # plus the output format, and it goes first — the delegation,
+    # not the transcript, is what the reviewer is told to act on.
+    messages.insert(0, _delegation_message(
+        "reviewer",
+        objective=(
+            f"review PR #{target.number} at head {target.head} "
+            f"on branch {target.branch}"
+        ),
+        output_format="a sign-off with verdict, notes, and fault target",
+        boundaries=(
+            f"Review only PR #{target.number} at head {target.head}; "
+            "do not review a moved head. If the head moved, stop and report it."
+        ),
+        extra=issue_line,
     ))
     with tools.review_task_issue(review.issue_number, target):
         response = await agent.run(messages=messages, session=session)
@@ -1667,7 +1705,9 @@ async def _run_task(
     foreign tool transcript out of the next agent's chain. The
     planner gets the task string; every later agent gets the
     previous response's messages verbatim (matched call+result
-    pairs intact, never an orphan function_result).
+    pairs intact, never an orphan function_result), with the
+    router's delegation message prepended first: objective, output
+    format, boundaries, composed in code from structured fields.
     Planner and Builder also get the same labeled lesson snapshot
     as a separate user message, not as part of the handoff.
 
@@ -2031,6 +2071,20 @@ async def _run_task(
                 sandbox_open = True
             builder_session = session
             messages = _input_messages(previous)
+            files_line = (plan_text or "Files: []").partition("\n")[0]
+            messages.insert(0, _delegation_message(
+                "builder",
+                objective=title,
+                output_format=(
+                    "a verified PR on the task branch, "
+                    "with the test decisions recorded"
+                ),
+                boundaries=(
+                    f"change only the files in the plan's Files list ({files_line}); "
+                    "use only your granted tools and the shell allowlist; "
+                    f"at most {_BUILDER_ATTEMPTS_MAX} builder attempts"
+                ),
+            ))
             if lesson_context:
                 messages.append(_user_message(lesson_context))
             builder_attempts += 1

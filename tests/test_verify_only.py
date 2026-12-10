@@ -67,7 +67,7 @@ def test_verify_only_reviews_existing_head_without_builder(monkeypatch, tmp_path
 
     async def review(messages, *, session):
         assert tools._review_context.get().target == target
-        assert f"PR #42 at head {HEAD}" in messages[-1].text
+        assert f"PR #42 at head {HEAD}" in messages[0].text
         ledger.record("review_sign_off", pr_number=42, issue_number=7, verdict="approved", head_sha=HEAD)
         return _text_response("review complete")
 
