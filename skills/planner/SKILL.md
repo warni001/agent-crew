@@ -55,6 +55,9 @@ every shell command in the plan must match the builder's shell allowlist,
 and every tool the plan calls must be one of the builder's tools.
 
 The plan is the behavior specification; the tests are derived from it.
+The builder writes those tests from this Behavior section — the test-design
+note in skills/builder/SKILL.md states the rule: assert the meaningful
+property, not the literal.
 Commit to the contract before speccing the work: describe the desired
 behavior in a `Behavior:` section first, then the Files list, then the
 work detail that satisfies it. The `Behavior:` section has at least two

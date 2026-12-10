@@ -86,3 +86,39 @@ corrected claim. Full suite 1340 passed.
 
 Test decision: tests/test_docs.py::test_deploy_sh_keeps_crew_image_and_env_capacities | update test | the assertion pins the superseded claim that a re-run never downgrades a CLI-raised capacity; the audit prescribes pinning the corrected claim instead
 ```
+
+Test design — assert the property, not the literal.
+
+When you write a test, assert the meaningful property under test — the
+thing that means something specific — not a literal string, sequence, or
+count. A string match stays only when the string itself is the property:
+a user-visible message or a promised output format.
+
+- Event streams: presence, not sequence. When the intent is "these events
+  were recorded," assert the events are present with the right payloads,
+  not the exact list or a trailing slice. The brittle form was an exact
+  list match; the property form is a subset check, as in
+  tests/test_main_loop.py.
+- Counts: a guard with a name, or a presence check. An "exactly N" count
+  stays when it guards against extra work — and then it carries a comment
+  naming the guard, as in the six-gh-call guard in tests/test_ship.py
+  and the exactly-once start in tests/test_main_loop.py. A count with no
+  guard comment is a smell; an incidental count becomes a presence or
+  kind check. Dropping a count that guards against extra work is
+  weakening the test, and the reviewer blocks sign-off on a weakened
+  test.
+- Outcomes: behavior, not sentinel strings. When a test matches a literal
+  string to mean an outcome happened, state the outcome on its own terms
+  — in pytest-bdd, a scenario step; otherwise a direct assertion on the
+  outcome. The head matters; the wording does not.
+
+Leave exactness alone where exactness is the property: config values and
+model/effort defaults; pure-function outputs (price tables,
+`rates_for_deployment`, `dedup_meters`, `deployment_prices`); code
+identifiers (`plan_unexecutable`, `pr_*` codes); gh command construction
+(argv lists); user-visible tool result strings; pinned versions; endpoint
+URLs; empty-list checks; single-value returns.
+
+Borderline: when the order itself is what the test is about, the sequence
+stays — ship stage order, lifecycle order, the routing path. State the
+order as behavior, e.g. a Gherkin stage-order step.
