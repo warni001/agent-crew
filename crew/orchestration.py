@@ -1111,6 +1111,24 @@ def _synthetic_builder_response(detail: str) -> Any:
     )])
 
 
+def _parse_test_decisions(response: Any, failures: set[str]) -> dict[str, str]:
+    """Test-decision lines a builder response records for failing tests.
+
+    Only a line naming a test in `failures`, with action "fix code" or
+    "update test" and a non-empty reason, counts. Anything else is
+    ignored, and the failing node is reported as "no decision recorded".
+    """
+    decisions: dict[str, str] = {}
+    for line in str(response).splitlines():
+        if not line.startswith("Test decision: "):
+            continue
+        fields = [part.strip() for part in line.removeprefix("Test decision: ").rsplit(" | ", 2)]
+        if (len(fields) == 3 and fields[0] in failures and fields[2]
+                and fields[1] in ("fix code", "update test")):
+            decisions[fields[0]] = f"{fields[1]} — {fields[2]}"
+    return decisions
+
+
 async def _run_builder_once(
     agent: Any, session: Any, messages: list[Any], config: CrewConfig,
     review: ReviewAttempt, log: logging.Logger,
@@ -1194,13 +1212,7 @@ async def _run_builder_once(
     if not count_tool_calls(response):
         return (response, "no_action", "Builder made no tool calls.",
                 FailureSignature("builder", review.branch, "builder_no_action"))
-    for line in str(response).splitlines():
-        if not line.startswith("Test decision: "):
-            continue
-        fields = [part.strip() for part in line.removeprefix("Test decision: ").rsplit(" | ", 2)]
-        if (len(fields) == 3 and fields[0] in failures and fields[2]
-                and fields[1] in ("fix code", "update test")):
-            decisions[fields[0]] = f"{fields[1]} — {fields[2]}"
+    decisions.update(_parse_test_decisions(response, failures))
     if failures:
         detail = ("Full offline suite still not green:\n"
                   + "\n".join(f"- {node}: {decisions.get(node, 'no decision recorded')}"

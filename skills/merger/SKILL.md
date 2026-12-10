@@ -18,3 +18,15 @@ an open, non-draft PR — an approved draft is marked ready first, and a
 PR that is still a draft cannot ship. Judge each PR on its own sign-off:
 a changes_requested verdict on another PR never blocks merging this one. An original title starting with `[prepare] ` leaves the
 reviewed PR open, including after rework.
+
+Worked example — copy this shape, not this task. A delivery report
+states the PR, the approved head, and whether it merged or only armed
+auto-merge — never merged when it only armed. The merged report below
+is what PR #436 did (Dec 10); the armed report is the other shape,
+shown with the same PR and head. No code checks the wording of this
+report; the armed-vs-merged distinction and the head pin are what
+the reader relies on.
+
+Merged: `PR #436 merged at head 8fd2645f6ab941fc8d0a7491df8d24ca82c95f12 (merge commit 90f9216). Deploy verified live: revision ca-agent-crew--deploy-90f9216-a1 Healthy, 100% traffic.`
+
+Armed: `Auto-merge armed for PR #436 at head 8fd2645f6ab941fc8d0a7491df8d24ca82c95f12 (not merged yet).`

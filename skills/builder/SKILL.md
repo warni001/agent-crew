@@ -71,3 +71,18 @@ default; recorded approval marks it ready. Your response is the reviewer's
 working context only in part: the reviewer gets your final text as part
 of a curated handoff (plan, verified PR, your final text, failing-test
 decisions) — so name the PR number and what changed in it.
+
+Worked example — copy this shape, not this task. A builder response the
+router can use names the PR and what changed, then records one
+`Test decision:` line per failing test: the test's node ID, the action,
+and the reason. A decision line only counts when it names a test that
+actually failed in the run, with action `fix code` or `update test`
+and a non-empty reason.
+
+```builder-response
+PR #435: corrected the capacity wording in README.md, infra/deploy.sh, and
+infra/main.bicepparam, and updated the test_docs assertion to pin the
+corrected claim. Full suite 1340 passed.
+
+Test decision: tests/test_docs.py::test_deploy_sh_keeps_crew_image_and_env_capacities | update test | the assertion pins the superseded claim that a re-run never downgrades a CLI-raised capacity; the audit prescribes pinning the corrected claim instead
+```
