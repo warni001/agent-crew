@@ -38,6 +38,21 @@
         "cache_write_input": 0.25,
         "output": 0.75
       }
+    },
+    "gpt-6-2-astra": {
+      "input_token_threshold": 272000,
+      "shortco": {
+        "input": 8.0,
+        "cached_input": 0.4,
+        "cache_write_input": 10.0,
+        "output": 40.0
+      },
+      "longco": {
+        "input": 16.0,
+        "cached_input": 0.8,
+        "cache_write_input": 20.0,
+        "output": 60.0
+      }
     }
   },
   "catalog_names": {
@@ -49,6 +64,7 @@
     "gpt-5.4-mini-2026-03-17": "gpt-5-4-mini",
     "gpt-6.2-sol": "gpt-6-2-sol",
     "gpt-6.2-sol-2026-11-17": "gpt-6-2-sol",
-    "gpt-6-2-sol-test": "gpt-6-2-sol"
+    "gpt-6-2-sol-test": "gpt-6-2-sol",
+    "gpt-6.2-astra": "gpt-6-2-astra"
   }
 }

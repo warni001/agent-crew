@@ -14,8 +14,11 @@
 //       2026-11-17 (1M TPM pool, verified live Nov 27 — subscription
 //       allocation, not the deployment ceiling; the trial deployment
 //       provisioned and answered the same day; the 0 TPM reading from
-//       Nov 26-27 is stale). All four crew roles run on Sol; mini
-//       stays deployed as the fallback and for mini-chat.
+//       Nov 26-27 is stale), plus gpt-6.2-astra, Global Standard,
+//       version 2026-11-17 (verified in the westus3 model catalog
+//       Dec 10, 2026; not a crew role — deployed for one-off reviews).
+//       All four crew roles run on Sol; mini stays deployed as the
+//       fallback and for mini-chat.
 //     - Claude account in eastus2: claude-sonnet-5-5, Global Standard.
 //       Verified against the Claude on Foundry starter kit: eastus2 hosts
 //       all three Claude families.
@@ -68,6 +71,9 @@ param gptSolCapacity int = 10
 
 @description('Global Standard capacity (thousands of TPM) for the gpt-6-luna deployment. The bicepparam default is 500, mirroring Sol: the Luna pool is 1M TPM (portal, Dec 5, 2026) and Sol\'s old 100K cap was the bottleneck behind 44.51% rate limiting, not the pool.')
 param gptLunaCapacity int = 10
+
+@description('Global Standard capacity (thousands of TPM) for the gpt-6.2-astra deployment. The bicepparam default is 500, mirroring Sol and Luna. Not a crew role — deployed for one-off reviews.')
+param gptAstraCapacity int = 10
 
 @description('Global Standard capacity (thousands of TPM) for the Sonnet deployment.')
 param claudeCapacity int = 10
@@ -310,6 +316,34 @@ resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-1
       format: 'OpenAI'
       name: 'gpt-6-luna'
       version: '2026-09-22'
+    }
+    versionUpgradeOption: 'OnceCurrentVersionExpired'
+  }
+  dependsOn: [
+    gptProject
+  ]
+}
+
+// gpt-6.2-astra, Global Standard, version 2026-11-17. Verified in
+// the westus3 model catalog Dec 10, 2026 (GenerallyAvailable).
+// Not a crew role — deployed for one-off reviews. Subscription quota
+// for Astra in westus3 could not be confirmed from the CLI
+// (az cognitiveservices usage list returns empty; az quota list shows
+// no Astra rows): if the subscription has no Astra quota, this
+// deployment fails and the fallback is deployModels=false or a quota
+// request.
+resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+  parent: gptAccount
+  name: 'gpt-6-2-astra'
+  sku: {
+    name: 'GlobalStandard'
+    capacity: gptAstraCapacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: 'gpt-6.2-astra'
+      version: '2026-11-17'
     }
     versionUpgradeOption: 'OnceCurrentVersionExpired'
   }
