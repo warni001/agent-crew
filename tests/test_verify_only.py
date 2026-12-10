@@ -136,6 +136,89 @@ def test_verify_only_findings_route_back_to_planner(monkeypatch, tmp_path):
     assert any("## Plan 1 — amended plan after verification findings" in body for body in comments)
 
 
+def test_verify_only_recorded_findings_route_back_to_planner(monkeypatch, tmp_path):
+    """#417 short-circuit: findings already recorded against the
+    verified head send a re-queued task back to the planner — the
+    reviewer does not rediscover them first."""
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    # A re-queued task: the previous run's reviewer already recorded
+    # findings against this head.
+    ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                  verdict="changes_requested", head_sha=HEAD, notes=FINDINGS)
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(flow, "_verify_builder_pr",
+                        Mock(return_value=tools.TaskPR(BRANCH, 42, HEAD)))
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=_snapshot(armed=False)))
+    monkeypatch.setattr(flow, "spent_usd", lambda: 0.0)
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    comments = []
+    calls = {"review": 0}
+
+    async def review(messages, *, session):
+        calls["review"] += 1
+        ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                      verdict="approved", head_sha=HEAD)
+        return _text_response("review complete")
+
+    merger_reply = _text_response("merger did its part")
+    merger_reply.messages[-1].author_name = "merger"
+    roles = {
+        "planner": FakeAgent([_text_response("Verify PR #42"),
+                              _pair_response("fix the PR")], name="planner"),
+        "builder": FakeAgent([_tool_response("builder fixed it")], name="builder"),
+        "reviewer": Mock(run=review),
+        "merger": FakeAgent([merger_reply], name="merger"),
+    }
+    outputs = asyncio.run(flow.run_task(
+        roles, "[prepare] Give the auditor skill a Role header", config,
+        review=attempt, comment=lambda repo, issue, body: comments.append(body)))
+    # Check who completed the flow, not the wording of the reply.
+    assert [name for name, _ in flow.agent_summaries(outputs)][-1] == "merger"
+    # The recorded findings re-planned once — no verification-only review.
+    assert len(roles["planner"].calls) == 2
+    second_input = " ".join(
+        c.text for m in roles["planner"].calls[1] for c in m.contents if c.type == "text")
+    assert FINDINGS in second_input
+    assert calls["review"] == 1
+    assert len(roles["builder"].calls) == 1
+    assert ("planner", "planner", "recorded_findings: " + FINDINGS) in attempt.transitions
+    assert any("## Plan 1 — amended plan after verification findings" in body for body in comments)
+    assert not any("Verification request — PR #42" in body for body in comments)
+
+
+def test_recorded_task_state_routes_on_current_head_findings(tmp_path):
+    """#417 seam: only a changes_requested sign-off for this issue
+    at the verified head surfaces findings; anything else leaves
+    the open PR to the reviewer."""
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    attempt.target = tools.TaskPR(BRANCH, 42, HEAD)
+
+    def decision():
+        return flow.pick_next_agent(flow._recorded_task_state(attempt, config))
+
+    assert decision()["agent"] == "reviewer"
+    ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                  verdict="approved", head_sha=HEAD)
+    assert decision()["agent"] == "reviewer"
+    ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                  verdict="changes_requested", head_sha="b" * 40, notes=FINDINGS)
+    assert decision()["agent"] == "reviewer"
+    ledger.record("review_sign_off", pr_number=42, issue_number=8,
+                  verdict="changes_requested", head_sha=HEAD, notes=FINDINGS)
+    assert decision()["agent"] == "reviewer"
+    ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                  verdict="changes_requested", head_sha=HEAD, notes="")
+    assert decision()["agent"] == "reviewer"
+    ledger.record("review_sign_off", pr_number=42, issue_number=7,
+                  verdict="changes_requested", head_sha=HEAD, notes=FINDINGS)
+    routed = decision()
+    assert routed["agent"] == "planner"
+    assert routed["findings"] == [FINDINGS]
+
+
 @pytest.mark.parametrize("bad_pr", ["wrong-branch", "unresolvable"])
 def test_verify_only_bad_declaration_replans(monkeypatch, tmp_path, bad_pr):
     ledger = Ledger(tmp_path / "ledger.jsonl")
