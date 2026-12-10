@@ -60,9 +60,10 @@
 # Re-running is safe: the deployment is incremental, and it keeps the
 # crew running — the image is the sha-tagged image for the current
 # checkout, not the placeholder, and capacities come from the
-# environment, so a re-run never downgrades a capacity raised live by
-# CLI. It WILL reset the deploy SP credential each run and update the
-# repo secret to match.
+# environment (or a repo-root .env, sourced first), so a re-run keeps
+# the capacities you set there; a capacity raised only live by CLI is
+# reset by the next run. It WILL reset the deploy SP credential each
+# run and update the repo secret to match.
 set -euo pipefail
 
 if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--prepare-ledger" ]; }; then

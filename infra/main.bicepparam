@@ -9,11 +9,13 @@ param baseName = 'agent-crew'
 param location = 'westus3'
 param claudeLocation = 'eastus2'
 param deployModels = true
-// Model capacities (thousands of TPM) come from the environment so a
-// re-run never downgrades a capacity raised live by CLI: GPT_SOL_CAPACITY
-// default 500 is the live Sol capacity (raised Nov 28); GPT_MINI_CAPACITY
-// default 200; CLAUDE_CAPACITY default 10; GPT_LUNA_CAPACITY default 500,
-// mirroring Sol (the Luna pool is 1M TPM, portal Dec 5, 2026).
+// Model capacities (thousands of TPM) come from the environment (or a
+// repo-root .env, sourced by deploy.sh): set a capacity there to keep it
+// across re-runs — a capacity raised only live by CLI is reset by the
+// next deploy run. GPT_SOL_CAPACITY default 500 is the live Sol capacity
+// (raised Nov 28); GPT_MINI_CAPACITY default 200; CLAUDE_CAPACITY
+// default 10; GPT_LUNA_CAPACITY default 500, mirroring Sol (the Luna
+// pool is 1M TPM, portal Dec 5, 2026).
 // readEnvironmentVariable only returns strings, so the defaults are
 // string literals wrapped in int().
 param gptMiniCapacity = int(readEnvironmentVariable('GPT_MINI_CAPACITY', '200'))

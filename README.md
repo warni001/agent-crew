@@ -96,9 +96,11 @@ Four things need you before (or right after) the deploy:
    `CREW_CONTAINER_IMAGE` if set), so a re-run keeps the crew running
    instead of resetting it to helloworld, and model capacities come
    from the environment (`GPT_SOL_CAPACITY`, `GPT_MINI_CAPACITY`,
-   `GPT_LUNA_CAPACITY`, `CLAUDE_CAPACITY`) so a re-run never downgrades
-   a capacity raised live by CLI. `GPT_LUNA_CAPACITY` defaults to 500,
-   mirroring Sol, when unset. The placeholder image applies only on a true
+   `GPT_LUNA_CAPACITY`, `CLAUDE_CAPACITY`): set a capacity in the
+   environment or in a repo-root `.env` (never committed) and re-run
+   `deploy.sh` — a capacity raised only live by CLI is reset by the
+   next deploy run. `GPT_LUNA_CAPACITY` defaults to 500, mirroring
+   Sol, when unset. The placeholder image applies only on a true
    bootstrap (no git checkout, no image override).
 
 ## Crew-wide stop rules
