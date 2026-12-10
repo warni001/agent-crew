@@ -725,8 +725,11 @@ class TaskPR:
     number: int
     head: str
 
-    def verify(self, repo: str, *, allow_merged: bool = False) -> None:
-        pr = _pr_view(repo, self.number, "headRefOid,headRefName,baseRefName,state,isCrossRepository")
+    def verify(self, repo: str, *, allow_merged: bool = False, expected_base: str | None = None) -> None:
+        fields = "headRefOid,headRefName,baseRefName,state,isCrossRepository"
+        pr = _pr_view(repo, self.number, fields if expected_base is None else fields + ",baseRefOid")
+        if expected_base is not None and pr["baseRefOid"] != expected_base:
+            raise RuntimeError("PR base moved since the rebase proof; review again")
         if (not _valid_sha(self.head) or pr["headRefOid"] != self.head
                 or pr["headRefName"] != self.branch or pr["baseRefName"] != "main"
                 or pr["isCrossRepository"] is not False
@@ -734,11 +737,50 @@ class TaskPR:
             raise RuntimeError(f"PR #{self.number} does not match the pushed task commit on {self.branch}.")
 
 
+def _rebase_only_base(repo: str, target: TaskPR, approved: str) -> str | None:
+    """Return the pinned main SHA if Git proves an exact, clean replay."""
+    _check_repo(repo)
+    if not (_valid_sha(approved) and _valid_sha(target.head)) or approved == target.head:
+        return None
+    try:
+        pr = _pr_view(repo, target.number,
+                      "baseRefOid,baseRefName,headRefOid,headRefName,state,isCrossRepository")
+        base = pr["baseRefOid"]
+        if (not _valid_sha(base) or pr["baseRefName"] != "main"
+                or pr["headRefOid"] != target.head or pr["headRefName"] != target.branch
+                or pr["state"] != "OPEN" or pr["isCrossRepository"] is not False):
+            return None
+        with tempfile.TemporaryDirectory(prefix="crew-rebase-proof-") as directory:
+            def git(*args: str) -> str:
+                return _run(["git", "-C", directory, *args], raw_stdout=True).strip()
+
+            git("init", "--bare")
+            # shortcut: fetch by SHA; retain approved objects separately if old
+            # force-pushed commits become unavailable often enough to matter.
+            git("fetch", "--no-tags", "--no-write-fetch-head", f"https://github.com/{repo}.git",
+                approved, base, target.head)
+            old_base = git("merge-base", "--all", approved, base)
+            new_base = git("merge-base", "--all", target.head, base)
+            if (not (_valid_sha(old_base) and _valid_sha(new_base))
+                    or old_base in (new_base, approved) or new_base == target.head):
+                return None
+            git("merge-base", "--is-ancestor", old_base, new_base)
+            replay = git("merge-tree", "--write-tree", "--no-messages",
+                         f"--merge-base={old_base}", new_base, approved)
+            if _valid_sha(replay) and replay == git("rev-parse", f"{target.head}^{{tree}}"):
+                return base
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError):
+        # A missing object, unsupported merge-tree, or conflict needs normal review.
+        pass
+    return None
+
+
 @dataclass
 class _ReviewContext:
     issue_number: int | None
     target: TaskPR
     diff_read: bool = False
+    expected_base: str | None = None
 
 
 _review_context: ContextVar[_ReviewContext | None] = ContextVar("review_context", default=None)
@@ -753,6 +795,8 @@ def read_pr(repo: str, pr_number: int) -> str:
     base, head = pr["baseRefOid"], pr["headRefOid"]
     if review is not None and head != review.target.head:
         raise RuntimeError("PR head moved; stop and report it")
+    if review is not None and review.expected_base is not None and base != review.expected_base:
+        raise RuntimeError("PR base moved since the rebase proof; review again")
     if not (_valid_sha(base) and _valid_sha(head)):
         raise RuntimeError("GitHub did not return valid PR commit IDs")
     diff = _run([
@@ -898,11 +942,11 @@ def comment_on_issue(repo: str, number: int, body: str) -> str:
 
 
 @contextmanager
-def review_task_issue(issue_number: int | None, target: TaskPR):
+def review_task_issue(issue_number: int | None, target: TaskPR, *, expected_base: str | None = None):
     """Bind formal review and its diff read to one workflow review attempt."""
     if issue_number is not None and (type(issue_number) is not int or issue_number < 1):
         raise ValueError("issue number must be a positive integer")
-    token = _review_context.set(_ReviewContext(issue_number, target))
+    token = _review_context.set(_ReviewContext(issue_number, target, expected_base=expected_base))
     try:
         yield
     finally:
@@ -943,7 +987,10 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
             raise RuntimeError("review requires the verified task PR and head")
         if not review.diff_read:
             raise RuntimeError("complete read_pr for the verified task PR and head before signing off")
-        target.verify(ALLOWED_REPO)
+        if review.expected_base is None:
+            target.verify(ALLOWED_REPO)
+        else:
+            target.verify(ALLOWED_REPO, expected_base=review.expected_base)
     elif _pr_view(ALLOWED_REPO, pr_number, "headRefOid")["headRefOid"] != head_sha:
         raise RuntimeError("PR head moved since the diff was read; review the new head")
 

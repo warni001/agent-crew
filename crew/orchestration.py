@@ -1046,16 +1046,18 @@ def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_te
     return f"{header}\n\n{plan_text}"
 
 
-def verification_comment_body(pr_number: int, head: str) -> str:
+def verification_comment_body(pr_number: int, head: str, *, rebase_only: bool = False) -> str:
     """The comment body for a verification-only handoff (issue #384):
     the planner found an open PR on the task branch and handed it to
     the reviewer without writing a plan. The reviewer alone judges
     whether the PR satisfies the issue."""
-    return (
-        f"## Verification request — PR #{pr_number} at {head}\n\n"
+    detail = (
+        "Git proved a rebase-only change; no new plan or build is needed."
+        if rebase_only else
         "The planner found an open PR on the task branch and handed it to the reviewer "
         "without writing a plan; the reviewer judges whether it satisfies the issue."
     )
+    return f"## Verification request — PR #{pr_number} at {head}\n\n{detail}"
 
 
 def prescription_comment_body(outcome: str, detail: str, signature: FailureSignature | None,
@@ -1481,6 +1483,48 @@ def _curated_reviewer_input(previous: Any, plan_text: str | None,
     return messages
 
 
+def _rebase_approval(config: CrewConfig, review: ReviewAttempt, *,
+                     allow_other_issue: bool = False) -> tuple[dict, str] | None:
+    """Select only the latest eligible approval, then prove the rebase in Git."""
+    try:
+        rows = review_ledger(config.ledger_path).sign_offs(review.target.number)
+    except (OSError, ValueError, AttributeError):
+        return None
+    latest = rows[-1] if rows else {}
+    issue = latest.get("issue_number")
+    if latest.get("verdict") != "approved" or (
+        not allow_other_issue
+        and (type(issue) is not type(review.issue_number) or issue != review.issue_number)
+    ):
+        return None
+    if base := tools._rebase_only_base(config.repo, review.target, latest.get("head_sha")):
+        return latest, base
+    return None
+
+
+def _review_rebase(config, review, outputs, proof):
+    """Record a fresh formal approval, or fall back if the baseline changed."""
+    baseline, base = proof
+    target = review.target
+    ledger = review_ledger(config.ledger_path)
+    notes = f"Rebase-only: no content to re-review since approval of {baseline['head_sha']}."
+    try:
+        rows = ledger.sign_offs(target.number)
+        if not rows or rows[-1] != baseline:
+            return None
+        review.before = len(rows)
+        with tools.review_task_issue(review.issue_number, target, expected_base=base):
+            tools.read_pr(config.repo, target.number)
+            if ledger.sign_offs(target.number) != rows:
+                return None
+            tools.record_sign_off(target.number, "approved", target.head, notes)
+    except (RuntimeError, OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+        raise TaskStalled("review_unavailable", str(exc), outputs) from exc
+    return AgentResponse(messages=[Message(
+        role="assistant", author_name="reviewer", contents=[Content.from_text(notes)],
+    )])
+
+
 async def _run_reviewer(agent, previous, session, review, config, outputs,
                         plan_text: str | None = None,
                         decisions: dict[str, str] | None = None):
@@ -1875,15 +1919,18 @@ async def _run_task(
     # trailing "(description)" — the merge-issue title format, e.g.
     # "Merge PR #42 (spend.py cache-write pricing)". Anything else
     # trailing the PR number still needs a file plan.
-    existing = re.fullmatch(r"(?:\[ship\] )?(?i:merge|ship|rebase and merge) PR #([1-9][0-9]*)(?: \([^)]*\))?", title)
+    existing = re.fullmatch(
+        r"(?:\[ship\] )?(?i:(merge|ship|rebase and merge)) PR #([1-9][0-9]*)(?: \([^)]*\))?", title)
+    rebase_proof = None
+    rebase_approved = False
     review.shipping = not title.startswith("[prepare] ")
     if existing is not None:
         try:
-            review.target = _verify_existing_pr(config.repo, int(existing[1]))
+            review.target = _verify_existing_pr(config.repo, int(existing[2]))
         except TaskLimitExceeded:
             raise
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
-            raise TaskStalled("pr_blocked", f"Could not verify the requested PR #{existing[1]}: {exc}", outputs) from exc
+            raise TaskStalled("pr_blocked", f"Could not verify the requested PR #{existing[2]}: {exc}", outputs) from exc
         review.no_edit_ship = True
     builder_session = None
     sandbox_open = False
@@ -2102,6 +2149,16 @@ async def _run_task(
             raise exc
         return _cap_stall(exc, node, transitions, outputs, review.delivery_status)
 
+    if existing is not None and existing[1].lower() == "rebase and merge":
+        try:
+            _check_delivery_limits(config)
+            rebase_proof = _rebase_approval(config, review, allow_other_issue=True)
+        except TaskLimitExceeded as exc:
+            raise cap_stall(exc) from exc
+        if rebase_proof is not None:
+            route("start", "reviewer", f"rebase-only: PR #{review.target.number}")
+            node = "reviewer"
+
     while True:
         try:
             _check_delivery_limits(config)
@@ -2182,8 +2239,14 @@ async def _run_task(
                     )
                     continue
                 review.verify_only = True
-                _post_comment(verification_comment_body(pr_number, review.target.head))
-                route("planner", "reviewer", f"verification only: PR #{pr_number}")
+                try:
+                    rebase_proof = _rebase_approval(config, review)
+                except TaskLimitExceeded as exc:
+                    raise cap_stall(exc) from exc
+                _post_comment(verification_comment_body(
+                    pr_number, review.target.head, rebase_only=rebase_proof is not None))
+                reason = "rebase-only" if rebase_proof is not None else "verification only"
+                route("planner", "reviewer", f"{reason}: PR #{pr_number}")
                 node = "reviewer"
                 continue
             options = {"no_edit_ship": True} if review.no_edit_ship else {}
@@ -2297,11 +2360,17 @@ async def _run_task(
             node = "reviewer"
             continue
         if node == "reviewer":
-            agent = roles["reviewer"]
-            session = agent.create_session()
             try:
-                response = await _run_reviewer(agent, previous, session, review, config, outputs,
-                                               plan_text=plan_text, decisions=pytest_decisions)
+                response = None
+                if rebase_proof is not None:
+                    response = _review_rebase(config, review, outputs, rebase_proof)
+                    rebase_proof = None
+                    rebase_approved = response is not None
+                if response is None:
+                    agent = roles["reviewer"]
+                    response = await _run_reviewer(agent, previous, agent.create_session(), review,
+                                                   config, outputs, plan_text=plan_text,
+                                                   decisions=pytest_decisions)
             except TaskLimitExceeded as exc:
                 raise cap_stall(exc) from exc
             outputs.append(response)
@@ -2434,6 +2503,10 @@ async def _run_task(
                     )])
                     outputs.append(response)
                     return outputs
+                if rebase_approved:
+                    raise review.delivery_stall("pr_blocked", RuntimeError(
+                        f"PR #{review.target.number} has blockers after rebase-only review; left open."
+                    ))
                 # Ship findings: one shared repair round, then a fresh review.
                 if repair_rounds < _REPAIR_ROUNDS_MAX:
                     repair_rounds += 1
