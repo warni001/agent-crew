@@ -119,7 +119,7 @@ def test_deploy_sh_keeps_crew_image_and_env_capacities(repo_root):
     assert "readEnvironmentVariable('CREW_CONTAINER_IMAGE'" in params
     readme = _read(repo_root, "README.md").lower()
     assert "keeps the crew running" in readme
-    assert "never downgrades a capacity" in readme
+    assert "a capacity raised only live by cli is reset by the next deploy run" in readme
 
 
 def test_bicep_declares_diagnostic_settings(repo_root):
