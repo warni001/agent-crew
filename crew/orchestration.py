@@ -1005,6 +1005,20 @@ def _format_audit_message(result: dict) -> str:
 _AUDIT_EVIDENCE_BOUND = 20_000
 
 
+def _failing_test_node(pytest_failures: set[str]) -> str:
+    """The failing test node the auditor should see: the first named
+    node, alphabetically; the unparsed-failure sentinel only when it
+    is the only failure recorded, so the failure is still recorded
+    instead of looking clean. The sentinel sorts before any
+    `tests/...` node, so picking the sorted first entry hands the
+    auditor the sentinel whenever it accumulates alongside a named
+    failure (issue #471)."""
+    named = sorted(n for n in pytest_failures if n != tools._UNPARSED_PYTEST_FAILURE)
+    if named:
+        return named[0]
+    return sorted(pytest_failures)[0] if pytest_failures else ""
+
+
 def _preferred_feature_name(pytest_failures: set[str]) -> str | None:
     """The feature file for the failing test's module, by the repo's
     naming convention: tests/test_<name>.py (or
@@ -1012,7 +1026,7 @@ def _preferred_feature_name(pytest_failures: set[str]) -> str | None:
     None when no failing test maps to a feature file."""
     if not pytest_failures:
         return None
-    stem = Path(sorted(pytest_failures)[0].split("::", 1)[0]).stem
+    stem = Path(_failing_test_node(pytest_failures).split("::", 1)[0]).stem
     if not stem.startswith("test_"):
         return None
     name = stem[len("test_"):]
@@ -1133,7 +1147,7 @@ def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "",
         raise ValueError("snapshot_ref must be a commit SHA")
     test_source = ""
     if pytest_failures:
-        node = sorted(pytest_failures)[0]
+        node = _failing_test_node(pytest_failures)
         test_path = node.split("::", 1)[0]
         if text := read_text(test_path):
             test_source = bound(text)
@@ -2380,7 +2394,7 @@ async def _run_task(
         audit_result = await audit(
             config, task=task,
             behavior=_behavior_section(plan_text or ""),
-            failing_test=sorted(pytest_failures)[0] if pytest_failures else "",
+            failing_test=_failing_test_node(pytest_failures),
             evidence=detail,
             test_source=test_source,
             feature_content=feature_content,
