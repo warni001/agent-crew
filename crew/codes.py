@@ -72,6 +72,9 @@ REGISTRY: dict[str, Code] = {
     "plan_unexecutable": _failure(
         "plan_unexecutable", "plan",
         "The plan calls for a tool outside the builder's set or a command outside the shell allowlist."),
+    "plan_no_edit_retarget": _failure(
+        "plan_no_edit_retarget", "plan",
+        "Planner's verification request names a different PR than the explicitly authorized no-edit PR."),
     # PR verification.
     "no_pr": _failure(
         "no_pr", "pr",

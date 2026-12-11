@@ -246,3 +246,37 @@ def test_verify_only_bad_declaration_replans(monkeypatch, tmp_path, bad_pr):
     # The one replan escalates; another planner turn would be extra work.
     assert len(roles["planner"].calls) == 2
     roles["builder"].run.assert_not_called()
+
+
+def test_verify_only_no_edit_retarget_rejected(monkeypatch, tmp_path):
+    """#446: on an explicit no-edit request for PR #42, a planner
+    verification request naming PR #43 is rejected before install —
+    the target stays #42 and no review step runs against #43."""
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    config = CrewConfig(ledger_path=str(ledger.path), deadline_iso=CONFIG.deadline_iso)
+    monkeypatch.setattr(tools.TaskPR, "verify", Mock())
+    monkeypatch.setattr(tools, "_pr_view", Mock(return_value=_snapshot(armed=False)))
+    monkeypatch.setattr(flow, "spent_usd", lambda: 0.0)
+    attempt = flow.ReviewAttempt(BRANCH, issue_number=7)
+    question = ("Files: []\nQuestion: Can the PR ship as is?\n"
+                "Options: yes; no\nRecommendation: no, it needs work")
+    roles = {
+        "planner": FakeAgent([_text_response("Verify PR #43"),
+                              _text_response(question)], name="planner"),
+        "builder": Mock(), "reviewer": Mock(), "merger": Mock(),
+    }
+    with pytest.raises(flow.TaskStalled) as err:
+        asyncio.run(flow.run_task(
+            roles, "Ship PR #42", config, review=attempt))
+    assert err.value.reason == "planner_question"
+    # Exactly one replan: the retarget rejection, then the escalation.
+    assert len(roles["planner"].calls) == 2
+    second_input = " ".join(
+        c.text for m in roles["planner"].calls[1] for c in m.contents if c.type == "text")
+    assert "PR #43" in second_input and "PR #42" in second_input
+    assert attempt.target is not None and attempt.target.number == 42
+    assert ("planner", "planner",
+            "plan_unverified: verification request named PR #43, "
+            "not the authorized no-edit PR #42") in attempt.transitions
+    roles["reviewer"].run.assert_not_called()
+    roles["builder"].run.assert_not_called()
