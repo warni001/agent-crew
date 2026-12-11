@@ -125,13 +125,22 @@ _NEGATION = re.compile(r"\b(?:not|never|no|without|fails|rejects|refuses|cannot)
 # this many times per task — the first attempt plus up to 2 retries,
 # each retry preceded by an audit and a planner re-plan with an
 # amended plan. A failure on the last attempt stalls instead of
-# retrying. Repairs (_repair_pr) are governed by the one-repair-round
-# bound, not by this count.
+# retrying. "Three attempts" counts every builder invocation: the
+# first attempt, audit-retries, and repairs (_repair_pr) alike
+# (issue #451) — the normal-builder counter alone left the cap
+# ambiguous, since repairs did not count. Repairs are still governed
+# by the one-repair-round bound as well: a run gets at most one
+# repair round AND at most three builder invocations, whichever
+# binds first. The cap is enforced before invoking, so a cap reached
+# by repairs refuses the next attempt without spending a builder call.
 _BUILDER_ATTEMPTS_MAX = 3
 
 # A builder failure maps to a stall reason when the attempt bound is
 # exhausted (or no audit function is available to retry with).
+# "attempt_cap" is the synthetic outcome for a refusal: the cap was
+# already spent when another builder invocation was requested.
 _BUILDER_STALL_REASONS = {
+    "attempt_cap": "builder_failed",
     "not_ready": "builder_no_pr",
     "no_action": "builder_no_action",
     "test_failures": "builder_failed",
@@ -996,7 +1005,84 @@ def _format_audit_message(result: dict) -> str:
 _AUDIT_EVIDENCE_BOUND = 20_000
 
 
-def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "") -> tuple[str, str, str]:
+def _preferred_feature_name(pytest_failures: set[str]) -> str | None:
+    """The feature file for the failing test's module, by the repo's
+    naming convention: tests/test_<name>.py (or
+    test_<name>_acceptance.py) implements tests/features/<name>.feature.
+    None when no failing test maps to a feature file."""
+    if not pytest_failures:
+        return None
+    stem = Path(sorted(pytest_failures)[0].split("::", 1)[0]).stem
+    if not stem.startswith("test_"):
+        return None
+    name = stem[len("test_"):]
+    if name.endswith("_acceptance"):
+        name = name[: -len("_acceptance")]
+    return f"{name}.feature" if name else None
+
+
+def _read_snapshot_text(ref: str, path: str) -> str | None:
+    """One file's content from the preserved worker snapshot, or None
+    when it cannot be read there. The path is validated like a
+    worktree read (_inside_repo refuses escapes); the ref is a
+    validated SHA, never interpolated from untrusted input."""
+    try:
+        relative = tools._inside_repo(path).relative_to(tools._repo_root())
+    except (ValueError, OSError, RuntimeError):
+        return None
+    try:
+        return tools._run(["git", "show", f"{ref}:{relative}"], raw_stdout=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _snapshot_feature_names(ref: str) -> list[str]:
+    """Feature filenames in the preserved worker snapshot, or [] when
+    the snapshot cannot be listed."""
+    try:
+        out = tools._run(["git", "ls-tree", "-r", "--name-only", ref, "--", "tests/features"],
+                         raw_stdout=True)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    return [Path(line).name for line in out.splitlines()
+            if line.startswith("tests/features/") and line.endswith(".feature")]
+
+
+def _fetch_snapshot_ref(review: ReviewAttempt) -> str | None:
+    """The preserved worker snapshot for the audit: the latest builder
+    checkpoint's head SHA, fetched when its objects are not already
+    local — or None when the worker's tree was never preserved (no
+    checkpoint, a failed push, or a fetch that did not bring the
+    head's objects). The SHA itself pins the tree that failed, so
+    the branch tip is irrelevant once the objects are present; an
+    unchanged tree is the starting commit, which is already local
+    and needs no fetch. No checkpoint means the builder never ran
+    in a sandbox (offline tests, or a local run), so the controller
+    checkout IS the worker's tree and local reads are correct — the
+    caller treats that case separately."""
+    if not review.builder_checkpoints:
+        return None
+    last = review.builder_checkpoints[-1]
+    if last.get("outcome") not in ("pushed", "unchanged"):
+        return None
+    head = last.get("head_sha")
+    if not isinstance(head, str) or not tools._valid_sha(head):
+        return None
+    if not tools._BRANCH_RE.fullmatch(review.branch):
+        return None
+    try:
+        tools._run(["git", "cat-file", "-e", head])
+    except (OSError, RuntimeError, ValueError):
+        try:
+            tools._run(["git", "fetch", "--no-tags", "origin", review.branch])
+            tools._run(["git", "cat-file", "-e", head])
+        except (OSError, RuntimeError, ValueError):
+            return None
+    return head
+
+
+def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "",
+                          snapshot_ref: str | None = None) -> tuple[str, str, str]:
     """The evidence the audit turn judges from, beyond the node
     name and the failure detail: the failing test's source, the
     Gherkin spec on the task branch, and the implementation source
@@ -1004,48 +1090,73 @@ def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "") -> tup
     node ID (`tests/test_x.py::test_y`); the file is the part
     before the first `::`, read from the local checkout and
     bounded to 20KB — the same read bound as the other audit
-    inputs. The .feature files are every `tests/features/*.feature`
-    on the task branch, joined with a filename header and bounded
-    to 20KB total. The implementation source is the plan's `Files:`
-    list entries that name implementation files — every entry except
-    ones under `tests/` (the test and its spec are already covered
-    above), plain paths and single-key `{"create": ...}` dicts alike
-    — read from the local checkout in plan order, joined with a
-    `# <path>` header per file and bounded to 20KB total, with the
-    same truncation marker as the other evidence. Entries that
-    cannot be read (a create target that does not exist yet, a
+    inputs. The .feature files are the `tests/features/*.feature`
+    files, ordered with the failing test's own feature first (the
+    repo's naming convention: tests/test_<name>.py implements
+    tests/features/<name>.feature), then the rest alphabetically,
+    joined with a filename header and bounded to 20KB total — the
+    relevant scenario arrives instead of being cut off by an
+    alphabetical prefix. The implementation source is the plan's
+    `Files:` list entries that name implementation files — every
+    entry except ones under `tests/` (the test and its spec are
+    already covered above), plain paths and single-key
+    `{"create": ...}` dicts alike — read in plan order, joined
+    with a `# <path>` header per file and bounded to 20KB total,
+    with the same truncation marker as the other evidence. Entries
+    that cannot be read (a create target that does not exist yet, a
     missing file) are skipped. Any of the three values is "" when
     it cannot be read, and the audit payload omits an empty value,
     so a run with no readable implementation source sends exactly
-    the payload it sent before."""
+    the payload it sent before.
+    `snapshot_ref` is the preserved worker snapshot's head SHA
+    (issue #451): when given, every file is read from that snapshot
+    instead of the controller checkout — the controller checkout is
+    stale after a sandbox run, because a preservation push does not
+    refresh its local files. The ref must be a valid SHA; anything
+    else raises ValueError, so a caller bug cannot make the audit
+    read an arbitrary ref."""
+
+    def read_text(path: str) -> str | None:
+        if snapshot_ref is not None:
+            return _read_snapshot_text(snapshot_ref, path)
+        try:
+            return tools._inside_repo(path).read_text(encoding="utf-8")
+        except (ValueError, OSError, RuntimeError):
+            return None
+
+    def bound(text: str) -> str:
+        if len(text) > _AUDIT_EVIDENCE_BOUND:
+            return text[:_AUDIT_EVIDENCE_BOUND] + "\n... (truncated to 20000 characters)"
+        return text
+
+    if snapshot_ref is not None and not tools._valid_sha(snapshot_ref):
+        raise ValueError("snapshot_ref must be a commit SHA")
     test_source = ""
     if pytest_failures:
         node = sorted(pytest_failures)[0]
         test_path = node.split("::", 1)[0]
+        if text := read_text(test_path):
+            test_source = bound(text)
+    if snapshot_ref is not None:
+        feature_names = _snapshot_feature_names(snapshot_ref)
+    else:
         try:
-            target = tools._inside_repo(test_path)
-            text = target.read_text(encoding="utf-8")
+            features_dir = tools._repo_root() / "tests" / "features"
+            feature_names = sorted(p.name for p in features_dir.glob("*.feature")) \
+                if features_dir.is_dir() else []
         except (ValueError, OSError, RuntimeError):
-            text = ""
-        if text:
-            test_source = text[:_AUDIT_EVIDENCE_BOUND]
-            if len(text) > _AUDIT_EVIDENCE_BOUND:
-                test_source += "\n... (truncated to 20000 characters)"
+            feature_names = []
+    if (preferred := _preferred_feature_name(pytest_failures)) in feature_names:
+        feature_names = [preferred, *[name for name in feature_names if name != preferred]]
     feature_content = ""
-    try:
-        features_dir = tools._repo_root() / "tests" / "features"
-        feature_files = sorted(features_dir.glob("*.feature")) if features_dir.is_dir() else []
-    except (ValueError, OSError, RuntimeError):
-        feature_files = []
     parts: list[str] = []
     used = 0
     truncated = False
-    for feature_file in feature_files:
-        try:
-            text = feature_file.read_text(encoding="utf-8")
-        except (ValueError, OSError, RuntimeError):
+    for name in feature_names:
+        text = read_text(f"tests/features/{name}")
+        if text is None:
             continue
-        chunk = f"# {feature_file.name}\n{text}"
+        chunk = f"# {name}\n{text}"
         if used + len(chunk) > _AUDIT_EVIDENCE_BOUND:
             chunk = chunk[: max(0, _AUDIT_EVIDENCE_BOUND - used)]
             if chunk:
@@ -1079,9 +1190,8 @@ def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "") -> tup
             seen.add(path)
             if Path(path).parts and Path(path).parts[0] == "tests":
                 continue
-            try:
-                text = tools._inside_repo(path).read_text(encoding="utf-8")
-            except (ValueError, OSError, RuntimeError):
+            text = read_text(path)
+            if text is None:
                 continue
             chunk = f"# {path}\n{text}"
             if used + len(chunk) > _AUDIT_EVIDENCE_BOUND:
@@ -1237,8 +1347,13 @@ async def _run_builder_once(
             raise
         except Exception as exc:
             # A model/service error is a routing signal, not a fatal
-            # failure: the router audits and re-plans. A 429 is
-            # transient; a service/model failure is a model error.
+            # failure: the router stalls without an audit or a
+            # re-plan (issue #451). A 429 is transient; a
+            # service/model failure is a model error — either way
+            # there is no failing test for the auditor to judge, so
+            # auditing it would spend an audit call and a re-plan on
+            # a failure no prescription can fix. The stall is the
+            # requeue trigger, and the throttle clears by then.
             # Anything else is a builder crash — it propagates so the
             # run settles with the original failure and the work is
             # preserved (the push-on-failure path), not re-planned.
@@ -2118,6 +2233,24 @@ async def _run_task(
             outputs,
         )
 
+    def _charge_builder_attempt() -> None:
+        """Count one builder invocation against the attempt cap, and
+        refuse it when the cap is already spent. "Three attempts"
+        counts every builder invocation — first attempt, audit-retries,
+        and repairs — and the check runs BEFORE invoking, so a cap
+        reached by repairs refuses the next normal attempt without
+        spending a builder call (issue #451). Raises the attempt-cap
+        stall; call it before the invocation, never inside a
+        try that would catch TaskStalled as a repair failure."""
+        nonlocal builder_attempts
+        if builder_attempts >= _BUILDER_ATTEMPTS_MAX:
+            raise builder_stall(
+                "attempt_cap",
+                f"builder attempt cap ({_BUILDER_ATTEMPTS_MAX}) reached: "
+                "the next builder invocation is refused.",
+            )
+        builder_attempts += 1
+
     async def loop_stall(signature: FailureSignature, evidence: str, first_detail: str,
                          excerpt: str = "") -> None:
         """The loop stall: the same (transition, failure) pair fired
@@ -2197,16 +2330,33 @@ async def _run_task(
 
     async def retry_builder(outcome: str, detail: str, signature: FailureSignature | None,
                             response: Any) -> None:
-        """The builder retry (part 2, reshaped): the loop check
-        first — a repeated failure stalls as a loop, so no audit
-        call is spent on a failure already known to repeat — then
-        the audit turn, then a re-plan with the audit message and
-        the failure evidence. The planner folds the prescription
-        into a NEW (amended) plan, and the builder retries with that
-        plan. A retry that has not been through an audit and a
-        re-plan is not a retry — it is a repeat, and the router
-        does not do it: without an audit function the run stalls
-        instead of blind-retrying."""
+        """The builder retry (part 2, reshaped): a transient service
+        failure stalls without an audit — the auditor judges a
+        failing test against the behavior, and a throttle has no
+        failing test, so auditing it would spend an audit call and
+        a re-plan on a failure no prescription can fix. Then the
+        loop check — a repeated failure stalls as a loop, so no
+        audit call is spent on a failure already known to repeat —
+        then the audit turn, then a re-plan with the audit message
+        and the failure evidence. The audit reads the worker
+        snapshot that actually failed: when the worker's tree was
+        never preserved (or the preserved branch cannot be fetched),
+        there is no evidence the audit can judge from, so the run
+        stalls as insufficient evidence instead of auditing the
+        stale controller checkout. And when the auditor returns
+        null — no usable verdict — the run stalls the same way: a
+        re-plan without a prescription is a blind retry, and the
+        router does not do blind retries. The planner folds the
+        prescription into a NEW (amended) plan, and the builder
+        retries with that plan. A retry that has not been through
+        an audit and a re-plan is not a retry — it is a repeat, and
+        the router does not do it: without an audit function the
+        run stalls instead of blind-retrying."""
+        if outcome == "model_error":
+            raise builder_stall(
+                outcome,
+                detail + "\nTransient service failure: no audit or re-plan was attempted.",
+            )
         if signature is not None:
             first = find_loop((node, "planner"), signature)
             if first is not None:
@@ -2214,8 +2364,18 @@ async def _run_task(
                 return
         if audit is None:
             raise builder_stall(outcome, detail)
+        snapshot_ref = None
+        if review.builder_checkpoints:
+            snapshot_ref = _fetch_snapshot_ref(review)
+            if snapshot_ref is None:
+                raise builder_stall(
+                    outcome,
+                    detail + "\nAudit evidence unavailable: the worker snapshot was not "
+                    "preserved or could not be fetched, so the audit cannot judge the "
+                    "failing test from the tree that failed.",
+                )
         test_source, feature_content, implementation_source = _audit_evidence_files(
-            pytest_failures, plan_text or ""
+            pytest_failures, plan_text or "", snapshot_ref=snapshot_ref,
         )
         audit_result = await audit(
             config, task=task,
@@ -2226,7 +2386,13 @@ async def _run_task(
             feature_content=feature_content,
             implementation_source=implementation_source,
         )
-        audit_message = _format_audit_message(audit_result) if audit_result else None
+        if audit_result is None:
+            raise builder_stall(
+                outcome,
+                detail + "\nAudit returned no prescription (insufficient evidence); "
+                "no re-plan was attempted.",
+            )
+        audit_message = _format_audit_message(audit_result)
         if audit_message is not None:
             # The prescription is a comment on the task issue,
             # posted before the amended plan comment, so the issue
@@ -2416,7 +2582,7 @@ async def _run_task(
             ))
             if lesson_context:
                 messages.append(_user_message(lesson_context))
-            builder_attempts += 1
+            _charge_builder_attempt()
             try:
                 response, outcome, detail, signature = await _run_builder_once(
                     agent, session, messages, config, review, log,
@@ -2456,6 +2622,7 @@ async def _run_task(
                 if findings:
                     if repair_rounds < _REPAIR_ROUNDS_MAX:
                         repair_rounds += 1
+                        _charge_builder_attempt()
                         route("builder", "builder", f"repair: {'; '.join(findings)}")
                         try:
                             previous = await _repair_pr(config, agent, session, review, outputs, findings,
@@ -2564,6 +2731,7 @@ async def _run_task(
                     if signature.code != UNCLASSIFIED:
                         failure_history.append((("reviewer", "builder"), signature, notes or text))
                     repair_rounds += 1
+                    _charge_builder_attempt()
                     route("reviewer", "builder", "changes_requested: repair")
                     try:
                         previous = await _repair_pr(
@@ -2624,6 +2792,7 @@ async def _run_task(
                 # Ship findings: one shared repair round, then a fresh review.
                 if repair_rounds < _REPAIR_ROUNDS_MAX:
                     repair_rounds += 1
+                    _charge_builder_attempt()
                     route("merger", "builder", f"ship findings: {'; '.join(detail)}")
                     try:
                         previous = await _repair_pr(

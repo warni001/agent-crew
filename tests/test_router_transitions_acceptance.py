@@ -148,6 +148,10 @@ def no_audit(script):
 def build_outcomes(script, outcomes):
     script.builds = outcomes.split(", ")
     script.plans.extend(_pair_response(f"amended plan {i}") for i in range(2, len(script.builds) + 1))
+    # Each failure is audited and the audit prescribes, so the
+    # router re-plans between outcomes (issue #451: a null audit
+    # stalls as insufficient evidence instead of re-planning).
+    script.audit = prescribing_audit()
 
 
 @given("the plan gate returns two unclassified failures and then accepts the plan")

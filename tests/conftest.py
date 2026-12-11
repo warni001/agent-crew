@@ -170,11 +170,13 @@ def clean_env(monkeypatch):
 async def null_audit(*args, **kwargs):
     """A mock audit turn that returns no prescription.
 
-    The audit ran but produced nothing usable, so the router replans
-    on the failure evidence alone. Use this in tests that drive the
-    router through a builder failure WITHOUT testing the audit itself
-    (part 1 behavior). Tests of the audit turn pass a prescribing
-    audit instead (see ``prescribing_audit`` below).
+    The audit ran but produced nothing usable, so the router stalls
+    as insufficient evidence instead of re-planning (issue #451):
+    a re-plan without a prescription is a blind retry. Use this in
+    tests that drive the router through a builder failure WITHOUT
+    testing the audit itself — the run must stall, not retry.
+    Tests of the audit turn pass a prescribing audit instead
+    (see ``prescribing_audit`` below).
     """
     return None
 

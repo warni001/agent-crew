@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from conftest import null_audit
+from conftest import prescribing_audit
 from crew import orchestration as flow, sandbox, sandbox_worker, tools
 from test_sequential import FakeAgent, _text_response, _tool_response
 
@@ -93,11 +93,19 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
 
     heads = iter([old, new])
     worker.receive = AsyncMock(side_effect=receive)
-    if mode in ('repair-failed', 'repair-preserve-error'):
+    if mode in ('repair', 'repair-failed', 'repair-preserve-error'):
+        preserve_calls = {"n": 0}
         async def preserve(task_branch):
             assert task_branch == branch
             events.append('preserve')
-            if mode == 'repair-preserve-error':
+            preserve_calls["n"] += 1
+            # In repair-preserve-error the checkpoint push succeeds and
+            # only the final preservation fails, so the repair still
+            # runs and the failure is contained at teardown (issue
+            # #451: the audit needs a preserved snapshot to judge
+            # from, so a checkpoint failure here would stall the run
+            # as insufficient evidence instead).
+            if mode == 'repair-preserve-error' and preserve_calls["n"] > 1:
                 raise RuntimeError('checkpoint transport interrupted')
             return dict(branch=branch, head_sha=new, outcome='pushed')
         worker.preserve = preserve
@@ -140,6 +148,20 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
         return dict(snapshot(head, armed=False), headRefName=branch)
 
     def gh(cmd, **kwargs):
+        if cmd[0] == 'git':
+            # The snapshot fetch/show path (issue #451) answers git
+            # through the same transport as gh in this fake: the
+            # checkpoint's objects are present, and there is no
+            # readable content in the snapshot, so the audit judges
+            # from an empty evidence set and the prescribing audit
+            # drives the re-plan.
+            if cmd[1] == 'fetch':
+                return ''
+            if cmd[1] == 'cat-file':
+                return ''
+            if cmd[1] in ('show', 'ls-tree'):
+                raise tools._CommandFailed(' '.join(cmd), '')
+            return ''
         assert cmd[:4] == ['gh', 'api', '--hostname', 'github.com']
         assert cmd[4].endswith(f'compare/main...{worker.head}')
         return '1'
@@ -163,7 +185,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     task = 'Merge PR #42' if mode == 'no-edit' else 'Make a change'
     if mode == 'broken':
         with pytest.raises(flow.TaskStalled) as stalled:
-            asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
+            asyncio.run(flow.run_task(roles, task, config, review=review, audit=prescribing_audit()))
         assert stalled.value.reason == 'sandbox_unavailable'
         assert events == ['start', 'stop']
         assert review.preservation['head_sha'] is None
@@ -174,7 +196,7 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
         arm.assert_not_called()
     elif mode in ('repair-failed', 'repair-preserve-error'):
         with pytest.raises(ValueError, match='repair failed after edits'):
-            asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
+            asyncio.run(flow.run_task(roles, task, config, review=review, audit=prescribing_audit()))
         assert events == ['start', 'preserve', old, 'preserve', 'stop']
         if mode == 'repair-preserve-error':
             assert review.preservation['head_sha'] is None
@@ -184,10 +206,14 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
             assert review.preservation['outcome'] == 'pushed'
         arm.assert_not_called()
     else:
-        outputs = asyncio.run(flow.run_task(roles, task, config, review=review, audit=null_audit))
+        outputs = asyncio.run(flow.run_task(roles, task, config, review=review, audit=prescribing_audit()))
         assert 'GitHub confirmed' in str(outputs[-1])
         if mode == 'repair':
-            assert events == ['start', old, new, 'stop']
+            # The checkpoint after the empty turn pushes now, so it
+            # appears as a preserve event (issue #451: the audit
+            # needs the checkpoint). The success path has no final
+            # preservation — that runs on failure/teardown only.
+            assert events == ['start', 'preserve', old, new, 'stop']
             # Three builder turns (empty, build, repair) on two
             # sessions: each new builder invocation gets a fresh
             # session, and the repair reuses the build's session.
@@ -399,6 +425,17 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         if mode == 'audit-interrupted':
             # Bypass run_task's exception/cancellation preservation fallback.
             raise BaseException('batch interrupted before settlement')
+        # A null audit stalls the run as insufficient evidence (issue
+        # #451), so this audit prescribes: the test drives the
+        # re-plan and the planner's question, not the audit itself.
+        return {
+            "verdict": {
+                "test_follows_goal": False,
+                "behavior_concrete": True,
+                "summary": "the test fails on the worker's tree, not the goal",
+            },
+            "prescription": {"change": "fix the test", "owner": "test"},
+        }
 
     diagnosis_heads = []
 
@@ -474,6 +511,15 @@ def test_preserves_failed_builder_work_before_teardown(monkeypatch, tmp_path, mo
         assert 'no open task PR' in str(failure.value)
         assert review.builder_checkpoints
         assert all(row['outcome'] == 'failed' for row in review.builder_checkpoints)
+        verify.assert_called_once()
+    elif mode in ('protected-history', 'ignored-history', 'wrong-origin'):
+        # The checkpoint push fails by design in these modes, so the
+        # worker snapshot is never preserved and the audit has no
+        # evidence to judge from: the run stalls as insufficient
+        # evidence (issue #451) instead of re-planning on the stale
+        # controller checkout.
+        assert failure.value.reason == 'builder_no_pr'
+        assert 'Audit evidence unavailable' in str(failure.value)
         verify.assert_called_once()
     else:
         # The builder failed to deliver a PR; the router re-plans

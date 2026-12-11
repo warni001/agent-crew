@@ -23,7 +23,7 @@ import pytest
 
 from test_sequential import _pair_response, _tool_response as _action_response
 
-from conftest import null_audit, require_crew
+from conftest import prescribing_audit, require_crew
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
 
@@ -107,7 +107,7 @@ def test_builder_gets_fresh_session_per_invocation(monkeypatch):
         [_empty_response(), _tool_response()], monkeypatch,
         planner_replies=[_pair_response(), _pair_response("revised plan")],
     )
-    asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config, audit=null_audit))
+    asyncio.run(orch_mod.run_task(roles, "[prepare] do the thing", config, audit=prescribing_audit()))
     assert roles["builder"].sessions[0] is not roles["builder"].sessions[1]
     sessions = [roles[name].sessions[0] for name in roles]
     assert len(set(map(id, sessions))) == 4
@@ -222,7 +222,7 @@ def test_builder_recovers_or_reports_each_pytest_failure(monkeypatch, outcome):
         _pair_response("revised plan"),
         question,
     ] if outcome != "recovered" else [_pair_response(), _pair_response("revised plan")]
-    attempt = orch.run_task(roles, "[prepare] do the thing", config, audit=null_audit)
+    attempt = orch.run_task(roles, "[prepare] do the thing", config, audit=prescribing_audit())
     if outcome == "recovered":
         outputs = asyncio.run(attempt)
         # The recovery attempt completed: it ran through to the merger,
