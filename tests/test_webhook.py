@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from crew.config import ALLOWED_REPO
+from crew.feedback import task_generation, task_text
 from crew.webhook import handle_delivery
 
 
@@ -63,7 +64,11 @@ def test_delivery(case, expected, caplog):
                            secret="" if case == "secret missing" else secret,
                            admit=admit, start=start) == expected
     if case in {"valid", "admit failure", "start failure"}:
-        admit.assert_called_once_with(delivery, 42)
+        # The payload carries no title, so the generation is the digest
+        # of the body-only task text.
+        assert admit.call_args.args == (
+            delivery, 42, task_generation(task_text("", "untrusted issue body")),
+        )
     else:
         admit.assert_not_called()
     if case in {"valid", "start failure"}:

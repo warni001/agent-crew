@@ -10,6 +10,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import HttpResponseError
 
 from crew.dispatch import Dispatcher as _Dispatcher, TableStore
+from crew.feedback import task_generation
 
 
 def Dispatcher(store, start, issue_is_open=lambda _: True):
@@ -41,6 +42,68 @@ class MemoryStore:
     def pending(self):
         with self.lock:
             return [deepcopy(row) for row in self.rows.values() if row.get("Done") is False]
+
+
+def test_requeue_generation_not_duplicate_of_active_generation():
+    """Issue #450: a requeue admitted while the older generation is
+    active stays pending, and each generation settles on its own."""
+    store = MemoryStore()
+    start = Mock(return_value="execution-1")
+    dispatch = Dispatcher(store, start)
+    gen1 = task_generation("Do the thing\n\n")
+    gen2 = task_generation("Do the other thing\n\n")
+    first, second = str(uuid4()), str(uuid4())
+    assert dispatch.admit(first, 42, gen1)
+    assert dispatch.start_current(first)
+    token = dispatch.token()
+    assert dispatch.claim(token, "execution-1", 10) == [(first, 42)]
+    # The requeue arrives while generation 1 is still active.
+    assert dispatch.admit(second, 42, gen2)
+    row, _ = store.get(second)
+    assert row is not None and row["Done"] is False
+    # Generation 1 settles on its own outcome; generation 2 stays pending.
+    dispatch.complete(token, "execution-1", first)
+    assert store.get(first)[0]["Done"]
+    assert store.get(second)[0]["Done"] is False
+    assert dispatch.finish(token, "execution-1")
+    # The next batch claims generation 2 on its own.
+    assert dispatch.claim(dispatch.token(), "execution-2", 10) == [(second, 42)]
+    dispatch.complete(dispatch.token(), "execution-2", second)
+    assert store.get(second)[0]["Done"]
+
+
+def test_same_generation_redelivery_is_duplicate():
+    """The same authorized text re-admitted is still a duplicate."""
+    store = MemoryStore()
+    dispatch = Dispatcher(store, Mock(return_value="execution-1"))
+    gen = task_generation("Do the thing\n\n")
+    first, duplicate = str(uuid4()), str(uuid4())
+    assert dispatch.admit(first, 42, gen)
+    assert dispatch.admit(duplicate, 42, gen)
+    row, _ = store.get(duplicate)
+    assert row["Done"] and row["Reason"] == "duplicate_issue"
+    assert [row["RowKey"] for row in store.pending()] == [first]
+
+
+def test_claim_takes_one_generation_per_issue_per_batch():
+    """Two pending generations of one issue are not run in one batch:
+    the oldest runs first, the newer waits for the next batch."""
+    store = MemoryStore()
+    start = Mock(return_value="execution-1")
+    dispatch = Dispatcher(store, start)
+    gen1 = task_generation("Do the thing\n\n")
+    gen2 = task_generation("Do the other thing\n\n")
+    first, second, other = str(uuid4()), str(uuid4()), str(uuid4())
+    assert dispatch.admit(first, 42, gen1)
+    assert dispatch.admit(second, 42, gen2)
+    assert dispatch.admit(other, 43, gen1)
+    assert dispatch.start_current(first)
+    token = dispatch.token()
+    assert dispatch.claim(token, "execution-1", 10) == [(first, 42), (other, 43)]
+    dispatch.complete(token, "execution-1", first)
+    dispatch.complete(token, "execution-1", other)
+    assert dispatch.finish(token, "execution-1")
+    assert dispatch.claim(dispatch.token(), "execution-2", 10) == [(second, 42)]
 
 
 def test_duplicate_until_finish_but_fresh_delivery_after_release():

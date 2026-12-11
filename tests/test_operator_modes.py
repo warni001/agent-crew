@@ -104,7 +104,11 @@ def test_issue_270_signed_deliveries_start_one_attempt(
         delivery = str(uuid4())
         body = json.dumps({
             "repository": {"full_name": config.repo}, "action": action,
-            "issue": {"number": 270, "state": "open", "labels": [{"name": "crew-task"}]},
+            # A real payload carries the title and body: the generation
+            # is the digest of that task text, so the webhook and the
+            # reconcile path must agree on it.
+            "issue": {"number": 270, "state": "open", "labels": [{"name": "crew-task"}],
+                      "title": "Do the thing", "body": ""},
         }).encode()
         signature = "sha256=" + hmac.digest(secret.encode(), body, hashlib.sha256).hex()
         assert handle_delivery(

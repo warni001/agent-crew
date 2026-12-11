@@ -59,6 +59,17 @@ def task_text(title: str, body: str = "") -> str:
     return f"{title}\n\n{body}" if body else title
 
 
+def task_generation(task: str) -> str:
+    """The generation of an authorized task text: its SHA-256 digest.
+
+    The same text always mints the same generation, and a requeue
+    (changed text) mints a new one. Dispatch deduplicates only within
+    one generation, so this is the work identity beside the issue
+    number.
+    """
+    return hashlib.sha256(task.encode()).hexdigest()
+
+
 def _gh_json(repo: str, args: list[str]) -> list[dict]:
     """Run `gh` with `--json` and parse its stdout as a JSON list.
 
@@ -169,6 +180,35 @@ def post_default_task_done(repo: str, note: str) -> str:
     #1 stays open: the marker is a comment, not a close.
     """
     return comment_on_task_issue(repo, 1, f"{DEFAULT_TASK_MARKER}\n\n{note}")
+
+
+def settled_note_marker(pr_number: int, head_sha: str) -> str:
+    """First line of a done note, tying it to its PR and head.
+
+    The marker is an HTML comment, so it never renders. A retry of a
+    settlement whose comment already landed skips the re-post and
+    only does the remaining effect (the close).
+    """
+    return f"<!-- crew-settled: pr={pr_number} head={head_sha} -->"
+
+
+def settlement_note_posted(repo: str, issue_number: int, pr_number: int, head_sha: str) -> bool:
+    """True when the issue already carries the done note for this PR head.
+
+    Raises when the lookup fails: the caller treats that as settlement
+    not proven, not as proof the note is absent.
+    """
+    _check_repo(repo)
+    if type(issue_number) is not int or issue_number < 1:
+        raise ValueError("issue number must be a positive integer")
+    if type(pr_number) is not int or pr_number < 1 or not _valid_sha(head_sha):
+        raise ValueError("expected a PR number and head SHA")
+    marker = settled_note_marker(pr_number, head_sha)
+    pages = _issue_api(repo, f"/{issue_number}/comments?per_page=100", paginate=True)
+    return any(
+        marker in (comment.get("body") or "")
+        for page in pages for comment in page
+    )
 
 
 def requeue_task_issue(repo: str, issue_number: int, sign_off: dict) -> str:
@@ -783,8 +823,9 @@ __all__ = [
     "open_issue", "comment_issue", "comment_on_task_issue", "close_task_issue", "ensure_label",
     "tag_task_stalled", "ask_question",
     "report_stalled", "stalled_issue_payload",
-    "task_text", "list_task_issues",
+    "task_text", "task_generation", "list_task_issues",
     "default_task_done", "post_default_task_done", "DEFAULT_TASK_MARKER",
+    "settled_note_marker", "settlement_note_posted",
     "TASK_LABEL", "STALLED_LABEL",
     "STALLED_LABEL_DESCRIPTION", "STALLED_LABEL_COLOR",
     "STALLED_TITLE_PREFIX",

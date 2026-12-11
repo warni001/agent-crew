@@ -543,6 +543,7 @@ def test_issue_delivery_uses_original_title(
     monkeypatch.setattr(main, "ensure_task_branch", lambda *args: BRANCH)
     for name in ("close_task_issue", "tag_task_stalled", "comment_on_task_issue", "report_stalled", "requeue_task_issue"):
         monkeypatch.setattr(main, name, Mock())
+    monkeypatch.setattr(main, "settlement_note_posted", Mock(return_value=False))
     monkeypatch.setattr(flow, "_plan_read_problem", lambda response: None)
     # The repair must deliver a new head, so the builder-PR mock
     # returns NEW for the initial build and a newer head afterwards.
@@ -702,6 +703,7 @@ def test_prepare_repair_checks_new_head_or_reports_stall(monkeypatch, tmp_path, 
     monkeypatch.setattr(main, "close_task_issue", Mock())
     monkeypatch.setattr(main, "tag_task_stalled", Mock())
     monkeypatch.setattr(main, "comment_on_task_issue", comment := Mock())
+    monkeypatch.setattr(main, "settlement_note_posted", Mock(return_value=False))
     monkeypatch.setattr(main, "report_stalled", stalled := Mock())
     monkeypatch.setattr(flow, "spent_usd", lambda: 0)
     monkeypatch.setattr(spend, "TRACKER", spend.SpendTracker())

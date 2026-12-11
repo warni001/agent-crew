@@ -147,6 +147,7 @@ def test_settlement_records_call_counts(main_mod, config_mod, ledger_mod, spend_
     monkeypatch.setattr(main_mod, "build_roles", lambda config: mock.Mock())
     monkeypatch.setattr(main_mod, "close_task_issue", mock.Mock())
     monkeypatch.setattr(main_mod, "comment_on_task_issue", mock.Mock(return_value="https://example/1"))
+    monkeypatch.setattr(main_mod, "settlement_note_posted", mock.Mock(return_value=False))
     # TaskPR.verify shells out to gh; the offline suite mocks it.
     monkeypatch.setattr(require_crew("tools").TaskPR, "verify", mock.Mock())
 

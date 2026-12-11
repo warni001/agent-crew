@@ -8,6 +8,13 @@ The caller binds start(token) to an asynchronous Job
 start. A retry can launch another execution with the same token, but
 only one execution can claim it. Never treat elapsed time as evidence
 of worker death.
+
+Work identity is the issue plus its authorized generation (the
+digest of the task text): a requeue mints a new generation, and
+deduplication only ever retires a delivery against the same issue
+and the same generation. A new generation is never a duplicate of
+an active older one, and a batch claims at most one generation of
+an issue, so each generation settles on its own outcome.
 """
 from __future__ import annotations
 
@@ -75,7 +82,7 @@ class Dispatcher:
         state, etag = self.store.get("owner")
         return state or _row("owner", Phase="idle", Sequence=0), etag
 
-    def admit(self, delivery, issue):
+    def admit(self, delivery, issue, generation=None):
         """Record the delivery and return True. Never start the Job.
 
         A delivery is admitted the moment its row is committed (or
@@ -84,9 +91,19 @@ class Dispatcher:
         start_current, so a failed start cannot turn an admission
         into a rejection — GitHub does not redeliver, and the row is
         already safe. Raises on invalid input or a Table failure.
+
+        `generation` is the digest of the authorized task text. A
+        delivery is a duplicate only of another delivery for the
+        same issue with the same generation: a requeue (changed text)
+        mints a new generation that stays pending even while the
+        older generation is active. A caller that does not know the
+        generation passes None, which matches only other
+        generation-less rows, as before.
         """
         if str(UUID(delivery)) != delivery or type(issue) is not int or issue < 1:
             raise ValueError("expected a delivery UUID and positive issue number")
+        if generation is not None and (type(generation) is not str or not generation):
+            raise ValueError("expected a generation digest string or None")
         while True:
             state, etag = self._state()
             saved, _ = self.store.get(delivery)
@@ -94,11 +111,17 @@ class Dispatcher:
                 raise ValueError("delivery identity already used for a different issue")
             if saved:
                 return True
-            duplicate = any(row["Issue"] == issue for row in self.store.pending()) or any(
-                row["Issue"] == issue for row in self._batch_rows(state)
+            duplicate = any(
+                row["Issue"] == issue and row.get("Generation") == generation
+                for row in self.store.pending()
+            ) or any(
+                row["Issue"] == issue and row.get("Generation") == generation
+                for row in self._batch_rows(state)
             )
             state["Sequence"] += 1
             create = _row(delivery, Issue=issue, Done=duplicate, Sequence=state["Sequence"])
+            if generation is not None:
+                create["Generation"] = generation
             if duplicate:
                 create["Reason"] = "duplicate_issue"
             elif state["Phase"] == "idle":
@@ -112,15 +135,16 @@ class Dispatcher:
     def _pending(self, state):
         """Return canonical rows and the first legacy duplicate to retire under CAS."""
         claimed = self._batch_rows(state)
-        seen = {row["Issue"] for row in claimed if row["Done"] and row.get("Reason") != "duplicate_issue"}
+        seen = {(row["Issue"], row.get("Generation")) for row in claimed
+                if row["Done"] and row.get("Reason") != "duplicate_issue"}
         priority = {row["RowKey"] for row in claimed}
         rows = sorted(self.store.pending(), key=lambda row: (
             row["RowKey"] not in priority, row["RowKey"] != state.get("Trigger"), row["Sequence"],
         ))
         for row in rows:
-            if row["Issue"] in seen:
+            if (row["Issue"], row.get("Generation")) in seen:
                 return None, dict(row, Done=True, Reason="duplicate_issue")
-            seen.add(row["Issue"])
+            seen.add((row["Issue"], row.get("Generation")))
         return rows, None
 
     def start_current(self, delivery):
@@ -257,7 +281,20 @@ class Dispatcher:
                 if self.store.commit(_row("owner", Phase="idle", Sequence=state["Sequence"]), etag):
                     return None
                 continue
-            batch = rows[:limit]
+            batch = []
+            claimed_issues = set()
+            for row in rows:
+                # One generation of an issue per batch: the oldest
+                # pending generation runs first, and a newer one waits
+                # for the next batch, so each generation settles on
+                # its own outcome instead of both running the current
+                # text in one batch.
+                if row["Issue"] in claimed_issues:
+                    continue
+                claimed_issues.add(row["Issue"])
+                batch.append(row)
+                if len(batch) == limit:
+                    break
             state.update(Phase="running", Execution=execution,
                          Batch=",".join(row["RowKey"] for row in batch))
             if self.store.commit(state, etag):

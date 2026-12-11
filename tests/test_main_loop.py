@@ -54,6 +54,7 @@ def no_real_branch_setup(main_mod, monkeypatch):
     verify = target.verify
     monkeypatch.setattr(target, "verify", mock.Mock())
     monkeypatch.setattr(main_mod, "close_task_issue", mock.Mock())
+    monkeypatch.setattr(main_mod, "settlement_note_posted", mock.Mock(return_value=False))
     monkeypatch.setattr(main_mod, "reconcile_blocked_tasks", mock.Mock())
     monkeypatch.setattr(main_mod, "task_issue_runnable", mock.Mock(return_value=True))
     return verify
