@@ -144,8 +144,11 @@ capacities come from the environment (`GPT_SOL_CAPACITY`,
 `GPT_ASTRA_CAPACITY` defaults to 500, mirroring Sol, when unset. It
 also ensures the webhook secret before the deployment and registers
 the repo webhook after it. The workflow still owns the automatic image-only redeploy on
-merge — the app image only; the four Jobs keep the image `deploy.sh`
-last applied (updating them on merge needs the human workflow diff).
+merge — the app image and the batch, liveness, and smoke Jobs; only
+the builder sandbox Job keeps the image `deploy.sh` last applied
+(its executions still run the batch image SHA: `open_sandbox` reads
+`/opt/crew/image-sha` from the batch container and starts the
+execution from it).
 
 ## Ledger (persists across restarts)
 

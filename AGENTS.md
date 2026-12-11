@@ -44,7 +44,7 @@ Planner, Builder, Reviewer, Merger. Read this file first, then
   `docs/crew-instructions.md`).
 - **GHCR flow:** you write code and open PRs; CI merges; GitHub
   Actions builds and pushes `ghcr.io/warni001/agent-crew:sha-<commit>`
-  alongside `:latest`, and the deploy job in `crew-image.yml` deploys
+  — the sha tag only — and the deploy job in `crew-image.yml` deploys
   each push automatically after CI passes — you never update the app
   by hand. It uses the sha tag with a unique `--revision-suffix`,
   never `:latest` — a same-tag update mints no new revision. You must
