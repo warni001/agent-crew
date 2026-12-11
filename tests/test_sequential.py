@@ -166,8 +166,8 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     # The planner gets the task as one user message; the builder
     # gets the router's delegation message first, then only the
     # previous response's messages; the reviewer gets the
-    # delegation message first, then a curated handoff — plan,
-    # verified PR, builder's final text — with no raw tool
+    # delegation message first, then a curated handoff — criteria,
+    # plan, verified PR, builder's final text — with no raw tool
     # transcript.
     planner_input = roles["planner"].calls[0]
     assert len(planner_input) == 1
@@ -184,8 +184,10 @@ def test_run_task_sequences_agents_with_only_previous_response(monkeypatch):
     assert "Review only PR #42" in reviewer_texts[0]
     assert f"at head {'a' * 40}" in reviewer_texts[0]
     assert f"on branch {orch_mod.tools.task_branch_name(None, task)}" in reviewer_texts[0]
-    assert reviewer_texts[1] == 'Plan:\n' + _BEHAVIOR.strip() + '\nFiles: ["crew/roles.py"]\nplanner did its part'
-    assert reviewer_texts[2] == "builder did its part"
+    assert 'Plan:\n' + _BEHAVIOR.strip() + '\nFiles: ["crew/roles.py"]\nplanner did its part' in reviewer_texts
+    assert "builder did its part" in reviewer_texts
+    assert "Task — acceptance criteria this PR must satisfy:\n[prepare] do the thing" in reviewer_texts
+    assert len(reviewer_texts) == 4  # delegation, criteria, plan, builder final text — nothing else
     assert [c.text for c in _contents(roles["merger"].calls[0]) if c.type == "text"] == [
         "reviewer did its part"
     ]
