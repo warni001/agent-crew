@@ -63,7 +63,13 @@ def test_stalled_payload_no_review_reason(feedback_mod):
 
 def test_stalled_payload_defaults_to_cap(feedback_mod):
     payload = feedback_mod.stalled_issue_payload("Fix X", "hit the cap")
-    assert "round/reset cap" in payload["body"]
+    assert "not done" in payload["body"]
+    assert "narrower scope" in payload["body"]
+    # No stale advice: there is no round cap to raise (max_rounds is
+    # unused under sequential orchestration), so the message must not
+    # name one or advise increasing it.
+    assert "round/reset cap" not in payload["body"]
+    assert "CREW_MAX_ROUNDS" not in payload["body"]
 
 
 # --- stall marking on the original issue (comment + stalled label) ---

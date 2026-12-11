@@ -792,10 +792,9 @@ def stalled_issue_payload(task: str, summary: str, reason: str = "cap") -> dict:
         )
     else:
         why = (
-            "The run hit the round/reset cap before finishing, so this task "
+            "The run stopped before finishing, so this task "
             "is not done and is not retried automatically. Re-queue it with "
-            "a refined crew-task issue (narrower scope, or a higher "
-            "CREW_MAX_ROUNDS)."
+            "a refined crew-task issue (narrower scope)."
         )
     lines = [
         f"Task stalled: {task}",

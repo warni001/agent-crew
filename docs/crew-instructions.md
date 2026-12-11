@@ -830,16 +830,19 @@ The test suite pins this API so the Builder and the tests agree.
 Implement to these names; if a name must change, update the tests
 in the same PR.
 
-- `crew.config.load_config(env=None) -> Config` with fields
-  `key_vault_url`, `foundry_gpt_endpoint`, `github_token`;
-  `crew.config.ConfigError(ValueError)` raised naming any missing
-  variable; never reads `.env`.
-- `crew.config.CrewConfig.from_env(env=None)` supplies `budget_limit_usd`
-  and `deadline_iso` to `crew.credit.should_stop(spent_usd, limit_usd,
-  deadline_iso, now=None) -> bool`.
-- `crew.gates.REVIEWER_ROLE = "reviewer"`;
-  `crew.gates.can_merge(reviews) -> bool` — true only with a
-  reviewer approval.
+- `crew.config.CrewConfig.from_env(env=None) -> Config` is the only
+  config entry point: it reads the environment (or a supplied
+  mapping) with documented defaults; `crew.config.ConfigError
+  (ValueError)` is raised for malformed values; it never reads
+  `.env`. `Config.validate()` is the run check. `from_env`
+  supplies `budget_limit_usd` and `deadline_iso` to
+  `crew.credit.should_stop(spent_usd, limit_usd, deadline_iso,
+  now=None) -> bool`.
+- The merge gate is the latest applicable reviewer approval on the
+  live head: `ReviewAttempt.sign_off` returns only the latest fresh
+  verdict for the verified task PR and issue, and `_ship_once`
+  refuses to arm or merge without an `approved` verdict at the
+  current head. No helper accepts a historical approval.
 - `crew.feedback.default_task_done(repo) -> bool` — true when #1
   carries a crew-authored DEFAULT_TASK completion note;
   `crew.feedback.post_default_task_done(repo, note) -> str` posts
