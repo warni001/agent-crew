@@ -5,8 +5,9 @@
 #   - Azure CLI installed and signed in:  az login
 #   - Bicep: the script installs it via `az bicep install` if missing.
 #   - GitHub CLI (`gh`), authenticated, to set the AZURE_DEPLOY_CREDENTIALS
-#     secret automatically. Optional — without it, the script prints the
-#     credential JSON for manual copy.
+#     secret. Required before any credential is created: without an
+#     authenticated gh the script fails instead of printing the
+#     credential JSON anywhere.
 #   - Run on your Mac (where `az` lives), not on the assistant VM.
 #
 # What it does:
@@ -18,13 +19,18 @@
 #      it must happen before that cd. A failed pull stops the run
 #      loudly and deploys nothing; it never rewrites history,
 #      stashes, or discards local changes to make the pull succeed.
+#      Before any Azure side effect the script verifies the checkout's
+#      origin matches GITHUB_REPO, gh is authenticated, and the
+#      sha-tagged image for the checkout is published in GHCR.
 #   1. Creates the resource group (before the deploy SP step — the
 #      Contributor role assignment needs the resource group to exist).
 #   2. Ensures the deploy service principal `github-agent-crew-deploy`
-#      exists with Contributor on the resource group (idempotent). The
-#      credential JSON is set as the AZURE_DEPLOY_CREDENTIALS secret in
-#      the agent-crew repo via `gh secret set`. If gh is missing, the JSON
-#      is printed for manual copy. It is shown only once. Do not store it
+#      exists with Contributor on the resource group. Created once: a
+#      re-run leaves the existing credential alone and does not touch
+#      the repo secret. Pass --rotate-deploy-credential to rotate it —
+#      rotation replaces the credential (no --append) and updates the
+#      repo secret. The credential JSON is piped to `gh secret set` as
+#      AZURE_DEPLOY_CREDENTIALS and never printed. Do not store it
 #      anywhere else (not in the Key Vault — the crew's managed identity
 #      could read it and gain a deployment credential).
 #   3. Warn-only quota pre-check for the five models (quota is the
@@ -61,13 +67,13 @@
 #      net, and the script continues unless some operation failed for
 #      another reason.
 #   6. Stores the crew's classic PAT (repo scope) in the Key Vault as
-#      foundry-agent-crew-gh-pat-repo — from GITHUB_CREW_TOKEN in the
-#      environment (or a repo-root .env, never committed). Warns and
+#      foundry-agent-crew-gh-pat-repo — from GITHUB_CREW_TOKEN exported
+#      in the environment. Warns and
 #      skips when the token is not supplied; the crew cannot reach
 #      GitHub until it is stored.
 #   7. Stores the reviewer's classic token in the Key Vault as
-#      ReviewerGitHubToken — from REVIEWER_GITHUB_TOKEN in the
-#      environment (or a repo-root .env, never committed). Skips when
+#      ReviewerGitHubToken — from REVIEWER_GITHUB_TOKEN exported in the
+#      environment. Skips when
 #      the vault already has it; warns and skips when the token is not
 #      supplied. Without it the reviewer cannot post formal GitHub
 #      reviews, so the merger cannot merge without a human approval.
@@ -80,17 +86,25 @@
 # Re-running is safe: the deployment is incremental, and it keeps the
 # crew running — the image is the sha-tagged image for the current
 # checkout, not the placeholder, and capacities come from the
-# environment (or a repo-root .env, sourced first), so a re-run keeps
-# the capacities you set there; a capacity raised only live by CLI is
-# reset by the next run. It WILL reset the deploy SP credential each
-# run and update the repo secret to match.
+# environment, so a re-run keeps the capacities you set there; a
+# capacity raised only live by CLI is reset by the next run. A re-run
+# leaves the deploy SP credential alone (pass
+# --rotate-deploy-credential to rotate it); the repo secret is
+# updated only when the credential is created or rotated.
 set -euo pipefail
 
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--prepare-ledger" ]; }; then
-  echo 'Usage: infra/deploy.sh [--prepare-ledger]' >&2
-  exit 2
-fi
-PREPARE_LEDGER="${1:-}"
+PREPARE_LEDGER=""
+ROTATE_DEPLOY_CREDENTIAL=false
+for _arg in "$@"; do
+  case "$_arg" in
+    --prepare-ledger) PREPARE_LEDGER="--prepare-ledger" ;;
+    --rotate-deploy-credential) ROTATE_DEPLOY_CREDENTIAL=true ;;
+    *)
+      echo "Usage: infra/deploy.sh [--prepare-ledger] [--rotate-deploy-credential]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 # Pull first: deploy the template from the latest checkout, not a
 # stale one (Dec 10, 2026: a run deployed the pre-#443 template
@@ -127,27 +141,96 @@ SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
 TENANT_ID="$(az account show --query tenantId -o tsv)"
 echo "Tenant: $TENANT_ID"
 
-# Local .env (repo root, never committed): CLAUDE_ORGANIZATION_NAME,
+# Configuration comes from the environment only: CLAUDE_ORGANIZATION_NAME,
 # CLAUDE_COUNTRY_CODE, CLAUDE_INDUSTRY, BUDGET_NOTIFY_EMAIL,
 # GITHUB_CREW_TOKEN, REVIEWER_GITHUB_TOKEN, GPT_SOL_CAPACITY,
 # GPT_MINI_CAPACITY, GPT_LUNA_CAPACITY, GPT_ASTRA_CAPACITY, CLAUDE_CAPACITY,
 # CREW_MODEL_REVIEWER, CREW_MODEL_AUDITOR, CREW_MODEL_REVIEWER_EFFORT,
 # CREW_MODEL_AUDITOR_EFFORT, CREW_CONTAINER_IMAGE,
-# CREW_CONTAINER_REVISION_SUFFIX. The bicepparam file reads the Claude
+# CREW_CONTAINER_REVISION_SUFFIX. Export them before running — never
+# commit them, and never put them in a file the script reads:
+# deploy.sh sources no .env. The bicepparam file reads the Claude
 # values, the capacities, and the image from the environment.
-if [ -f ../.env ]; then
-    set -a
-    # shellcheck disable=SC1091
-    source ../.env
-    set +a
-fi
 
-# A blank value in .env must not override a bicepparam default:
+# A blank exported value must not override a bicepparam default:
 # readEnvironmentVariable treats a set-but-empty variable as '' and
 # int('') fails the deployment. Unset the empties so the defaults apply.
 for _var in GPT_SOL_CAPACITY GPT_MINI_CAPACITY GPT_LUNA_CAPACITY GPT_ASTRA_CAPACITY CLAUDE_CAPACITY CREW_CONTAINER_IMAGE CREW_CONTAINER_REVISION_SUFFIX; do
   if [ -z "$(printenv "$_var" 2>/dev/null)" ]; then unset "$_var"; fi
 done
+
+# Preflight: no Azure side effect happens until the destination is
+# verified. The deploy credential is stored as a repo secret via gh,
+# so gh must be present and authenticated before any credential is
+# created — the script never prints credential JSON. The checkout's
+# origin must match GITHUB_REPO, and the sha-tagged image for the
+# checkout must already be published in GHCR (CI pushes it for every
+# main commit).
+command -v gh >/dev/null 2>&1 || { echo "error: gh CLI not found. The deploy credential is stored as a repo secret via gh; install gh and authenticate it (gh auth login), then re-run." >&2; exit 1; }
+gh auth status >/dev/null 2>&1 || { echo "error: gh is not authenticated. Run: gh auth login" >&2; exit 1; }
+ORIGIN_URL="$(git -C "$REPO_ROOT" config --get remote.origin.url 2>/dev/null || true)"
+ORIGIN_REPO="${ORIGIN_URL#*github.com[:/]}"
+ORIGIN_REPO="${ORIGIN_REPO%.git}"
+if [ "$ORIGIN_REPO" != "$GITHUB_REPO" ]; then
+  echo "error: this checkout's origin ($ORIGIN_URL) is not $GITHUB_REPO — refusing to deploy to the wrong repo." >&2
+  exit 1
+fi
+gh repo view "$GITHUB_REPO" >/dev/null 2>&1 || { echo "error: cannot reach repo $GITHUB_REPO via gh — check the name and your access, then re-run." >&2; exit 1; }
+
+# Container image: deploy the crew image for the current checkout, so a
+# re-run keeps the crew running instead of restoring the placeholder.
+# CREW_CONTAINER_IMAGE overrides it (deploy a different sha). The image
+# must already exist in GHCR: the merge deploy pushes sha-<commit> for
+# every main commit, so the HEAD image exists for any main checkout.
+# Without git or an override, the placeholder applies and the script
+# says so loudly. The revision suffix is left unset unless
+# CREW_CONTAINER_REVISION_SUFFIX is set, so Azure generates the
+# revision name (a fixed suffix could collide with an existing
+# revision of the same sha).
+if [ "$PREPARE_LEDGER" = "--prepare-ledger" ]; then
+  CREW_CONTAINER_IMAGE='mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+  unset CREW_CONTAINER_REVISION_SUFFIX
+elif [ -z "${CREW_CONTAINER_IMAGE:-}" ]; then
+  if HEAD_SHA="$(git -C .. rev-parse HEAD 2>/dev/null)"; then
+    CURRENT_BRANCH="$(git -C .. branch --show-current 2>/dev/null || true)"
+    if [ -n "$CURRENT_BRANCH" ] && [ "$CURRENT_BRANCH" != "main" ]; then
+      echo "warning: current branch is '$CURRENT_BRANCH', not main; the HEAD image may not exist in GHCR (only main commits get a sha image)" >&2
+    fi
+    CREW_CONTAINER_IMAGE="ghcr.io/warni001/agent-crew:sha-$HEAD_SHA"
+  else
+    echo "warning: cannot determine the crew image (no git HEAD and CREW_CONTAINER_IMAGE unset); deploying the placeholder image" >&2
+  fi
+fi
+if [ -n "${CREW_CONTAINER_IMAGE:-}" ]; then
+  export CREW_CONTAINER_IMAGE
+  echo "Container image: $CREW_CONTAINER_IMAGE"
+fi
+
+# The sha-tagged image for this checkout must already be published
+# (CI pushes it for every main commit). An explicit CREW_CONTAINER_IMAGE
+# override and the --prepare-ledger placeholder are the operator's
+# choice and are not checked. A package-list failure warns and
+# continues — the token may not be able to list package versions —
+# but a list that definitively lacks the tag fails the run before
+# any side effect.
+case "${CREW_CONTAINER_IMAGE:-}" in
+  ghcr.io/*:sha-*)
+    _IMAGE_REF="${CREW_CONTAINER_IMAGE#ghcr.io/}"
+    _IMAGE_TAG="${_IMAGE_REF##*:}"
+    _IMAGE_NAME="${_IMAGE_REF%%:*}"
+    _IMAGE_OWNER="${_IMAGE_NAME%%/*}"
+    _IMAGE_PKG="${_IMAGE_NAME##*/}"
+    if _TAG_COUNT="$(gh api "users/$_IMAGE_OWNER/packages/container/$_IMAGE_PKG/versions?per_page=100" --jq "[.[] | select((.metadata.container.tags // []) | index(\"$_IMAGE_TAG\"))] | length" 2>/dev/null)"; then
+      if [ "${_TAG_COUNT:-0}" -eq 0 ]; then
+        echo "error: container image $CREW_CONTAINER_IMAGE is not published in GHCR — CI pushes the sha image for every main commit; deploy from a main checkout (or set CREW_CONTAINER_IMAGE to a published image) and re-run." >&2
+        exit 1
+      fi
+      echo "Container image $CREW_CONTAINER_IMAGE is published."
+    else
+      echo "warning: could not verify $CREW_CONTAINER_IMAGE in GHCR (package list failed); continuing without verification." >&2
+    fi
+    ;;
+esac
 
 echo "Creating resource group $RESOURCE_GROUP in $LOCATION ..."
 az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
@@ -155,10 +238,17 @@ az group create --name "$RESOURCE_GROUP" --location "$LOCATION" -o none
 echo "Ensuring deploy service principal '$DEPLOY_SP_NAME' ..."
 DEPLOY_SP_APP_ID="$(az ad sp list --display-name "$DEPLOY_SP_NAME" --query "[0].appId" -o tsv)"
 RG_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP"
-if [ -n "$DEPLOY_SP_APP_ID" ]; then
-  echo "Deploy SP '$DEPLOY_SP_NAME' already exists (appId $DEPLOY_SP_APP_ID); resetting its credential..."
-  DEPLOY_SP_PASSWORD="$(az ad sp credential reset --id "$DEPLOY_SP_APP_ID" --append --query password -o tsv)"
-  [ -n "$DEPLOY_SP_PASSWORD" ] || { echo "Failed to reset deploy SP credential."; exit 1; }
+CREDENTIAL_JSON=""
+if [ -n "$DEPLOY_SP_APP_ID" ] && [ "$ROTATE_DEPLOY_CREDENTIAL" != true ]; then
+  # Already exists, no rotation requested: leave the credential alone.
+  # The repo secret already holds it from creation (or the last
+  # rotation); the secret cannot be read back, so there is nothing
+  # to re-set without rotating.
+  echo "Deploy SP '$DEPLOY_SP_NAME' already exists (appId $DEPLOY_SP_APP_ID); leaving its credential alone. Pass --rotate-deploy-credential to rotate it."
+elif [ -n "$DEPLOY_SP_APP_ID" ]; then
+  echo "Deploy SP '$DEPLOY_SP_NAME' already exists (appId $DEPLOY_SP_APP_ID); rotating its credential (requested)..."
+  DEPLOY_SP_PASSWORD="$(az ad sp credential reset --id "$DEPLOY_SP_APP_ID" --query password -o tsv)"
+  [ -n "$DEPLOY_SP_PASSWORD" ] || { echo "Failed to rotate deploy SP credential."; exit 1; }
   CREDENTIAL_JSON="$(python3 -c 'import json,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": sys.argv[2], "subscriptionId": sys.argv[3], "tenantId": sys.argv[4], "activeDirectoryEndpointUrl": "https://login.microsoftonline.com/", "resourceManagerEndpointUrl": "https://management.azure.com/", "activeDirectoryGraphResourceId": "https://graph.windows.net/", "sqlManagementEndpointUrl": "https://management.core.windows.net:8443/", "galleryEndpointUrl": "https://gallery.azure.com/", "managementEndpointUrl": "https://management.core.windows.net/"}, indent=2))' "$DEPLOY_SP_APP_ID" "$DEPLOY_SP_PASSWORD" "$SUBSCRIPTION_ID" "$TENANT_ID")"
   unset DEPLOY_SP_PASSWORD
 else
@@ -166,17 +256,15 @@ else
   CREDENTIAL_JSON="$(az ad sp create-for-rbac --name "$DEPLOY_SP_NAME" --role Contributor --scopes "$RG_SCOPE" --sdk-auth)"
 fi
 
-# Set the AZURE_DEPLOY_CREDENTIALS secret in the repo via gh. Falls back
-# to printing the JSON for manual copy if gh is missing or not authed.
-if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+# Set the AZURE_DEPLOY_CREDENTIALS secret in the repo via gh (already
+# verified authenticated above). Only when a credential was just
+# created or rotated; a plain re-run leaves the repo secret alone.
+# The JSON is piped to gh and never printed.
+if [ -n "$CREDENTIAL_JSON" ]; then
   echo "$CREDENTIAL_JSON" | gh secret set AZURE_DEPLOY_CREDENTIALS --repo "$GITHUB_REPO"
   echo "Set AZURE_DEPLOY_CREDENTIALS in $GITHUB_REPO."
-else
-  echo "gh CLI not found or not authenticated. Save the JSON below as the AZURE_DEPLOY_CREDENTIALS secret in $GITHUB_REPO:"
-  echo "$CREDENTIAL_JSON"
-  echo "It is shown only once. Do not store it anywhere else."
+  unset CREDENTIAL_JSON
 fi
-unset CREDENTIAL_JSON
 
 # Ensure the Contributor role assignment exists (idempotent — the
 # create-for-rbac above sets it on a fresh creation; this covers the
@@ -213,7 +301,7 @@ done
 # Claude attestation: the deployment is skipped when the organization
 # name is empty. Say so plainly instead of failing later.
 if [ -z "${CLAUDE_ORGANIZATION_NAME:-}" ]; then
-  echo "warning: CLAUDE_ORGANIZATION_NAME not set; the Claude deployment will be skipped (set it in .env and re-run to add Claude)" >&2
+  echo "warning: CLAUDE_ORGANIZATION_NAME not set; the Claude deployment will be skipped" >&2
 fi
 
 WEBHOOK_SECRET_NAME="github-webhook-secret"
@@ -228,9 +316,24 @@ WEBHOOK_SECRET_NAME="github-webhook-secret"
 # is safe: an existing secret is reused. The deployer needs Key Vault
 # Secrets Officer both to store a new secret and to read the existing
 # one back (to hand to GitHub); the grant is idempotent.
+# vault_secret_exists <vault> <secret>: 0 when the secret exists, 1 when
+# it definitively does not exist (SecretNotFound), 2 when the read
+# itself failed. A failed read is not proof of absence — callers must
+# not overwrite on a 2, or they would destroy a value they could not see.
+vault_secret_exists() {
+  local _vault_name="$1" _secret_name="$2" _err
+  if _err="$(az keyvault secret show --vault-name "$_vault_name" --name "$_secret_name" 2>&1 >/dev/null)"; then
+    return 0
+  elif printf '%s' "$_err" | grep -q "SecretNotFound"; then
+    return 1
+  else
+    return 2
+  fi
+}
+
 ensure_webhook_secret() {
   local vault_name="$1"
-  local deployer_oid vault_scope
+  local deployer_oid vault_scope _secret_status
   deployer_oid="$(az ad signed-in-user show --query id -o tsv)"
   vault_scope="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$vault_name"
   if [ -z "$(az role assignment list --assignee "$deployer_oid" --role "Key Vault Secrets Officer" --scope "$vault_scope" --query "[0].id" -o tsv)" ]; then
@@ -238,9 +341,14 @@ ensure_webhook_secret() {
     echo "Granted Key Vault Secrets Officer on $vault_name to the deployer; waiting 45s for propagation..."
     sleep 45
   fi
-  if az keyvault secret show --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" >/dev/null 2>&1; then
+  _secret_status=0
+  vault_secret_exists "$vault_name" "$WEBHOOK_SECRET_NAME" || _secret_status=$?
+  if [ "$_secret_status" -eq 0 ]; then
     echo "$WEBHOOK_SECRET_NAME already in Key Vault $vault_name; reusing it."
     WEBHOOK_SECRET="$(az keyvault secret show --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" --query value -o tsv)"
+  elif [ "$_secret_status" -eq 2 ]; then
+    echo "error: could not read $WEBHOOK_SECRET_NAME from Key Vault $vault_name; refusing to overwrite a value that may already exist." >&2
+    exit 1
   elif command -v openssl >/dev/null 2>&1; then
     WEBHOOK_SECRET="$(openssl rand -hex 32)"
     az keyvault secret set --vault-name "$vault_name" --name "$WEBHOOK_SECRET_NAME" --value "$WEBHOOK_SECRET" -o none
@@ -253,34 +361,6 @@ ensure_webhook_secret() {
 }
 
 echo "Deploying infra/main.bicep ..."
-# Container image: deploy the crew image for the current checkout, so a
-# re-run keeps the crew running instead of restoring the placeholder.
-# CREW_CONTAINER_IMAGE overrides it (deploy a different sha). The image
-# must already exist in GHCR: the merge deploy pushes sha-<commit> for
-# every main commit, so the HEAD image exists for any main checkout.
-# Without git or an override, the placeholder applies and the script
-# says so loudly. The revision suffix is left unset unless
-# CREW_CONTAINER_REVISION_SUFFIX is set, so Azure generates the
-# revision name (a fixed suffix could collide with an existing
-# revision of the same sha).
-if [ "$PREPARE_LEDGER" = "--prepare-ledger" ]; then
-  CREW_CONTAINER_IMAGE='mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
-  unset CREW_CONTAINER_REVISION_SUFFIX
-elif [ -z "${CREW_CONTAINER_IMAGE:-}" ]; then
-  if HEAD_SHA="$(git -C .. rev-parse HEAD 2>/dev/null)"; then
-    CURRENT_BRANCH="$(git -C .. branch --show-current 2>/dev/null || true)"
-    if [ -n "$CURRENT_BRANCH" ] && [ "$CURRENT_BRANCH" != "main" ]; then
-      echo "warning: current branch is '$CURRENT_BRANCH', not main; the HEAD image may not exist in GHCR (only main commits get a sha image)" >&2
-    fi
-    CREW_CONTAINER_IMAGE="ghcr.io/warni001/agent-crew:sha-$HEAD_SHA"
-  else
-    echo "warning: cannot determine the crew image (no git HEAD and CREW_CONTAINER_IMAGE unset); deploying the placeholder image" >&2
-  fi
-fi
-if [ -n "${CREW_CONTAINER_IMAGE:-}" ]; then
-  export CREW_CONTAINER_IMAGE
-  echo "Container image: $CREW_CONTAINER_IMAGE"
-fi
 # Resolve the deploy SP's object ID for the ledger read grant. The
 # template's deployServicePrincipalId param is the object ID, not the
 # app ID. Exported as DEPLOY_SP_OID so main.bicepparam can read it.
@@ -553,8 +633,13 @@ fi
 # only, so the deployer needs Key Vault Secrets Officer to store the
 # token (Nov 19: the first deploy failed ForbiddenByRbac here until
 # the role was granted manually). Grant it idempotently first.
-if az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name foundry-agent-crew-gh-pat-repo >/dev/null 2>&1; then
+_SECRET_STATUS=0
+vault_secret_exists "$KEY_VAULT_NAME" foundry-agent-crew-gh-pat-repo || _SECRET_STATUS=$?
+if [ "$_SECRET_STATUS" -eq 0 ]; then
   echo "foundry-agent-crew-gh-pat-repo already in Key Vault $KEY_VAULT_NAME; skipping."
+elif [ "$_SECRET_STATUS" -eq 2 ]; then
+  echo "error: could not read foundry-agent-crew-gh-pat-repo from Key Vault $KEY_VAULT_NAME; refusing to overwrite a value that may already exist." >&2
+  exit 1
 elif [ -n "${GITHUB_CREW_TOKEN:-}" ]; then
   DEPLOYER_OID="$(az ad signed-in-user show --query id -o tsv)"
   VAULT_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$KEY_VAULT_NAME"
@@ -576,8 +661,13 @@ fi
 # stored as ReviewerGitHubToken. Same shape as the crew token above:
 # skips when the vault already has it, stores it when supplied, warns
 # when neither. The token value is never printed.
-if az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name ReviewerGitHubToken >/dev/null 2>&1; then
+_SECRET_STATUS=0
+vault_secret_exists "$KEY_VAULT_NAME" ReviewerGitHubToken || _SECRET_STATUS=$?
+if [ "$_SECRET_STATUS" -eq 0 ]; then
   echo "ReviewerGitHubToken already in Key Vault $KEY_VAULT_NAME; skipping."
+elif [ "$_SECRET_STATUS" -eq 2 ]; then
+  echo "error: could not read ReviewerGitHubToken from Key Vault $KEY_VAULT_NAME; refusing to overwrite a value that may already exist." >&2
+  exit 1
 elif [ -n "${REVIEWER_GITHUB_TOKEN:-}" ]; then
   # Same grant as the crew token above: needed when the crew token
   # already existed (so its block never granted the role to this
@@ -663,21 +753,17 @@ else
 fi
 echo
 echo "Next steps:"
-echo "  1. If the Claude deployment was skipped, set CLAUDE_ORGANIZATION_NAME"
-echo "     in .env and re-run this script. Claude also needs an Enterprise"
-echo "     or MCA-E subscription per the Anthropic terms; on any other"
-echo "     subscription type the Claude deployment is the most likely to"
-echo "     fail — that is an eligibility question, not a template bug."
-echo "  2. If a model deployment failed on quota, request TPM quota in the"
+echo "  1. If a model deployment failed on quota, request TPM quota in the"
 echo "     portal (Foundry -> Quotas) for that model in its region, then"
 echo "     re-run this script."
-echo "  3. The container app now runs the sha-tagged image deployed above"
+echo "  2. The container app now runs the sha-tagged image deployed above"
 echo "     (from the current checkout, or CREW_CONTAINER_IMAGE if set)."
 echo "     The placeholder applies only on a true bootstrap (no git"
 echo "     checkout, no image override). Never deploy :latest: an"
 echo "     unchanged :latest string mints no new revision, and a"
 echo "     :latest pull can resolve stale."
-echo "  4. Optional manual cleanup (there is no automatic deletion):"
+echo "  3. Optional manual cleanup (there is no automatic deletion):"
 echo "       az group delete --name $RESOURCE_GROUP --yes --no-wait"
-echo "  5. AZURE_DEPLOY_CREDENTIALS is set in $GITHUB_REPO by this script"
-echo "     (or printed above for manual copy if gh was unavailable)."
+echo "  4. AZURE_DEPLOY_CREDENTIALS in $GITHUB_REPO holds the deploy"
+echo "     credential (set when the SP was created, updated on rotation"
+echo "     with --rotate-deploy-credential; a plain re-run leaves it alone)."

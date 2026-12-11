@@ -1,7 +1,7 @@
 // Parameter file for infra/main.bicep. Values come from the environment
 // where they vary per deployer; the rest are the defaults for this
-// project. deploy.sh sources a repo-root .env first (never committed),
-// so CLAUDE_ORGANIZATION_NAME and friends can live there.
+// project. Export them before running deploy.sh — it sources no
+// .env file, so CLAUDE_ORGANIZATION_NAME and friends must be exported.
 
 using './main.bicep'
 
@@ -9,10 +9,10 @@ param baseName = 'agent-crew'
 param location = 'westus3'
 param claudeLocation = 'eastus2'
 param deployModels = true
-// Model capacities (thousands of TPM) come from the environment (or a
-// repo-root .env, sourced by deploy.sh): set a capacity there to keep it
-// across re-runs — a capacity raised only live by CLI is reset by the
-// next deploy run. GPT_SOL_CAPACITY default 500 is the live Sol capacity
+// Model capacities (thousands of TPM) come from the environment:
+// export a capacity to keep it across re-runs — a capacity raised
+// only live by CLI is reset by the next deploy run. GPT_SOL_CAPACITY
+// default 500 is the live Sol capacity
 // (raised Nov 28); GPT_MINI_CAPACITY default 200; CLAUDE_CAPACITY
 // default 10; GPT_LUNA_CAPACITY default 500, mirroring Sol (the Luna
 // pool is 1M TPM, portal Dec 5, 2026); GPT_ASTRA_CAPACITY default 500,
@@ -27,7 +27,7 @@ param claudeCapacity = int(readEnvironmentVariable('CLAUDE_CAPACITY', '10'))
 param claudeModelVersion = '1'
 
 // Role models and reasoning effort come from the environment the same
-// way (deploy.sh sources a repo-root .env). Empty auditor/effort
+// way. Empty auditor/effort
 // values mean "follow the reviewer" (crew/config.py); the unset-blanks
 // handling in deploy.sh does not apply here — these are strings, and
 // '' is a meaningful default, not a failed int() conversion.

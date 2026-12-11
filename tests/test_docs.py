@@ -106,7 +106,7 @@ def test_deploy_sh_keeps_crew_image_and_env_capacities(repo_root):
     assert "rev-parse HEAD" in deploy
     assert "GPT_SOL_CAPACITY" in deploy
     params = _read(repo_root, "infra/main.bicepparam")
-    # Capacities vary via .env, so assert a whole number, not a value.
+    # Capacities vary via the environment, so assert a whole number, not a value.
     assert re.search(
         r"int\(readEnvironmentVariable\('GPT_SOL_CAPACITY', '\d+'\)\)", params
     )

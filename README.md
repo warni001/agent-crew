@@ -72,7 +72,7 @@ Four things need you before (or right after) the deploy:
    web UI (Settings → Developer settings → Personal access tokens →
    Tokens (classic)) — there is no CLI command for this. Name it
    `foundry-agent-crew-gh-pat-repo`, repo scope, for `agent-crew`
-   only. Put it in `GITHUB_CREW_TOKEN` in `.env` and `deploy.sh`
+   only. Export it as `GITHUB_CREW_TOKEN` in the environment and `deploy.sh`
    stores it in the Key Vault as `foundry-agent-crew-gh-pat-repo`;
    without it the script warns and skips, and the crew cannot reach
    GitHub until it is stored.
@@ -82,8 +82,9 @@ Four things need you before (or right after) the deploy:
    ```
    It creates the resource group first, then the deploy service
    principal `github-agent-crew-deploy` (Contributor on the crew
-   resource group; its credential is reset on every re-run and set as
-   `AZURE_DEPLOY_CREDENTIALS` in this repo), then the Bicep deploy.
+   resource group; its credential is created once and set as
+   `AZURE_DEPLOY_CREDENTIALS` in this repo, and a re-run leaves it
+   alone unless rotated with `--rotate-deploy-credential`), then the Bicep deploy.
    Before the Bicep deploy it ensures the GitHub webhook secret
    exists in the Key Vault, and after the deploy it registers the
    repo webhook (issues events only) pointing at the app's ingress
@@ -97,7 +98,7 @@ Four things need you before (or right after) the deploy:
    instead of resetting it to helloworld, and model capacities come
    from the environment (`GPT_SOL_CAPACITY`, `GPT_MINI_CAPACITY`,
    `GPT_LUNA_CAPACITY`, `GPT_ASTRA_CAPACITY`, `CLAUDE_CAPACITY`): set a capacity in the
-   environment or in a repo-root `.env` (never committed) and re-run
+   environment and re-run
    `deploy.sh` — a capacity raised only live by CLI is reset by the
    next deploy run. `GPT_LUNA_CAPACITY` defaults to 500, mirroring
    Sol, when unset. `GPT_ASTRA_CAPACITY` defaults to 500, mirroring
