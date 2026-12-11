@@ -1649,7 +1649,11 @@ def _builder_final_text(previous: Any) -> Any | None:
     """The builder's final text message, without its tool transcript:
     the last message whose contents are all text. A response with no
     text message falls back to its text as a single user message, so
-    the reviewer still has something to review."""
+    the reviewer still has something to review. No previous response
+    means no final text — entry routing can send the reviewer first
+    (issue #482), and there is no builder text to carry then."""
+    if previous is None:
+        return None
     for message in reversed(getattr(previous, "messages", None) or []):
         contents = getattr(message, "contents", None) or []
         if contents and all(getattr(c, "type", None) == "text" for c in contents):
@@ -2439,6 +2443,64 @@ async def _run_task(
         if rebase_proof is not None:
             route("start", "reviewer", f"rebase-only: PR #{review.target.number}")
             node = "reviewer"
+
+    if existing is None and review.target is None:
+        # PR-state-at-entry (issue #482, decision #454): before the
+        # first model turn, discover the PR for the task branch with
+        # the scope-locked lookup and verify it, then route from its
+        # recorded state — the same table the verification-request
+        # branch consults. No open PR means planner-first, as before.
+        # The lookup has three outcomes, and they stay distinct:
+        # BuilderPRNotReady means no open PR (plan); a verified
+        # target plus recorded state means reviewer or planner with
+        # findings; any other failure means the lookup is
+        # unavailable — and an unavailable lookup is not evidence
+        # that nothing exists, so the run stalls instead of
+        # starting a coding plan.
+        try:
+            entry_number = _task_pr(config.repo, review.branch)
+        except BuilderPRNotReady:
+            entry_number = None
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            raise TaskStalled(
+                "pr_blocked",
+                f"Could not discover the PR for {review.branch}: {exc}", outputs) from exc
+        if entry_number is not None:
+            try:
+                review.target = _verify_existing_pr(config.repo, entry_number)
+            except TaskLimitExceeded:
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+                raise TaskStalled(
+                    "pr_blocked",
+                    f"Could not verify PR #{entry_number} for {review.branch}: {exc}",
+                    outputs) from exc
+            state = _recorded_task_state(review, config)
+            decision = pick_next_agent(state)
+            if decision["agent"] == "planner":
+                # Current-head findings: re-plan with them attached,
+                # exactly as the verification-request branch does —
+                # the planner never builds before the re-plan.
+                findings = decision["findings"]
+                review.verify_only = False
+                review.target = None
+                await replan(
+                    "recorded_findings: " + "; ".join(findings)[:500],
+                    "Reviewer findings recorded against the verified PR:\n" + "\n".join(findings),
+                    _review_failure(entry_number, state.get("finding_id"),
+                                    "review_verify_insufficient"),
+                    "\n".join(findings),
+                    label="verification findings",
+                )
+            else:
+                review.verify_only = True
+                try:
+                    rebase_proof = _rebase_approval(config, review)
+                except TaskLimitExceeded as exc:
+                    raise cap_stall(exc) from exc
+                reason = "rebase-only" if rebase_proof is not None else "verification only"
+                route("start", "reviewer", f"{reason}: PR #{entry_number}")
+                node = "reviewer"
 
     while True:
         try:

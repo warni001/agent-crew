@@ -147,6 +147,27 @@ def no_unmocked_gh(monkeypatch):
     assert not attempts, f"{attempts} unmocked gh subprocess attempt(s) blocked"
 
 
+@pytest.fixture(autouse=True)
+def _default_no_open_pr_at_entry(monkeypatch, request):
+    """Entry routing (issue #482) consults `tools.list_open_prs` on
+    every run, so without a default every `run_task` test would need
+    its own mock — and an unmocked call trips the offline `gh` guard
+    above. The default is no open PR, which preserves the old
+    planner-first behavior; tests of entry routing override it
+    per-test. The two tests in test_branch_check.py that call the
+    real `list_open_prs` are exempted — they fake `_run` themselves."""
+    if request.node.nodeid.startswith("tests/test_branch_check.py"):
+        return
+    try:
+        tools = importlib.import_module("crew.tools")
+    except ModuleNotFoundError:
+        # No crew package here (e.g. a probe run that copies this
+        # conftest elsewhere): nothing to default, and skipping
+        # would hide the test entirely.
+        return
+    monkeypatch.setattr(tools, "list_open_prs", mock.Mock(return_value="[]"))
+
+
 @pytest.fixture
 def repo_root() -> Path:
     return REPO_ROOT
