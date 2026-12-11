@@ -224,6 +224,73 @@ def test_bicep_declares_diagnostic_settings(repo_root):
     assert "workspaceId: logAnalytics.id" in bicep
 
 
+def test_bicep_receiver_identity_is_least_privilege(repo_root):
+    # #456: the receiver (container app) admits a delivery and starts
+    # the work Job. It never calls a model and never posts a review,
+    # so it holds no Cognitive Services access, no reviewer
+    # credential, and no resource-group-wide grant — its secret reads
+    # are scoped to its two secrets and its Job-start grant to the
+    # work Job. The batch keeps the full runtime grants, and the
+    # liveness Job keeps its own recovery grants.
+    bicep = _read(repo_root, "infra/main.bicep")
+    # The over-broad app grants are gone.
+    for gone in (
+        "crewVaultAccess",
+        "crewGptAccess",
+        "crewClaudeAccess",
+        "crewRgAccess",
+    ):
+        assert gone not in bicep, gone
+    # The app's own resource carries only its two secrets — no
+    # reviewer credential anywhere in it.
+    app = bicep[bicep.index("resource crewApp "):bicep.index("resource crewJob ")]
+    assert "reviewergithubtoken" not in app
+    assert "REVIEWER_GITHUB_TOKEN" not in app
+    assert app.count("secretRef: 'githubtoken'") == 2
+    assert "secretRef: 'webhooksecret'" in app
+    # The reviewer credential stays with the work Job only.
+    assert bicep.count("reviewergithubtoken") == 2
+    assert bicep.count("REVIEWER_GITHUB_TOKEN") == 1
+    # Secret reads are scoped to the two secrets the receiver uses.
+    for resource, secret, var in (
+        ("crewAppWebhookSecretAccess", "github-webhook-secret", "webhookSecret"),
+        (
+            "crewAppGithubTokenSecretAccess",
+            "foundry-agent-crew-gh-pat-repo",
+            "githubTokenSecret",
+        ),
+    ):
+        assert re.search(
+            r"resource %s 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = \{ parent: vault name: '%s' \}"
+            % (var, secret),
+            bicep,
+        ), var
+        assert re.search(
+            r"resource %s .*?scope: %s .*?keyVaultSecretsUserRoleId"
+            % (resource, var),
+            bicep,
+        ), resource
+    # Job start is Contributor scoped to the work Job, not the group.
+    assert re.search(
+        r"resource crewAppJobStartAccess .*?scope: crewJob .*?contributorRoleId",
+        bicep,
+    )
+    assert "guid(resourceGroup().id, crewApp.id, contributorRoleId)" not in bicep
+    # The batch keeps the full runtime grants.
+    for kept in (
+        "crewJobVaultAccess",
+        "crewJobGptAccess",
+        "crewJobTableAccess",
+        "crewJobSelfAccess",
+    ):
+        assert kept in bicep, kept
+    # Recovery still works: the liveness Job keeps its own grants.
+    assert "livenessJobTableAccess" in bicep
+    assert "livenessJobStartAccess" in bicep
+    # The receiver still writes the ledger Table.
+    assert "crewTableAccess" in bicep
+
+
 def test_crew_instructions_has_feedback_rule(repo_root):
     text = _read(repo_root, "docs/crew-instructions.md").lower()
     assert "never blocks waiting" in text
