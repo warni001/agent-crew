@@ -920,6 +920,22 @@ def _record_shell_outcomes(response, config, issue_number):
                       decision="allow" if reason is None else "deny", **fields)
 
 
+def _record_plan_gate_rejection(config, issue_number, problem, rejection_number):
+    """A ledger row for a plan-gate rejection (issue #459): the
+    code, target, and detail the gate assigned, plus which
+    rejection of the run this is, so repeated rejections stay
+    distinguishable. A failed write is logged, not fatal — the
+    rejection is visibility, and the amended plan comment still
+    carries the reason."""
+    try:
+        review_ledger(config.ledger_path).record(
+            "plan_gate_rejection", issue_number=issue_number,
+            code=problem.code, target=problem.target, detail=str(problem),
+            rejection_number=rejection_number)
+    except Exception as exc:  # noqa: BLE001 - ledger must not kill a run
+        logging.getLogger(__name__).warning("plan-gate rejection ledger row failed: %s", exc)
+
+
 def _tool_blocked(response: Any) -> tuple[str, str] | None:
     """The first shell denial remains the builder's routing failure."""
     for _, args, reason, result in _shell_outcomes(response):
@@ -1223,7 +1239,8 @@ def _audit_evidence_files(pytest_failures: set[str], plan_text: str = "",
     return test_source, feature_content, implementation_source
 
 
-def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_text: str) -> str:
+def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_text: str,
+                      rejection: PlanProblem | None = None) -> str:
     """The comment body for a planner plan (issue #295): which plan
     it is, what prompted it, and the builder attempt it belongs to.
     The label is "first plan" for the run's first verified plan, or
@@ -1231,10 +1248,17 @@ def plan_comment_body(plan_number: int, label: str, attempt: int | None, plan_te
     builder attempt this plan precedes (None for a no-edit ship plan,
     which has no builder attempt). The body carries the plan text
     whole — the comment is the live record of the planner's thinking,
-    and the settlement body keeps carrying it too."""
+    and the settlement body keeps carrying it too. When `rejection`
+    is given (issue #459), the comment also states what the amended
+    plan replaces: the rejected plan's gate code, target, and detail,
+    so the reason survives the re-plan instead of reading only
+    "amended plan after plan gate rejection"."""
     header = f"## Plan {plan_number} — {label}"
     if attempt is not None:
         header += f" (builder attempt {attempt})"
+    if rejection is not None:
+        return (f"{header}\n\nRejected plan — {rejection.code} "
+                f"[{rejection.target}]: {rejection}\n\n{plan_text}")
     return f"{header}\n\n{plan_text}"
 
 
@@ -2150,6 +2174,12 @@ async def _run_task(
     # one. None means the next verified plan is the run's first plan.
     plan_count = 0
     plan_label: str | None = None
+    # Plan-gate rejections (issue #459): the latest rejection, so
+    # the next verified plan's comment can say what it replaces,
+    # and how many rejections this run has recorded, so repeated
+    # rejections stay distinguishable in the ledger.
+    plan_rejection: PlanProblem | None = None
+    plan_rejections = 0
     previous: Any = None
     node = "planner"
     planner_input: list[Any] | None = None
@@ -2520,6 +2550,9 @@ async def _run_task(
                 continue
             options = {"no_edit_ship": True} if review.no_edit_ship else {}
             if problem := _plan_read_problem(response, **options):
+                plan_rejections += 1
+                plan_rejection = problem
+                _record_plan_gate_rejection(config, review.issue_number, problem, plan_rejections)
                 await replan(
                     f"plan_unverified: {problem}",
                     f"Plan gate rejected the plan: {problem}",
@@ -2543,8 +2576,9 @@ async def _run_task(
             plan_count += 1
             label = "first plan" if plan_label is None else f"amended plan after {plan_label}"
             attempt = None if review.no_edit_ship else builder_attempts + 1
-            _post_comment(plan_comment_body(plan_count, label, attempt, plan_text))
+            _post_comment(plan_comment_body(plan_count, label, attempt, plan_text, plan_rejection))
             plan_label = None
+            plan_rejection = None
             route("planner", "reviewer" if review.no_edit_ship else "builder", "plan verified")
             node = "reviewer" if review.no_edit_ship else "builder"
             continue
