@@ -7,6 +7,7 @@ from pytest_bdd import given, parsers, scenarios, then, when
 
 from conftest import null_audit, prescribing_audit
 from crew import orchestration as flow, tools
+from crew.codes import FailureSignature
 from crew.config import CrewConfig
 from crew.ledger import Ledger
 from test_routing import _denied_response, _plan
@@ -49,6 +50,31 @@ def normal_settlement(script, review):
     assert review.transitions == [*SUCCESS[:2], ("reviewer", "builder", "changes_requested: repair")]
     assert str(review.outputs[-1]) == f"changes_requested at {REPAIRED.head}"
 
+
+def _pr_with_failed_check(url):
+    return {"mergeable": "MERGEABLE", "statusCheckRollup": [
+        {"name": "test", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": url},
+    ]}
+
+
+@given('the check named "test" fails on two runs with different URLs')
+def ci_reruns(script):
+    script.prs = [_pr_with_failed_check(url) for url in
+                  ("https://ci.example/run/1", "https://ci.example/run/2")]
+
+
+@when("the PR gate reports the blockers")
+def report_blockers(script):
+    script.blockers = [tools._pr_check_state(pr)[0] for pr in script.prs]
+
+
+@then('both signatures match on PR check "test" with code "pr_ci_failed"')
+def ci_identity(script):
+    assert all(len(run) == 1 for run in script.blockers)
+    first, second = (run[0].signature for run in script.blockers)
+    assert first == FailureSignature("pr", "test", "pr_ci_failed")
+    assert first.matches(second)
+
 BRANCH = "crew/task-331"
 HEAD = tools.TaskPR(BRANCH, 42, "a" * 40)
 REPAIRED = tools.TaskPR(BRANCH, 42, "b" * 40)
@@ -72,6 +98,8 @@ class Script:
     audit: object = null_audit
     error: flow.TaskStalled | None = None
     finding_ids: list = field(default_factory=list)
+    prs: list = field(default_factory=list)
+    blockers: list = field(default_factory=list)
     reviewer_inputs: list = field(default_factory=list)
     planner_inputs: list = field(default_factory=list)
     builder_inputs: list = field(default_factory=list)

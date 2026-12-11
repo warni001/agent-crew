@@ -2558,15 +2558,16 @@ async def _run_task(
                 # again on re-review is a loop — the repair did not
                 # resolve it — so the run stalls as a loop (with a
                 # debugger rescue) instead of ending on "review". A
-                # different finding ends the run as before.
-                if last_findings is not None and target == last_findings:
-                    first = find_loop(("reviewer", "builder"), signature)
-                    if first is not None:
-                        await loop_stall(
-                            signature,
-                            "Reviewer raised the same finding again on re-review:\n" + (notes or text),
-                            first, notes or text)
-                        continue
+                # different finding ends the run as before. The
+                # signature is the identity now: find_loop matches
+                # it against the failure recorded before repair.
+                first = find_loop(("reviewer", "builder"), signature)
+                if first is not None:
+                    await loop_stall(
+                        signature,
+                        "Reviewer raised the same finding again on re-review:\n" + (notes or text),
+                        first, notes or text)
+                    continue
                 return outputs
             # Any other verdict cannot settle the run; end it and let
             # settlement report no_review.
