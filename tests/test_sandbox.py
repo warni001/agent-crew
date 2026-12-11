@@ -169,7 +169,18 @@ def test_sandbox_lifecycle_through_shipping(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(flow, '_plan_read_problem', Mock(return_value=None))
     monkeypatch.setattr(tools, '_pr_view', view)
     monkeypatch.setattr(tools, '_run', gh)
-    monkeypatch.setattr(tools, 'list_open_prs', Mock(return_value='[{"number":42}]'))
+    pr_calls = {"n": 0}
+
+    def list_open_prs(repo, head=""):
+        # Entry routing (issue #482) consults the lookup before the
+        # first model turn: no PR is open at entry — the builder
+        # creates PR #42 later, and the builder's verification sees
+        # it. The first call is the entry one; the rest are the
+        # builder's.
+        pr_calls["n"] += 1
+        return "[]" if pr_calls["n"] == 1 else '[{"number":42}]'
+
+    monkeypatch.setattr(tools, 'list_open_prs', list_open_prs)
     monkeypatch.setattr(tools, '_ship_findings', Mock(
         side_effect=[['CI failure'], []] if mode.startswith('repair') else [[]],
     ))

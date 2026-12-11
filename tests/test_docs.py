@@ -515,3 +515,14 @@ def test_crew_instructions_names_part2_routing(repo_root):
     assert "audit turn" in text
     assert "at most 3 times" in text
     assert "task_loop_detected" in text or "detects a loop" in text
+
+
+def test_architecture_states_entry_routing(repo_root):
+    """The architecture contract (issue #482, decision #454): the
+    router consults verified PR state at task entry, before the
+    first model turn — it no longer says the table is consulted in
+    the verification-request branch only."""
+    text = _read(repo_root, "docs/architecture.md")
+    assert "consults verified PR state at task entry" in text
+    assert "verification-request branch only" not in text
+    assert "entry default is planner-first" not in text

@@ -743,10 +743,12 @@ and a new review. The reviewer does not update the task issue directly.
   comes from the ledger (`_recorded_task_state` reads the latest
   sign-off for the PR; a failed ledger read leaves open_pr as
   verified, so an open PR with no readable findings goes to the
-  reviewer). The router consults the table in the
-  verification-request branch only — it never checks PR existence
-  itself; the planner's existence-only check is what establishes
-  that an open PR is there. There is no manager agent.
+  reviewer). The router consults the table at task entry — it
+  discovers the PR for the task branch with the scope-locked
+  lookup and verifies it before the first model turn (issue #482,
+  decision #454) — and again in the verification-request branch;
+  the planner's existence-only check still establishes an open PR
+  when it declares one. There is no manager agent.
 - Failure codes and loop detection (part 2): every failure the
   router sees carries a structured signature — (gate, target,
   reason code) — from one shared registry in `crew/codes.py`

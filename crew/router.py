@@ -6,9 +6,11 @@ pick_next_agent walks the table in order and returns the first
 transition whose decide applies. The table is the single place the
 mapping lives: a new transition is a new entry, never a new branch
 in pick_next_agent. The router consults the table where it reads the
-relevant state (today: the verification-request branch, where an
-open PR is already verified). The rules are deterministic and owned
-by the router — no manager agent.
+relevant state: at task entry, where the PR is discovered and
+verified before the first model turn (issue #482, decision #454),
+and in the verification-request branch, where an open PR is already
+verified. The rules are deterministic and owned by the router — no
+manager agent.
 """
 
 from __future__ import annotations
