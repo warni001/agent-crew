@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -55,8 +54,11 @@ from .feedback import (
     requeue_task_issue,
     report_stalled,
     settle_heartbeat_stall,
+    settled_note_marker,
+    settlement_note_posted,
     stall_fix_source,
     tag_task_stalled,
+    task_generation,
     task_issue_runnable,
     task_text,
 )
@@ -303,6 +305,7 @@ def _record_call_counts(ledger: Ledger, issue_number: int | None) -> None:
 def _settle_task_issue(
     config: CrewConfig, issue_number: int | None, comment: str, *, task: str | None = None,
     stalled: bool = False, failed: bool = False,
+    pr_number: int | None = None, head_sha: str | None = None,
 ) -> bool | None:
     """Settle a run on its source issue, or on #1 for DEFAULT_TASK.
 
@@ -316,6 +319,12 @@ def _settle_task_issue(
     Returns True when the issue settled, False when the GitHub
     effect failed, None when there was no issue to settle. Stalled
     and failed runs keep the single close-with-comment call.
+
+    When `pr_number` and `head_sha` are given, the done note carries
+    their marker, and a note already posted for that PR head is not
+    posted again: a settlement retry after a failed close only does
+    the remaining effect. A marker lookup failure is settlement not
+    proven, so it returns False and the delivery stays pending.
     """
     log = logging.getLogger("crew")
     if issue_number is None:
@@ -331,6 +340,23 @@ def _settle_task_issue(
             log.info("one-shot run finished; no issue to settle")
         return None
     if not stalled and not failed:
+        if pr_number is not None and head_sha is not None:
+            try:
+                posted = settlement_note_posted(config.repo, issue_number, pr_number, head_sha)
+            except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
+                log.warning("could not check the done note on task issue #%s: %s",
+                            issue_number, exc)
+                return False
+            if posted:
+                log.info("done note for PR #%s at %s already posted; closing only",
+                         pr_number, head_sha)
+                try:
+                    close_task_issue(config.repo, issue_number)
+                except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
+                    log.warning("could not close task issue #%s: %s", issue_number, exc)
+                    return False
+                log.info("closed task issue #%s", issue_number)
+                return True
         try:
             comment_on_task_issue(config.repo, issue_number, comment)
         except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
@@ -593,11 +619,14 @@ def _run_one_task(
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs], **preservation_fields)
     log.info("task finished:\n%s", summary)
     note = (
+        f"{settled_note_marker(latest['pr_number'], latest['head_sha'])}\n\n"
         f"{summary}{preservation_note}\n\n"
         f"PR: https://github.com/{config.repo}/pull/{latest['pr_number']}\n"
         f"Head SHA: `{latest['head_sha']}`"
     )
-    if _settle_task_issue(config, issue_number, note, task=task) is False:
+    if _settle_task_issue(config, issue_number, note, task=task,
+                          pr_number=latest["pr_number"],
+                          head_sha=latest["head_sha"]) is False:
         log.warning("settlement pending for issue #%s: the done note did not land",
                     issue_number)
         return SETTLEMENT_PENDING
@@ -967,8 +996,7 @@ def _reconcile_delivery(repo: str, number: int, task: str) -> str:
     and a requeue (changed text) mints a new one. UUIDv5, so the
     value is a canonical UUID string admit() accepts.
     """
-    digest = hashlib.sha256(task.encode()).hexdigest()
-    return str(uuid5(NAMESPACE_URL, f"crew-reconcile:{repo}:{number}:{digest}"))
+    return str(uuid5(NAMESPACE_URL, f"crew-reconcile:{repo}:{number}:{task_generation(task)}"))
 
 
 def _reconcile(config, ledger, dispatcher=None) -> int:
@@ -1023,7 +1051,7 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
         if row is not None:
             continue
         try:
-            dispatcher.admit(delivery, number)
+            dispatcher.admit(delivery, number, task_generation(issue["task"]))
         except (ValueError, TableError) as exc:
             log.error("could not admit task #%s: %s", number, exc)
             return 1

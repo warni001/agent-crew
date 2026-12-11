@@ -395,6 +395,50 @@ def test_post_default_task_done_posts_marker_first_line(feedback_mod, monkeypatc
     assert "Run summary" in body
 
 
+# --- settled-note marker for done-note retries (issue #450) ---
+
+
+def test_task_generation_is_the_task_text_digest(feedback_mod):
+    assert feedback_mod.task_generation("Do the thing\n\n") != feedback_mod.task_generation(
+        "Do the other thing\n\n"
+    )
+    assert feedback_mod.task_generation("Do the thing\n\n") == feedback_mod.task_generation(
+        "Do the thing\n\n"
+    )
+
+
+def test_settlement_note_posted_matches_pr_and_head(feedback_mod, monkeypatch):
+    marker = feedback_mod.settled_note_marker(7, "a" * 40)
+    assert marker == "<!-- crew-settled: pr=7 head=" + "a" * 40 + " -->"
+    pages = {"pages": [[
+        {"body": "Some other note"},
+        {"body": f"Run summary\n\nPR: https://example/pull/7\nHead SHA: `{'b' * 40}`"},
+        {"body": f"{marker}\n\nRun summary"},
+    ]]}
+    seen = []
+
+    def issue_api(repo, path, *args, paginate=False):
+        seen.append((repo, path, paginate))
+        return pages["pages"]
+
+    monkeypatch.setattr(feedback_mod, "_issue_api", issue_api)
+    assert feedback_mod.settlement_note_posted("warni001/agent-crew", 42, 7, "a" * 40)
+    assert not feedback_mod.settlement_note_posted("warni001/agent-crew", 42, 7, "b" * 40)
+    assert not feedback_mod.settlement_note_posted("warni001/agent-crew", 42, 8, "a" * 40)
+    assert seen == [
+        ("warni001/agent-crew", "/42/comments?per_page=100", True),
+    ] * 3
+
+
+def test_settlement_note_posted_rejects_bad_identity(feedback_mod):
+    with pytest.raises(ValueError, match="positive integer"):
+        feedback_mod.settlement_note_posted("warni001/agent-crew", 0, 7, "a" * 40)
+    with pytest.raises(ValueError, match="PR number and head SHA"):
+        feedback_mod.settlement_note_posted("warni001/agent-crew", 42, 0, "a" * 40)
+    with pytest.raises(ValueError, match="PR number and head SHA"):
+        feedback_mod.settlement_note_posted("warni001/agent-crew", 42, 7, "not-a-sha")
+
+
 def test_crew_user_id_falls_back_to_token_account(feedback_mod, monkeypatch):
     monkeypatch.delenv("CREW_GITHUB_USER_ID", raising=False)
     monkeypatch.setattr(feedback_mod, "_run", lambda *a, **k: "76012479")

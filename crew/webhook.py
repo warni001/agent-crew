@@ -18,6 +18,7 @@ from http import HTTPStatus
 from uuid import UUID
 
 from .config import ALLOWED_REPO
+from .feedback import task_generation, task_text
 
 _ACTIONS = frozenset({"opened", "labeled", "edited", "reopened"})
 _LOG = logging.getLogger(__name__)
@@ -60,17 +61,25 @@ def handle_delivery(body: bytes, *, signature: str, event: str, delivery: str,
             return HTTPStatus.NO_CONTENT
         issue = payload["issue"]
         number, state, labels = issue["number"], issue["state"], issue["labels"]
+        title, issue_body = issue.get("title", ""), issue.get("body", "")
         if (type(number) is not int or number < 1 or state not in ("open", "closed")
                 or not isinstance(labels, list)
                 or not all(isinstance(label, dict) and isinstance(label.get("name"), str)
-                           for label in labels)):
+                           for label in labels)
+                or not isinstance(title, str)
+                or (issue_body is not None and not isinstance(issue_body, str))):
             raise ValueError("invalid issue")
     except (ValueError, KeyError, TypeError, UnicodeError):
         return HTTPStatus.BAD_REQUEST
     if state != "open" or not any(label["name"] == "crew-task" for label in labels):
         return HTTPStatus.NO_CONTENT
+    # The generation is the authorized task text as this event saw it:
+    # the same text re-admits as the same generation (a duplicate), and
+    # a requeue (changed text) mints a new one that stays pending even
+    # while the older generation is active.
+    generation = task_generation(task_text(title, issue_body or ""))
     try:
-        if not admit(delivery, number):
+        if not admit(delivery, number, generation):
             _LOG.info("GitHub webhook delivery was not admitted")
             return HTTPStatus.SERVICE_UNAVAILABLE
     except Exception:  # Report ambiguity without exposing credentials or issue data.

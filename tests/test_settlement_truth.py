@@ -144,6 +144,7 @@ def test_success_comment_failure_returns_settlement_pending(
     monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     close = mock.Mock()
     monkeypatch.setattr(main_mod, "close_task_issue", close)
+    monkeypatch.setattr(main_mod, "settlement_note_posted", mock.Mock(return_value=False))
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=7) == 2
     assert main_mod.SETTLEMENT_PENDING == 2
     comment.assert_called_once()
@@ -164,6 +165,7 @@ def test_success_close_failure_returns_settlement_pending(
     monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
     close = mock.Mock(side_effect=RuntimeError("gh down"))
     monkeypatch.setattr(main_mod, "close_task_issue", close)
+    monkeypatch.setattr(main_mod, "settlement_note_posted", mock.Mock(return_value=False))
     assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=7) == 2
     comment.assert_called_once()
     close.assert_called_once_with(config.repo, 7)
@@ -175,6 +177,57 @@ def test_settle_task_issue_returns_none_when_no_issue(main_mod, config_mod):
     the success path still returns 0."""
     config = make_config(config_mod)
     assert main_mod._settle_task_issue(config, None, "note", task="do the thing") is None
+
+
+def test_settle_skips_repost_when_done_note_already_posted(
+    main_mod, config_mod, monkeypatch,
+):
+    """Issue #450: a settlement retry after a failed close does not
+    post the done note again — only the remaining effect runs."""
+    config = make_config(config_mod)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
+    close = mock.Mock()
+    monkeypatch.setattr(main_mod, "close_task_issue", close)
+    monkeypatch.setattr(main_mod, "settlement_note_posted", mock.Mock(return_value=True))
+    assert main_mod._settle_task_issue(
+        config, 7, "note", pr_number=7, head_sha=HEAD,
+    ) is True
+    comment.assert_not_called()
+    close.assert_called_once_with(config.repo, 7)
+
+
+def test_settle_posts_note_when_not_yet_posted(main_mod, config_mod, monkeypatch):
+    config = make_config(config_mod)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
+    close = mock.Mock()
+    monkeypatch.setattr(main_mod, "close_task_issue", close)
+    monkeypatch.setattr(main_mod, "settlement_note_posted", mock.Mock(return_value=False))
+    assert main_mod._settle_task_issue(
+        config, 7, "note", pr_number=7, head_sha=HEAD,
+    ) is True
+    comment.assert_called_once_with(config.repo, 7, "note")
+    close.assert_called_once_with(config.repo, 7)
+
+
+def test_settle_returns_false_when_marker_lookup_fails(main_mod, config_mod, monkeypatch):
+    """A marker lookup failure is settlement not proven, not proof
+    the note is absent: the delivery stays pending for a retry."""
+    config = make_config(config_mod)
+    comment = mock.Mock()
+    monkeypatch.setattr(main_mod, "comment_on_task_issue", comment)
+    close = mock.Mock()
+    monkeypatch.setattr(main_mod, "close_task_issue", close)
+    monkeypatch.setattr(
+        main_mod, "settlement_note_posted",
+        mock.Mock(side_effect=RuntimeError("gh down")),
+    )
+    assert main_mod._settle_task_issue(
+        config, 7, "note", pr_number=7, head_sha=HEAD,
+    ) is False
+    comment.assert_not_called()
+    close.assert_not_called()
 
 
 # --- failure and stall paths ---
