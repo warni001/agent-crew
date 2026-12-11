@@ -2803,7 +2803,7 @@ async def _run_task(
                         raise cap_stall(exc) from exc
                     except RuntimeError as exc:
                         evidence = "\n".join(detail)
-                        await replan_after_repair(exc, evidence, evidence)
+                        await replan_after_repair(exc, evidence)
                         continue
                     review.delivery_status = ""
                     log.info("builder repair response:\n%s", str(previous) or "(no text)")
