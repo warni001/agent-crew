@@ -2291,7 +2291,7 @@ async def _run_task(
                 # reviewer's verdict alone. A bad declaration is a
                 # planner error to re-plan, not a stall.
                 try:
-                    review.target = _verify_existing_pr(config.repo, pr_number)
+                    candidate = _verify_existing_pr(config.repo, pr_number)
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
                     await replan(
                         f"plan_unverified: could not verify PR #{pr_number}: {exc}",
@@ -2301,16 +2301,34 @@ async def _run_task(
                         label="verification request rejected",
                     )
                     continue
-                if review.target.branch != review.branch:
+                if review.no_edit_ship and review.target is not None \
+                        and candidate.number != review.target.number:
+                    # No-edit ship: the authorized PR is immutable.
+                    # A verification request naming another PR is a
+                    # planner error to re-plan, never an install —
+                    # installing first would let the reviewer run
+                    # against a PR nobody authorized.
+                    await replan(
+                        f"plan_unverified: verification request named PR #{pr_number}, "
+                        f"not the authorized no-edit PR #{review.target.number}",
+                        f"Verification request named PR #{pr_number}; the authorized "
+                        f"no-edit PR is #{review.target.number}.",
+                        FailureSignature("plan", f"PR #{pr_number}", "plan_no_edit_retarget"),
+                        plan_text,
+                        label="no-edit retarget rejected",
+                    )
+                    continue
+                if candidate.branch != review.branch:
                     await replan(
                         "plan_unverified: verification request named a PR from another branch",
-                        f"PR #{pr_number} is on {review.target.branch}, "
+                        f"PR #{pr_number} is on {candidate.branch}, "
                         f"not the task branch {review.branch}.",
                         FailureSignature("plan", f"PR #{pr_number}", "plan_incomplete"),
                         plan_text,
                         label="verification request rejected",
                     )
                     continue
+                review.target = candidate
                 # State-driven routing (issue #417): the verified PR
                 # is recorded state, so the table picks the next
                 # agent. Outstanding findings recorded against this

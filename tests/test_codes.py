@@ -96,6 +96,16 @@ def test_seed_code_sets_are_present():
         assert validate(name) is not None, name
 
 
+def test_no_edit_retarget_code_is_registered():
+    """#446: the no-edit retarget failure is a defined code on the
+    plan gate, so a signature built from it survives construction
+    instead of collapsing to `unclassified`."""
+    entry = validate("plan_no_edit_retarget")
+    assert entry is not None and entry.gate == "plan"
+    sig = FailureSignature("plan", "PR #43", "plan_no_edit_retarget")
+    assert sig.code == "plan_no_edit_retarget"
+
+
 @pytest.mark.parametrize("code", ["plan_unregistered", "PLAN_INCOMPLETE", None, []])
 def test_invalid_signature_code_is_unclassified(code):
     first = FailureSignature("plan", "Files", code)
