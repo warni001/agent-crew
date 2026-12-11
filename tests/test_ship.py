@@ -103,11 +103,14 @@ def test_ship_handles_only_clean_enable_rejection(monkeypatch, ship_ledger, erro
     monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock())
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     review = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
-    ship = flow._ship_task(config, {}, None, [], review)
+    # The ship path under test is _ship_once itself — the router's
+    # merger node calls it, and the failure cases raise from inside it.
+    ship = flow._ship_once(config, review, [])
     if failure is None:
         # Merge confirmed at the approved head: the confirmation wording
         # and the head value are the properties, not the full sentence.
-        result = asyncio.run(ship)
+        outcome, result = asyncio.run(ship)
+        assert outcome == "merged"
         assert "GitHub confirmed PR #42 merged" in result
         assert HEAD in result
         assert not review.delivery_status
@@ -156,9 +159,11 @@ def test_ship_waits_for_green_and_refreshes_preflight(monkeypatch, ship_ledger, 
     monkeypatch.setattr(tools, "merge_pr", arm)
     monkeypatch.setattr(flow.asyncio, "sleep", sleep)
     monkeypatch.setattr(flow, "_watch_auto_merge", watch := AsyncMock(return_value=[]))
-    ship = flow._ship_task(config, {}, None, [], review)
+    ship = flow._ship_once(config, review, [])
     if after_wait == "green":
-        assert "GitHub confirmed PR #42 merged" in asyncio.run(ship)
+        outcome, result = asyncio.run(ship)
+        assert outcome == "merged"
+        assert "GitHub confirmed PR #42 merged" in result
         arm.assert_called_once_with(REPO, 42, HEAD)
         watch.assert_awaited_once_with(config, 42, "PR_node", HEAD, review=review)
     else:
@@ -223,7 +228,21 @@ def test_ship_repairs_preflight_blocker_before_first_enable(monkeypatch, ship_le
     roles = {"builder": Mock(run=repair), "reviewer": Mock(run=review)}
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     attempt = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
-    result = asyncio.run(flow._ship_task(config, roles, object(), [], attempt))
+    # The router's merger-node sequence, spelled out: _ship_once finds
+    # the blocker, the builder repairs it, the reviewer re-reviews,
+    # and _ship_once runs again on the new head. No wrapper stands
+    # between the test and the ship path the router takes.
+    outcome, detail = asyncio.run(flow._ship_once(config, attempt, []))
+    assert outcome == "repair"
+    response = asyncio.run(flow._repair_pr(
+        config, roles["builder"], object(), attempt, [], detail))
+    attempt.delivery_status = ""  # Formal review uses the usual settlement rules.
+    reviewer = roles["reviewer"]
+    outputs = []
+    outputs.append(asyncio.run(flow._run_reviewer(
+        reviewer, response, reviewer.create_session(), attempt, config, outputs)))
+    outcome, result = asyncio.run(flow._ship_once(config, attempt, outputs))
+    assert outcome == "merged"
     assert "GitHub confirmed PR #42 merged" in result
     assert events == ["scan old", "repair", "CI green", "review", "scan new", "enable"]
     verify.assert_called_once_with(REPO, BRANCH)
@@ -302,12 +321,25 @@ def test_ship_repairs_same_pr_once_and_requires_new_approval(monkeypatch, ship_l
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     attempt = flow.ReviewAttempt(BRANCH, target=tools.TaskPR(BRANCH, 42, HEAD), before=0)
     monkeypatch.setattr(flow, "_verify_builder_pr", Mock(return_value=tools.TaskPR(BRANCH, 42, NEW)))
-    ship = flow._ship_task(config, roles, session, [], attempt)
+    # One repair round, then a fresh review and a second _ship_once —
+    # the router's merger-node sequence. A second blocker comes back
+    # as a ("repair", ...) outcome here; deciding the run is out of
+    # repair rounds is the router's job, not the ship path's.
+    outcome, detail = asyncio.run(flow._ship_once(config, attempt, []))
+    assert outcome == "repair"
+    response = asyncio.run(flow._repair_pr(config, roles["builder"], session, attempt, [], detail))
+    attempt.delivery_status = ""  # Formal review uses the usual settlement rules.
+    reviewer = roles["reviewer"]
+    outputs = []
+    outputs.append(asyncio.run(flow._run_reviewer(
+        reviewer, response, reviewer.create_session(), attempt, config, outputs)))
+    outcome, detail = asyncio.run(flow._ship_once(config, attempt, outputs))
     if second_blocker:
-        with pytest.raises(RuntimeError, match="after one repair"):
-            asyncio.run(ship)
+        assert outcome == "repair"
+        assert detail == ["still broken"]
     else:
-        assert "GitHub confirmed PR #42 merged" in asyncio.run(ship)
+        assert outcome == "merged"
+        assert "GitHub confirmed PR #42 merged" in detail
     assert builder.sessions == [session]
     assert "Do not open a new PR" in builder.calls[0][0].text
     assert [call.args for call in arm.call_args_list] == [(REPO, 42, HEAD), (REPO, 42, NEW)]
@@ -642,8 +674,9 @@ def test_issue_task_rejection_does_not_arm_shipping(monkeypatch, ship_ledger):
 
     config = CrewConfig(ledger_path=str(ship_ledger.path), deadline_iso=CONFIG.deadline_iso)
     attempt = flow.ReviewAttempt(BRANCH, 7, tools.TaskPR(BRANCH, 42, HEAD), before=1)
-    status = asyncio.run(flow._ship_task(config, {}, None, [], attempt))
+    outcome, status = asyncio.run(flow._ship_once(config, attempt, []))
 
+    assert outcome == "rework"
     assert status == "PR #42 needs rework; the crew did not merge it."
     preflight.assert_not_called()
     arm.assert_not_called()

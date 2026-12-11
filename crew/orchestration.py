@@ -1944,29 +1944,6 @@ async def _ship_once(config: CrewConfig, review: ReviewAttempt,
     return "repair", findings
 
 
-async def _ship_task(config: CrewConfig, roles: dict[str, Any], builder_session: Any,
-                     outputs: list[Any], review: ReviewAttempt) -> str:
-    """Standalone ship path: one repair round, then a fresh review.
-    The router does not call this — it calls _ship_once and owns the
-    repair as a routed transition. This wrapper keeps the direct
-    ship-path tests (which drive _ship_task without a router) on the
-    same behavior.
-    """
-    for attempt in range(2):
-        outcome, detail = await _ship_once(config, review, outputs)
-        if outcome in ("merged", "rework"):
-            return detail
-        if attempt:
-            raise RuntimeError(f"PR #{review.target.number} still has blockers after one repair; left open")
-        response = await _repair_pr(config, roles["builder"], builder_session, review, outputs, detail)
-        review.delivery_status = ""  # Formal review uses the usual settlement rules.
-        reviewer = roles["reviewer"]
-        outputs.append(await _run_reviewer(
-            reviewer, response, reviewer.create_session(), review, config, outputs,
-        ))
-    raise AssertionError("unreachable")
-
-
 async def _preserve_builder_work(review: ReviewAttempt, *, checkpoint: bool = False) -> None:
     if (worker := _ACTIVE.get()) is None:
         return

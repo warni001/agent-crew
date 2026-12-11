@@ -303,25 +303,3 @@ class CrewConfig:
 
 # Short name used by docs and tests.
 Config = CrewConfig
-
-
-def load_config(env: dict[str, str] | None = None) -> CrewConfig:
-    """Load the three required vars from the environment.
-
-    Raises ConfigError naming the variable when one is missing or empty.
-    Does NOT read .env files and does NOT run validate(): the endpoint
-    shape check lives in validate() for actual runs.
-    """
-    env = os.environ if env is None else env
-    values: dict[str, str] = {}
-    for var in ("KEY_VAULT_URL", "FOUNDRY_GPT_ENDPOINT", "GITHUB_TOKEN"):
-        value = env.get(var, "")
-        if not value:
-            raise ConfigError(f"missing required config: {var}")
-        values[var] = value
-    return CrewConfig(
-        key_vault_url=values["KEY_VAULT_URL"],
-        foundry_project_endpoint=values["FOUNDRY_GPT_ENDPOINT"],
-        azure_openai_endpoint=env.get("AZURE_OPENAI_ENDPOINT", ""),
-        github_token=values["GITHUB_TOKEN"],
-    )
