@@ -19,7 +19,8 @@ stalled.
 
 Loads config from env, validates it, builds the sequential workflow, runs
 one task, records the run in the ledger, and posts a "done" issue update.
-A failed feedback post warns on stderr but does not fail the run.
+A failed settlement post holds the delivery pending for the next batch
+instead of completing it.
 """
 
 from __future__ import annotations
@@ -91,6 +92,11 @@ DEFAULT_TASK = (
 # webhook is the wake-up plus the warm fast path — there is no
 # polling Job.
 POLL_SECONDS = 60
+
+# _run_one_task exit code: the work reached its terminal outcome but
+# the GitHub settlement effect failed. _run_batch leaves the delivery
+# pending so the next batch retries the settlement, not the build.
+SETTLEMENT_PENDING = 2
 
 
 def setup_logging() -> None:
@@ -297,7 +303,7 @@ def _record_call_counts(ledger: Ledger, issue_number: int | None) -> None:
 def _settle_task_issue(
     config: CrewConfig, issue_number: int | None, comment: str, *, task: str | None = None,
     stalled: bool = False, failed: bool = False,
-) -> bool:
+) -> bool | None:
     """Settle a run on its source issue, or on #1 for DEFAULT_TASK.
 
     Done: post the full note as a comment first, then close — the
@@ -305,8 +311,11 @@ def _settle_task_issue(
     a linked PR (`gh issue close` succeeds on an already-closed
     issue). DEFAULT_TASK has no issue to close: its note goes on #1
     with the stable marker and #1 stays open. Any other issue-less
-    run logs and audits without touching an issue. Stalled and
-    failed runs keep the single close-with-comment call.
+    run logs and audits without touching an issue.
+
+    Returns True when the issue settled, False when the GitHub
+    effect failed, None when there was no issue to settle. Stalled
+    and failed runs keep the single close-with-comment call.
     """
     log = logging.getLogger("crew")
     if issue_number is None:
@@ -320,7 +329,7 @@ def _settle_task_issue(
             return True
         if not stalled and not failed:
             log.info("one-shot run finished; no issue to settle")
-        return False
+        return None
     if not stalled and not failed:
         try:
             comment_on_task_issue(config.repo, issue_number, comment)
@@ -386,19 +395,27 @@ def _propose_stall_fix(config, ledger, task, issue_number, reason, evidence, *, 
         log.warning("could not propose a fix for issue #%s: %s", issue_number, exc)
 
 
-def _requeue_after_review(config, ledger, task, issue_number, latest, **work_fields) -> bool:
+def _requeue_after_review(config, ledger, task, issue_number, latest, **work_fields) -> bool | None:
+    """Re-queue an issue whose PR got changes_requested.
+
+    Returns True when the requeue landed, False when the GitHub
+    update failed, None when this is not a requeue case. The
+    rework is recorded only once the update lands: a failed update
+    leaves the delivery pending, so the next batch retries it.
+    """
     if issue_number is None or not latest or latest.get("verdict") != "changes_requested":
-        return False
+        return None
     log = logging.getLogger("crew")
-    _record(ledger, "task_rework", task=task, issue_number=issue_number,
-            pr_number=latest["pr_number"], head_sha=latest["head_sha"], acknowledge=True,
-            **work_fields)
     try:
         # Only workflow settlement updates the source issue.
         url = requeue_task_issue(config.repo, issue_number, latest)
         log.info("re-queued task issue: %s", url)
     except Exception as exc:  # noqa: BLE001 - never close the task on feedback failure
         log.warning("could not update re-queue notes for issue #%s: %s", issue_number, exc)
+        return False
+    _record(ledger, "task_rework", task=task, issue_number=issue_number,
+            pr_number=latest["pr_number"], head_sha=latest["head_sha"], acknowledge=True,
+            **work_fields)
     return True
 
 
@@ -520,10 +537,11 @@ def _run_one_task(
             "before requesting shipping again. No edits were authorized.",
             outputs,
         )
-    elif _requeue_after_review(config, ledger, task, issue_number, latest, **preservation_fields):
+    elif (requeued := _requeue_after_review(config, ledger, task, issue_number, latest,
+                                             **preservation_fields)) is not None:
         if failure:
             log.warning("workflow stopped after changes were requested: %s", failure)
-        return 1
+        return 1 if requeued else SETTLEMENT_PENDING
     elif failure is not None:
         exc = failure
         fields = {"reason": exc.reason} if isinstance(exc, TaskLimitExceeded) else {}
@@ -533,7 +551,9 @@ def _run_one_task(
         comment = f"Failed: {exc}." if fields else "Failed: the run raised an exception."
         if branch is None and not fields:
             comment = f"Failed to prepare the task workspace:\n\n{exc}"
-        _settle_task_issue(config, issue_number, comment + preservation_note, task=task, failed=True)
+        if _settle_task_issue(config, issue_number, comment + preservation_note,
+                              task=task, failed=True) is False:
+            return SETTLEMENT_PENDING
         return 1
 
     if stall is None:
@@ -558,13 +578,16 @@ def _run_one_task(
             log.info("stalled issue posted: %s", url)
         except Exception as exc:  # noqa: BLE001 - feedback must not fail the run
             print(f"warning: could not post stalled issue: {exc}", file=sys.stderr)
-        if _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}",
-                              task=task, stalled=True):
+        settled = _settle_task_issue(config, issue_number, f"Stalled: {reason}\n\n{summary}",
+                                     task=task, stalled=True)
+        if settled:
             declaration = None
             if reason == "planner_unverified" and outputs:
                 declaration = str(outputs[0]).partition("\n")[0]
             _propose_stall_fix(config, ledger, task, issue_number, reason, summary,
                                planner_declaration=declaration)
+        if settled is False:
+            return SETTLEMENT_PENDING
         return 1
     _record(ledger, "task_finished", task=task, pr_number=latest["pr_number"], acknowledge=True,
             head_sha=latest["head_sha"], outputs=[str(output) for output in outputs], **preservation_fields)
@@ -574,7 +597,10 @@ def _run_one_task(
         f"PR: https://github.com/{config.repo}/pull/{latest['pr_number']}\n"
         f"Head SHA: `{latest['head_sha']}`"
     )
-    _settle_task_issue(config, issue_number, note, task=task)
+    if _settle_task_issue(config, issue_number, note, task=task) is False:
+        log.warning("settlement pending for issue #%s: the done note did not land",
+                    issue_number)
+        return SETTLEMENT_PENDING
     return 0
 
 
@@ -811,6 +837,20 @@ def _smoke(config, ledger) -> int:
     return 0
 
 
+def _complete_delivery(dispatcher, token, execution, delivery, outcome) -> None:
+    """Mark the delivery done, unless its settlement is pending.
+
+    A settlement-pending run finished the work but the GitHub
+    effect failed; completing the delivery would lose the retry,
+    so it stays pending for the next batch.
+    """
+    if outcome == SETTLEMENT_PENDING:
+        logging.getLogger("crew").warning(
+            "settlement pending: delivery %s stays pending", delivery)
+        return
+    dispatcher.complete(token, execution, delivery)
+
+
 def _run_batch(config, ledger) -> int:
     """Claim the queued dispatch batch and run each task once, then hand off.
 
@@ -860,8 +900,9 @@ def _run_batch(config, ledger) -> int:
                 if not runnable:
                     dispatcher.complete(token, execution, delivery)
                 continue
-            run_one_task(config, ledger, task, issue_number=number, workflow_text=workflow_text)
-            dispatcher.complete(token, execution, delivery)
+            outcome = run_one_task(config, ledger, task, issue_number=number,
+                                   workflow_text=workflow_text)
+            _complete_delivery(dispatcher, token, execution, delivery, outcome)
             continue
         try:
             runnable = task_issue_runnable(config.repo, number, task)
@@ -871,8 +912,8 @@ def _run_batch(config, ledger) -> int:
         if not runnable:
             dispatcher.complete(token, execution, delivery)
             continue
-        run_one_task(config, ledger, task, issue_number=number)
-        dispatcher.complete(token, execution, delivery)
+        outcome = run_one_task(config, ledger, task, issue_number=number)
+        _complete_delivery(dispatcher, token, execution, delivery, outcome)
     try:
         dispatcher.finish(token, execution)
     except JobError as exc:
