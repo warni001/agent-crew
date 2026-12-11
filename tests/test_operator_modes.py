@@ -147,6 +147,50 @@ def test_run_batch_idle_dispatcher_does_nothing(main_mod, dispatch_mod, monkeypa
     main_mod.run_one_task.assert_not_called()
 
 
+def test_run_batch_stale_execution_exits_without_claiming(main_mod, dispatch_mod, monkeypatch):
+    _ledger(main_mod, monkeypatch)
+    dispatcher, delivery = _dispatcher(dispatch_mod, monkeypatch, main_mod)
+    # Launched for an older batch: the recorded name belongs to the
+    # current launch, so this execution must not claim it.
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "execution-2")
+    assert main_mod.main(["--run-batch"]) == 0
+    main_mod.run_one_task.assert_not_called()
+    dispatcher.start.assert_not_called()
+    assert dispatcher.store.pending() != []
+    state, _ = dispatcher.store.get("owner")
+    assert state["Phase"] == "accepted"
+    assert state["ExecutionName"] == "execution-1"
+
+
+def test_run_batch_claims_with_own_execution_name_when_none_recorded(
+    main_mod, dispatch_mod, monkeypatch,
+):
+    _ledger(main_mod, monkeypatch)
+    store = MemoryStore()
+    dispatcher = dispatch_mod.Dispatcher(store, mock.Mock(return_value="execution-1"), _open_issue)
+    delivery = str(uuid4())
+    assert dispatcher.admit(delivery, 42)
+    token = dispatcher.token()
+    monkeypatch.setattr(main_mod, "build_dispatcher", mock.Mock(return_value=dispatcher))
+    issue = {"number": 42, "title": "Do the thing", "body": "", "task": "Do the thing"}
+    monkeypatch.setattr(main_mod, "list_task_issues", mock.Mock(return_value=[issue]))
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "execution-9")
+    claims = []
+    claim = dispatcher.claim
+
+    def spy_claim(claim_token, execution, limit):
+        claims.append((claim_token, execution))
+        return claim(claim_token, execution, limit)
+
+    dispatcher.claim = spy_claim
+    assert main_mod.main(["--run-batch"]) == 0
+    main_mod.run_one_task.assert_called_once()
+    # Claims with its own ARM name, not an invented UUID, even though
+    # no name was recorded for this batch yet.
+    assert claims == [(token, "execution-9")]
+    assert dispatcher.store.pending() == []
+
+
 def test_run_batch_completes_missing_issue(main_mod, dispatch_mod, monkeypatch):
     _ledger(main_mod, monkeypatch)
     dispatcher, _ = _dispatcher(dispatch_mod, monkeypatch, main_mod)
