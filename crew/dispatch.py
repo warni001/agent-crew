@@ -172,12 +172,36 @@ class Dispatcher:
                     break
                 if state["Phase"] == "launching":
                     state["Phase"] = "accepted" if execution else "retry"
-                else:
-                    break  # The Job claimed before the ARM response.
-                if execution:
+                    if execution:
+                        state["ExecutionName"] = execution
+                elif state["Phase"] == "running" and execution:
+                    # The Job claimed before the ARM response returned.
+                    # The batch already runs, so the phase stays — but
+                    # recovery needs the ARM execution name, so record
+                    # it under the same conditional update.
                     state["ExecutionName"] = execution
+                else:
+                    break
                 if self.store.commit(state, etag):
                     break
+
+    def record_execution_name(self, token, execution):
+        """Reconcile the ARM execution name for a batch this execution owns.
+
+        The launcher normally records it, but a launch whose ARM call
+        timed out leaves no name: the Job knows its own name from
+        CONTAINER_APP_JOB_EXECUTION_NAME, so it records it once it
+        owns the batch. Only fills an empty name, under CAS. Never
+        call with an invented identity — recovery queries ARM with
+        this name, so a UUID here would break liveness.
+        """
+        while True:
+            state, etag = self._state()
+            if not self._owned(state, token, execution) or state.get("ExecutionName"):
+                return False
+            state["ExecutionName"] = execution
+            if self.store.commit(state, etag):
+                return True
 
     def execution_name(self):
         """The ARM execution name for the current batch, if one started."""

@@ -273,6 +273,66 @@ def test_recover_leaves_claimed_batch_without_execution_name_alone():
     assert not dispatch.recover(lambda name: "Failed")
 
 
+def test_execution_name_recorded_when_job_claims_before_arm_response():
+    store = MemoryStore()
+    dispatch = Dispatcher(store, Mock(return_value="execution-1"))
+    delivery = str(uuid4())
+    assert dispatch.admit(delivery, 41)
+    claimed = []
+
+    def start(token):
+        # The Job boots and claims while the ARM response is in flight.
+        if not claimed:
+            claimed.append(dispatch.claim(token, "execution-1", 1))
+        return "execution-1"
+
+    dispatch.start = start
+    assert dispatch.start_current(delivery)
+    assert claimed == [[(delivery, 41)]]
+    # The name still lands, under the same conditional update, even
+    # though the batch was already running when it arrived.
+    assert dispatch.execution_name() == "execution-1"
+    # Recovery can now find the running owner by that name.
+    assert dispatch.recover(lambda name: "Failed")
+    assert dispatch.claim(dispatch.token(), "execution-2", 1) == [(delivery, 41)]
+
+
+def test_failed_start_records_no_name_when_job_claimed():
+    store = MemoryStore()
+    dispatch = Dispatcher(store, Mock(return_value="execution-1"))
+    delivery = str(uuid4())
+    assert dispatch.admit(delivery, 41)
+
+    def start(token):
+        assert dispatch.claim(token, "execution-1", 1) == [(delivery, 41)]
+        raise TimeoutError("ARM call timed out")
+
+    dispatch.start = start
+    with pytest.raises(TimeoutError):
+        dispatch.start_current(delivery)
+    # No name exists to record: the batch still runs under the claimed
+    # identity, and recovery leaves it alone.
+    assert dispatch.execution_name() is None
+    assert not dispatch.recover(lambda name: "Failed")
+
+
+def test_record_execution_name_fills_empty_name_for_owner_only():
+    store = MemoryStore()
+    dispatch = Dispatcher(store, Mock(return_value="execution-1"))
+    delivery = str(uuid4())
+    assert dispatch.admit(delivery, 41)
+    token = dispatch.token()
+    assert dispatch.claim(token, "execution-9", 1) == [(delivery, 41)]
+    assert dispatch.execution_name() is None
+    assert dispatch.record_execution_name(token, "execution-9")
+    assert dispatch.execution_name() == "execution-9"
+    # A second fill is a no-op, and a different execution cannot
+    # overwrite the recorded name.
+    assert not dispatch.record_execution_name(token, "execution-9")
+    assert not dispatch.record_execution_name(token, "execution-8")
+    assert dispatch.execution_name() == "execution-9"
+
+
 @pytest.mark.parametrize("conflict", [409, 412])
 def test_table_admission_conflict_requires_reread(conflict):
     client = Mock()

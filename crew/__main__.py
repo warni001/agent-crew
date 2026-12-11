@@ -870,12 +870,25 @@ def _run_batch(config, ledger) -> int:
     if token is None:
         log.info("no batch to run: dispatcher idle")
         return 0
-    execution = dispatcher.execution_name() or uuid4().hex
+    own_execution = os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME")
+    recorded_execution = dispatcher.execution_name()
+    if own_execution and recorded_execution and own_execution != recorded_execution:
+        # Launched for a superseded batch: the recorded name belongs
+        # to a newer launch, so never claim this batch.
+        log.info("stale launch for a superseded batch; exiting without claiming")
+        return 0
+    execution = own_execution or recorded_execution or uuid4().hex
     pending = len(list(dispatcher.store.pending()))
     batch = dispatcher.claim(token, execution, max(1, pending))
     if not batch:
         log.info("no batch claimed")
         return 0
+    if own_execution:
+        # The launcher normally records the name, but a launch whose
+        # ARM call timed out leaves none: reconcile it now that this
+        # execution owns the batch. Best effort — the batch runs
+        # either way.
+        dispatcher.record_execution_name(token, own_execution)
     try:
         issues = {issue["number"]: issue for issue in list_task_issues(config.repo)}
     except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
