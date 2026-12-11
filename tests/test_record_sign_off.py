@@ -78,6 +78,10 @@ def test_open_pr_draft_default(monkeypatch, kwargs, draft):
     url = f"https://github.com/{tools.ALLOWED_REPO}/pull/42"
     run = Mock(return_value=url)
     monkeypatch.setattr(tools, "_run", run)
+    # The gate must pass to reach the draft handling: stub the
+    # fingerprint so the recorded proof matches this tree.
+    monkeypatch.setattr(tools, "_candidate_tree_fingerprint", lambda: "proof")
+    monkeypatch.setattr(tools, "_FULL_SUITE_PROOF", "proof")
     assert tools.open_pr(tools.ALLOWED_REPO, "Title", FOOTER_BODY, "crew/task-42", **kwargs) == url
     cmd = ["gh", "pr", "create", "--repo", tools.ALLOWED_REPO, "--head", "crew/task-42",
            "--base", "main", "--title", "Title", "--body", FOOTER_BODY]
@@ -92,6 +96,10 @@ def test_open_pr_draft_default(monkeypatch, kwargs, draft):
 def test_open_pr_refuses_body_without_footer(monkeypatch, body):
     run = Mock()
     monkeypatch.setattr(tools, "_run", run)
+    # The gate must pass to reach the footer check: stub the
+    # fingerprint so the recorded proof matches this tree.
+    monkeypatch.setattr(tools, "_candidate_tree_fingerprint", lambda: "proof")
+    monkeypatch.setattr(tools, "_FULL_SUITE_PROOF", "proof")
     with pytest.raises(ValueError, match="skipped/not-checked/risk"):
         tools.open_pr(tools.ALLOWED_REPO, "Title", body, "crew/task-42")
     run.assert_not_called()

@@ -709,8 +709,12 @@ def git_repo_with_remote(tmp_path, monkeypatch):
     return workdir
 
 
-def test_commit_and_push_commits_pushes_and_verifies(tools_mod, git_repo_with_remote):
+def test_commit_and_push_commits_pushes_and_verifies(tools_mod, git_repo_with_remote, monkeypatch):
     _write(git_repo_with_remote, "a.py", "x = 2\n")
+    # Publication now requires a recorded full-suite pass for this tree.
+    monkeypatch.setattr(
+        tools_mod, "_FULL_SUITE_PROOF", tools_mod._candidate_tree_fingerprint()
+    )
     out = tools_mod.commit_and_push("Change x to 2")
     head = _git("rev-parse", "HEAD").strip()
     assert head in out
@@ -761,6 +765,10 @@ def test_commit_and_push_refuses_mismatched_push(tools_mod, monkeypatch):
         return ""
 
     monkeypatch.setattr(tools_mod, "_run", fake_run)
+    # The gate must pass to reach the push verification: stub the
+    # fingerprint so the recorded proof matches this tree.
+    monkeypatch.setattr(tools_mod, "_candidate_tree_fingerprint", lambda: "proof")
+    monkeypatch.setattr(tools_mod, "_FULL_SUITE_PROOF", "proof")
     with pytest.raises(RuntimeError, match="push verification failed"):
         tools_mod.commit_and_push("Change x")
     assert ["git", "add", "-A"] in calls
