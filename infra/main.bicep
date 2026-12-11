@@ -47,7 +47,10 @@
 // likeliest blocker at deploy time: a model deployment fails if the
 // subscription has no TPM quota for that model in that region. Pass
 // deployModels=false to deploy the infrastructure without the model
-// deployments, get quota, then re-run.
+// deployments, get quota, then re-run. deployMini/deploySol/
+// deployLuna/deployAstra skip one GPT deployment each (deploy.sh
+// passes them when that model already matches the template); Sonnet
+// has no per-model toggle and follows deployModels only.
 
 targetScope = 'resourceGroup'
 
@@ -62,6 +65,18 @@ param claudeLocation string = 'eastus2'
 
 @description('Set false to deploy the infrastructure without model deployments (use when TPM quota is not granted yet), then re-run with true.')
 param deployModels bool = true
+
+@description('Set false to skip the gpt-5.4-mini deployment while deploying the other models (deploy.sh passes this when mini already matches the template). deployModels still gates all model deployments.')
+param deployMini bool = true
+
+@description('Set false to skip the gpt-6.2-sol deployment while deploying the other models (deploy.sh passes this when Sol already matches the template). deployModels still gates all model deployments.')
+param deploySol bool = true
+
+@description('Set false to skip the gpt-6-luna deployment while deploying the other models (deploy.sh passes this when Luna already matches the template). deployModels still gates all model deployments.')
+param deployLuna bool = true
+
+@description('Set false to skip the gpt-6.2-astra deployment while deploying the other models (deploy.sh passes this when Astra already matches the template). deployModels still gates all model deployments.')
+param deployAstra bool = true
 
 @description('Data Zone Standard capacity (thousands of TPM) for the gpt-5.4-mini deployment.')
 param gptMiniCapacity int = 10
@@ -252,7 +267,7 @@ resource gptProject 'Microsoft.CognitiveServices/accounts/projects@2025-10-01-pr
 // (az cognitiveservices model list, westus3, Nov 27): gpt-5.4-mini,
 // version 2026-03-17, DataZoneStandard in the SKU list. Mini stays
 // deployed as the fallback (and for mini-chat); the crew runs on Sol.
-resource miniDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+resource miniDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployMini) {
   parent: gptAccount
   name: 'gpt-5-4-mini'
   sku: {
@@ -279,7 +294,7 @@ resource miniDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-1
 // (gpt-6-2-sol-test, capacity 10) provisioned and answered the same
 // day. All four crew roles run on this deployment (see crew/config.py
 // defaults).
-resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deploySol) {
   parent: gptAccount
   name: 'gpt-6-2-sol'
   sku: {
@@ -308,7 +323,7 @@ resource solDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10
 // subscription (0 allocated), and the deployment capacity is 500.
 // The reviewer and auditor roles run on this deployment (see
 // crew/config.py: CREW_MODEL_REVIEWER, CREW_MODEL_AUDITOR).
-resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployLuna) {
   parent: gptAccount
   name: 'gpt-6-luna'
   sku: {
@@ -336,7 +351,7 @@ resource lunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-1
 // no Astra rows): if the subscription has no Astra quota, this
 // deployment fails and the fallback is deployModels=false or a quota
 // request.
-resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels) {
+resource astraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-10-01-preview' = if (deployModels && deployAstra) {
   parent: gptAccount
   name: 'gpt-6-2-astra'
   sku: {

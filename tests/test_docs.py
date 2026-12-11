@@ -149,12 +149,65 @@ def test_bicep_chains_model_deployments(repo_root):
 
 def test_deploy_sh_skips_matching_models(repo_root):
     # Check-first: deploy.sh lists the live model deployments and
-    # skips the model step (deployModels=false) when they already
-    # match the template, instead of re-PUTing them every run.
+    # skips each GPT model that already matches the template with its
+    # per-model toggle, instead of re-PUTing them every run; when all
+    # of them match, the model step is skipped (deployModels=false).
+    # Sonnet has no per-model toggle: a Sonnet mismatch means a full
+    # deploy, and it is not wanted at all when the organization name
+    # is unset.
     deploy = _read(repo_root, "infra/deploy.sh")
     assert "cognitiveservices account deployment list" in deploy
     assert "deployModels=false" in deploy
-    assert "all-match" in deploy
+    for flag in (
+        "deployMini=false",
+        "deploySol=false",
+        "deployLuna=false",
+        "deployAstra=false",
+    ):
+        assert flag in deploy
+    assert "mini match" in deploy
+    assert "sonnet not-wanted" in deploy
+    assert "sonnet mismatch" in deploy
+    # A Sonnet mismatch means a full deploy: the GPT skip flags are
+    # cleared, not passed alongside it.
+    assert "SKIP_ARGS=()" in deploy
+
+
+def test_bicep_has_per_model_toggles(repo_root):
+    # Each GPT deployment has its own bool toggle (default true),
+    # gated with the master switch; the chain order is unchanged
+    # (see test_bicep_chains_model_deployments). Sonnet keeps the
+    # master switch and the organization-name condition only.
+    bicep = _read(repo_root, "infra/main.bicep")
+    for param in ("deployMini", "deploySol", "deployLuna", "deployAstra"):
+        assert re.search(r"param %s bool = true" % param, bicep), param
+    for resource, toggle in (
+        ("miniDeployment", "deployMini"),
+        ("solDeployment", "deploySol"),
+        ("lunaDeployment", "deployLuna"),
+        ("astraDeployment", "deployAstra"),
+    ):
+        assert re.search(
+            r"resource %s .*?if \(deployModels && %s\)" % (resource, toggle),
+            bicep,
+        ), f"{resource} must be gated on deployModels && {toggle}"
+    assert re.search(
+        r"resource sonnetDeployment .*?if \(deployModels && !empty\(claudeOrganizationName\)\)",
+        bicep,
+    )
+
+
+def test_deploy_sh_pulls_before_deploying(repo_root):
+    # The script pulls the checkout (git pull --rebase) before any
+    # deploy step, targeting the repo root (it cds into infra/
+    # below), and stops loudly — deploying nothing — when the pull
+    # fails, so a stale template is never deployed.
+    deploy = _read(repo_root, "infra/deploy.sh")
+    assert "git pull --rebase" in deploy
+    assert deploy.index("git pull --rebase") < deploy.index("az group create")
+    assert "git -C" in deploy
+    assert "Nothing was deployed" in deploy
+    assert "stale" in deploy
 
 
 def test_bicep_declares_diagnostic_settings(repo_root):
