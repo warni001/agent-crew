@@ -1647,12 +1647,14 @@ _FULL_SUITE_PROOF: str | None = None
 def _candidate_tree_fingerprint() -> str:
     """Fingerprint the exact candidate tree for a full-suite proof.
 
-    The content tree (tracked files, via `git stash create` so the
-    fingerprint survives committing the same content), the merge base
-    with origin/main (a rebase moves it, so a rebased tree needs a
-    fresh run), and the content hashes of untracked files (status
-    alone would miss an edit to an already-untracked file). Hashed
-    together; any edit, rebase, or new untracked content changes it.
+    One content set: every file's path, mode, and blob hash, tracked
+    or not — the tracked worktree tree (via `git stash create`, so
+    staged and unstaged tracked changes count) plus untracked files
+    (via `git hash-object`, with the mode from the file itself:
+    symlink, executable, or plain). A file moving from untracked to
+    committed keeps the same path, mode, and blob, so the fingerprint
+    survives committing it. Any content edit, mode change, or rebase
+    (which moves the merge base with origin/main) changes it.
     """
     stash = _run(["git", "stash", "create"])
     if stash:
@@ -1666,13 +1668,30 @@ def _candidate_tree_fingerprint() -> str:
             break
         except _CommandFailed:
             continue
+    entries: dict[str, str] = {}
+    ls_tree = _run(["git", "ls-tree", "-r", "-z", tree])
+    for entry in ls_tree.split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, _obj_type, blob = meta.split()
+        entries[path] = f"{mode} {blob}"
     untracked = _run(["git", "ls-files", "--others", "--exclude-standard", "-z"])
-    untracked_hash = hashlib.sha256()
-    for path in sorted(p for p in untracked.split("\0") if p):
-        digest = _run(["git", "hash-object", path])
-        untracked_hash.update(f"{path}\0{digest}\n".encode("utf-8"))
+    for path in (p for p in untracked.split("\0") if p):
+        if os.path.islink(path):
+            # hash-object follows the link and hashes the target's
+            # content; the stored blob is the link target string.
+            mode = "120000"
+            blob = _run(["git", "hash-object", "--stdin"], stdin=os.readlink(path))
+        else:
+            blob = _run(["git", "hash-object", path])
+            mode = "100755" if os.access(path, os.X_OK) else "100644"
+        entries[path] = f"{mode} {blob}"
+    content_hash = hashlib.sha256()
+    for path in sorted(entries):
+        content_hash.update(f"{path}\0{entries[path]}\n".encode("utf-8"))
     digest = hashlib.sha256()
-    digest.update(f"{tree}\n{base}\n{untracked_hash.hexdigest()}\n".encode("utf-8"))
+    digest.update(f"{content_hash.hexdigest()}\n{base}\n".encode("utf-8"))
     return digest.hexdigest()
 
 

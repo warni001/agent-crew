@@ -17,6 +17,7 @@ gate refuses before any gh call, and the allow-path tests stub _run.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -110,6 +111,48 @@ def test_fingerprint_survives_committing_same_content(tools_mod, git_repo):
     _git("add", "-A")
     _git("commit", "-m", "same content")
     assert _fingerprint(tools_mod) == before
+
+
+def test_fingerprint_survives_committing_new_untracked_file(tools_mod, git_repo):
+    # Issue #470: a file untracked at suite-run time contributes through
+    # the untracked hash; once committed it contributes through the
+    # tracked tree. Same content, so the fingerprint must hold.
+    _git("checkout", "-b", "crew/task-470")
+    _write(git_repo, "new.py", "x = 1\n")
+    before = _fingerprint(tools_mod)
+    _git("add", "new.py")
+    _git("commit", "-m", "add new file")
+    assert _fingerprint(tools_mod) == before
+
+
+def test_fingerprint_survives_committing_new_executable_file(tools_mod, git_repo):
+    # The mode is part of the fingerprint: an untracked executable
+    # records 100755, which is what git records on commit.
+    _git("checkout", "-b", "crew/task-470")
+    path = _write(git_repo, "run.sh", "#!/bin/sh\n")
+    os.chmod(path, 0o755)
+    before = _fingerprint(tools_mod)
+    _git("add", "run.sh")
+    _git("commit", "-m", "add script")
+    assert _fingerprint(tools_mod) == before
+
+
+def test_fingerprint_survives_committing_new_symlink(tools_mod, git_repo):
+    # A symlink records mode 120000 both untracked and committed.
+
+    _git("checkout", "-b", "crew/task-470")
+    os.symlink("a.py", git_repo / "link.py")
+    before = _fingerprint(tools_mod)
+    _git("add", "link.py")
+    _git("commit", "-m", "add link")
+    assert _fingerprint(tools_mod) == before
+
+
+def test_fingerprint_changes_on_tracked_mode_change(tools_mod, git_repo):
+
+    before = _fingerprint(tools_mod)
+    os.chmod(git_repo / "a.py", 0o755)
+    assert _fingerprint(tools_mod) != before
 
 
 def test_fingerprint_changes_on_rebase(tools_mod, git_repo):
@@ -274,6 +317,31 @@ def test_commit_and_push_allows_matching_proof_and_proof_survives_commit(
     assert "committed and pushed" in result
     assert _git("log", "--oneline", "-1").endswith("test change")
     # The committed tree is the tested tree: open_pr must still pass.
+    tools_mod._require_tested_tree()
+
+
+def test_commit_and_push_new_file_then_gate_passes(
+    tools_mod, git_repo, monkeypatch
+):
+    # Issue #470: the new file was untracked at suite-run time and is
+    # committed by commit_and_push; open_pr's gate must still pass.
+    _git("checkout", "-b", "crew/task-470")
+    _write(git_repo, "new.py", "x = 1\n")
+    tools_mod._FULL_SUITE_PROOF = _fingerprint(tools_mod)
+    orig_run = tools_mod._run
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "push"]:
+            return ""
+        if cmd[:2] == ["git", "ls-remote"]:
+            head = _git("rev-parse", "HEAD")
+            return f"{head}\trefs/heads/crew/task-470\n"
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(tools_mod, "_run", fake_run)
+    result = tools_mod.commit_and_push("add new file")
+    assert "committed and pushed" in result
+    assert _git("log", "--oneline", "-1").endswith("add new file")
     tools_mod._require_tested_tree()
 
 
