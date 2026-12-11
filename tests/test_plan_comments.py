@@ -227,11 +227,11 @@ def test_plan_comment_body_helpers():
     no_attempt = flow.plan_comment_body(1, "first plan", None, "Files: []\nDo it.")
     assert no_attempt.startswith("## Plan 1 — first plan\n\n")
     assert "attempt" not in no_attempt
-    sig = flow.FailureSignature("builder", "crew/task-295", "builder_no_pr")
+    sig = flow.FailureSignature("pr", "crew/task-295", "no_pr")
     prescription = flow.prescription_comment_body(
         "not_ready", "no open task PR", sig, "Audit verdict: the test is wrong\nPrescription (test): fix it")
     assert prescription.startswith("## Audit prescription — builder not_ready\n\n")
-    assert "Failure audited: not_ready: no open task PR [builder:crew/task-295:builder_no_pr]" in prescription
+    assert "Failure audited: not_ready: no open task PR [pr:crew/task-295:no_pr]" in prescription
     assert "Audit verdict: the test is wrong" in prescription
     assert "Prescription (test): fix it" in prescription
     no_sig = flow.prescription_comment_body("not_ready", "no open task PR", None, "Audit verdict: x")

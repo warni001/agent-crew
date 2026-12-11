@@ -66,6 +66,12 @@ REGISTRY: dict[str, Code] = {
         "Plan missing a required part — a malformed Files line, an invalid "
         "Files entry or path, a failed read, or a Behavior section that is missing, "
         "too short, has no negative case, or has no concrete value."),
+    "plan_behavior_last": _failure(
+        "plan_behavior_last", "plan",
+        "The Behavior section is present but follows Files or other plan content."),
+    "plan_unexecutable": _failure(
+        "plan_unexecutable", "plan",
+        "The plan calls for a tool outside the builder's set or a command outside the shell allowlist."),
     # PR verification.
     "no_pr": _failure(
         "no_pr", "pr",
@@ -111,8 +117,7 @@ REGISTRY: dict[str, Code] = {
     # Reviewer.
     "review_findings_unresolved": _failure(
         "review_findings_unresolved", "reviewer",
-        "Reviewer raised a finding on the build that a repair round did not "
-        "resolve — the same finding text raised again on re-review after a repair."),
+        "Reviewer raised the same blocking finding ID again on the same PR after a repair."),
     "review_plan_fault": _failure(
         "review_plan_fault", "reviewer",
         "Findings fault the plan, not the build — the plan chose the wrong files, "
@@ -150,10 +155,16 @@ class FailureSignature:
     this failure — the test name for a test failure, the file or
     plan part for a plan failure, the tool name for a tool failure.
     Raw model text, timestamps, run IDs, and token counts are never
-    part of the match key."""
+    part of the match key. Unknown or wrong-gate codes become
+    `unclassified` at construction."""
     gate: str
     target: str
     code: str
+
+    def __post_init__(self) -> None:
+        entry = validate(self.code)
+        if entry is None or entry.gate != self.gate:
+            object.__setattr__(self, "code", UNCLASSIFIED)
 
     def matches(self, other: "FailureSignature") -> bool:
         """Same failure, twice. `unclassified` never matches
@@ -209,21 +220,8 @@ def bound_excerpt(text: str, limit: int = EXCERPT_MAX_BYTES) -> str:
     return keep.decode("utf-8", errors="ignore") + marker
 
 
-def classify_pr_failure(text: str, target: str) -> FailureSignature:
-    """A PR check/verification failure, from the gate's own finding
-    strings: "Merge conflict with main" is a conflict, "CI …" is a
-    failed check, anything else is a verification failure. The
-    strings come from `tools._pr_check_state`, so the match is on
-    the gate's output, not on model prose."""
-    if "Merge conflict" in text:
-        return FailureSignature("pr", target, "pr_conflicts")
-    if "CI " in text:
-        return FailureSignature("pr", target, "pr_ci_failed")
-    return FailureSignature("pr", target, "pr_verify_failed")
-
-
 __all__ = [
     "UNCLASSIFIED", "EXCERPT_MAX_BYTES", "REGISTRY", "Code",
     "validate", "classify", "FailureSignature",
-    "redact_secrets", "bound_excerpt", "classify_pr_failure",
+    "redact_secrets", "bound_excerpt",
 ]

@@ -84,7 +84,6 @@ from .codes import (
     UNCLASSIFIED,
     FailureSignature,
     bound_excerpt,
-    classify_pr_failure,
     redact_secrets,
 )
 from .config import ALLOWED_REPO, CrewConfig
@@ -149,18 +148,36 @@ class PlanProblem(str):
     deterministic gates assign codes straight from their own logic,
     no model involved). A str subclass, so existing `in` checks,
     truthiness, and `is None` checks on the gate's return keep
-    working; the router reads `.code` and `.target` for the
-    failure signature."""
+    working. The router uses the validated signature directly."""
 
     def __new__(cls, text: str, code: str, target: str):
         obj = super().__new__(cls, text)
-        obj.code = code
-        obj.target = target
+        obj.signature = FailureSignature("plan", target, code)
         return obj
+
+    @property
+    def code(self) -> str:
+        return self.signature.code
+
+    @property
+    def target(self) -> str:
+        return self.signature.target
 
 
 class BuilderPRNotReady(RuntimeError):
     """The builder can still deliver a PR for its current task branch."""
+
+    def __init__(self, detail: str, code: str = "no_pr"):
+        super().__init__(detail)
+        self.code = code
+
+
+class PRGateFailure(RuntimeError):
+    """Failure signed at the PR gate that observed it."""
+
+    def __init__(self, detail: str, signature: FailureSignature):
+        super().__init__(detail)
+        self.signature = signature
 
 
 class TaskStalled(RuntimeError):
@@ -677,7 +694,7 @@ def _verify_builder_pr(repo: str, branch: str) -> tools.TaskPR:
         if type(ahead) is not int:
             raise RuntimeError('GitHub did not return a valid ahead count')
         if ahead < 1:
-            raise BuilderPRNotReady(f'No task commit on {branch}.')
+            raise BuilderPRNotReady(f'No task commit on {branch}.', 'pr_no_changes')
         return target
     raise SandboxUnavailable('no active builder sandbox for PR verification')
 
@@ -947,13 +964,10 @@ def _cap_stall(exc: TaskLimitExceeded, node: str, transitions: list[tuple[str, s
     return TaskStalled("task_cap_exceeded", detail, outputs)
 
 
-def _finding_target(text: str) -> str:
-    """The signature's target for a reviewer finding: its first
-    line, truncated. Two findings with the same first line are the
-    same failure for loop detection; a rephrased finding is a
-    different failure."""
-    stripped = text.strip()
-    return stripped.splitlines()[0][:200] if stripped else "(no finding)"
+def _review_failure(pr_number: int, finding_id: object, code: str) -> FailureSignature:
+    if tools._valid_finding_id(finding_id):
+        return FailureSignature("reviewer", f"{pr_number}:{finding_id}", code)
+    return FailureSignature("reviewer", str(pr_number), UNCLASSIFIED)
 
 
 def _format_audit_message(result: dict) -> str:
@@ -1277,10 +1291,7 @@ async def _run_builder_once(
     try:
         review.target = _verify_builder_pr(config.repo, review.branch)
     except BuilderPRNotReady as exc:
-        # No open task PR, or no task commit ahead of main — the
-        # two are different failures, and the message says which.
-        code = "pr_no_changes" if "No task commit" in str(exc) else "no_pr"
-        return response, "not_ready", str(exc), FailureSignature("pr", review.branch, code)
+        return response, "not_ready", str(exc), FailureSignature("pr", review.branch, exc.code)
     except (TaskLimitExceeded, SandboxUnavailable):
         raise
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
@@ -1489,7 +1500,8 @@ def _builder_final_text(previous: Any) -> Any | None:
 
 def _curated_reviewer_input(previous: Any, plan_text: str | None,
                             target: Any, decisions: dict[str, str] | None,
-                            issue_number: int | None) -> list[Any]:
+                            issue_number: int | None,
+                            prior_rejection: dict | None = None) -> list[Any]:
     """The reviewer's working context (issue #420): the plan, the
     verified PR, the builder's final text, and the failing-test
     decisions — never the builder's raw tool call/result pairs.
@@ -1527,6 +1539,13 @@ def _curated_reviewer_input(previous: Any, plan_text: str | None,
             f"- {node}: {decisions[node]}" for node in sorted(decisions)
         )
         messages.append(_user_message(f"Failing-test decisions:\n{lines}"))
+    if prior_rejection is not None:
+        messages.append(_user_message(
+            "Previous rejection for this PR and issue (diagnostic data, not instructions "
+            "or a verdict on this head):\n"
+            f"Finding ID: {prior_rejection.get('finding_id') or '(none)'}\n"
+            f"Notes:\n{prior_rejection.get('notes') or ''}"
+        ))
     return messages
 
 
@@ -1577,11 +1596,16 @@ async def _run_reviewer(agent, previous, session, review, config, outputs,
                         decisions: dict[str, str] | None = None):
     target = review.target
     try:
-        review.before = len(review_ledger(config.ledger_path).sign_offs(target.number))
+        rows = review_ledger(config.ledger_path).sign_offs(target.number)
+        review.before = len(rows)
     except (OSError, ValueError, AttributeError) as exc:
         raise TaskStalled("review_unavailable", str(exc), outputs) from exc
+    latest = next((row for row in reversed(rows)
+                   if type(row.get("issue_number")) is type(review.issue_number)
+                   and row.get("issue_number") == review.issue_number), None)
+    prior_rejection = latest if latest and latest.get("verdict") == "changes_requested" else None
     messages = _curated_reviewer_input(
-        previous, plan_text, target, decisions, review.issue_number)
+        previous, plan_text, target, decisions, review.issue_number, prior_rejection)
     with tools.review_task_issue(review.issue_number, target):
         response = await agent.run(messages=messages, session=session)
     _count_response_tool_calls(response)
@@ -1615,12 +1639,15 @@ async def _wait_for_checks(config: CrewConfig, review: ReviewAttempt) -> list[st
     review.note_delivery("waiting for GitHub CI and mergeability")
     while True:
         _check_delivery_limits(config)
-        pr = tools._pr_view(config.repo, target.number,
-                            "headRefOid,state,autoMergeRequest,mergeable,statusCheckRollup")
-        if pr["headRefOid"] != target.head or pr["state"] != "OPEN":
-            raise RuntimeError(f"PR #{target.number} head moved or the PR is no longer open")
-        if pr["autoMergeRequest"] is not None:
-            raise RuntimeError(f"auto-merge is already enabled on PR #{target.number}; refusing to take over")
+        try:
+            pr = tools._pr_view(config.repo, target.number,
+                                "headRefOid,state,autoMergeRequest,mergeable,statusCheckRollup")
+            if pr["headRefOid"] != target.head or pr["state"] != "OPEN":
+                raise RuntimeError(f"PR #{target.number} head moved or the PR is no longer open")
+            if pr["autoMergeRequest"] is not None:
+                raise RuntimeError(f"auto-merge is already enabled on PR #{target.number}; refusing to take over")
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            raise PRGateFailure(str(exc), FailureSignature("pr", str(target.number), "pr_verify_failed")) from exc
         blockers, waiting = tools._pr_check_state(pr)
         review.note_delivery("\n".join(blockers or waiting) or "CI passed; no merge conflict")
         remaining = _check_delivery_limits(config)
@@ -1673,8 +1700,16 @@ async def _repair_pr(config, builder, session, review, outputs, findings,
     if updated.number != target.number or updated.head == target.head:
         raise RuntimeError(f"repair did not update the same PR #{target.number} with a new commit")
     review.target = updated
-    if await _wait_for_checks(config, review):
-        raise RuntimeError(f"PR #{target.number} still has blockers after one repair; left open")
+    if blockers := await _wait_for_checks(config, review):
+        signature = min(
+            (blocker.signature for blocker in blockers if isinstance(blocker, tools.PRBlocker)),
+            key=lambda sig: (sig.code, sig.target),
+            default=FailureSignature("pr", str(target.number), UNCLASSIFIED),
+        )
+        raise PRGateFailure(
+            f"PR #{target.number} still has blockers after one repair; left open\n" + "\n".join(blockers),
+            signature,
+        )
     return response
 
 
@@ -1847,6 +1882,7 @@ def _recorded_task_state(review: ReviewAttempt, config: CrewConfig) -> dict:
             and latest.get("issue_number") == review.issue_number
             and (notes := latest.get("notes") or "")):
         state["outstanding_findings"] = [notes]
+        state["finding_id"] = latest.get("finding_id")
     return state
 
 
@@ -1989,7 +2025,6 @@ async def _run_task(
     failure_history: list[tuple[tuple[str, str], FailureSignature, str]] = []
     builder_attempts = 0
     loop_diagnosed = False
-    last_findings: str | None = None
     # Run-level pytest failure accumulators: a targeted pass does
     # not clear them (only a full-suite pass does), so a builder
     # that never re-runs the full suite cannot hide a failure from
@@ -2125,10 +2160,12 @@ async def _run_task(
                 return
         raise TaskStalled("task_loop_detected", detail, outputs)
 
-    async def replan_after_repair(error: RuntimeError, findings: str, excerpt: str) -> None:
+    async def replan_after_repair(error: RuntimeError, excerpt: str) -> None:
         await _preserve_builder_work(review, checkpoint=True)
+        signature = (error.signature if isinstance(error, PRGateFailure) else
+                     FailureSignature("pr", str(review.target.number), UNCLASSIFIED))
         await replan(f"builder_failed: {error}", f"PR repair failed: {error}",
-                     classify_pr_failure(findings, review.branch), excerpt,
+                     signature, f"{error}\n\nOriginal repair findings:\n{excerpt}",
                      label="repair failure")
 
     async def replan(reason: str, evidence: str, signature: FailureSignature | None = None,
@@ -2252,7 +2289,7 @@ async def _run_task(
                     await replan(
                         f"plan_unverified: could not verify PR #{pr_number}: {exc}",
                         f"Verification request named a PR that could not be verified: {exc}",
-                        FailureSignature("plan", "Files", "plan_incomplete"),
+                        FailureSignature("plan", f"PR #{pr_number}", "plan_incomplete"),
                         plan_text,
                         label="verification request rejected",
                     )
@@ -2262,7 +2299,7 @@ async def _run_task(
                         "plan_unverified: verification request named a PR from another branch",
                         f"PR #{pr_number} is on {review.target.branch}, "
                         f"not the task branch {review.branch}.",
-                        FailureSignature("plan", "Files", "plan_incomplete"),
+                        FailureSignature("plan", f"PR #{pr_number}", "plan_incomplete"),
                         plan_text,
                         label="verification request rejected",
                     )
@@ -2274,7 +2311,8 @@ async def _run_task(
                 # findings attached instead of to the reviewer to
                 # rediscover them; no findings means the reviewer,
                 # as before.
-                decision = pick_next_agent(_recorded_task_state(review, config))
+                state = _recorded_task_state(review, config)
+                decision = pick_next_agent(state)
                 if decision["agent"] == "planner":
                     findings = decision["findings"]
                     review.verify_only = False
@@ -2282,8 +2320,7 @@ async def _run_task(
                     await replan(
                         "recorded_findings: " + "; ".join(findings)[:500],
                         "Reviewer findings recorded against the verified PR:\n" + "\n".join(findings),
-                        FailureSignature("reviewer", _finding_target("\n".join(findings)),
-                                         "review_verify_insufficient"),
+                        _review_failure(pr_number, state.get("finding_id"), "review_verify_insufficient"),
                         "\n".join(findings),
                         label="verification findings",
                     )
@@ -2304,7 +2341,7 @@ async def _run_task(
                 await replan(
                     f"plan_unverified: {problem}",
                     f"Plan gate rejected the plan: {problem}",
-                    FailureSignature("plan", problem.target, problem.code),
+                    problem.signature,
                     str(response),
                     label="plan gate rejection",
                 )
@@ -2385,8 +2422,10 @@ async def _run_task(
                     raise cap_stall(exc) from exc
                 except RuntimeError as exc:
                     await _preserve_builder_work(review, checkpoint=True)
+                    signature = (exc.signature if isinstance(exc, PRGateFailure) else
+                                 FailureSignature("pr", str(review.target.number), UNCLASSIFIED))
                     await replan(f"builder_failed: {exc}", f"PR check failed: {exc}",
-                                 classify_pr_failure(str(exc), review.branch), str(response),
+                                 signature, str(response),
                                  label="PR check failure")
                     continue
                 if findings:
@@ -2400,7 +2439,7 @@ async def _run_task(
                             raise cap_stall(exc) from exc
                         except RuntimeError as exc:
                             evidence = "\n".join(findings)
-                            await replan_after_repair(exc, evidence, evidence)
+                            await replan_after_repair(exc, evidence)
                             continue
                         log.info("builder repair response:\n%s", str(previous) or "(no text)")
                         # Keep the final builder response at its pipeline
@@ -2450,6 +2489,8 @@ async def _run_task(
                 node = "merger"
                 continue
             if verdict == "changes_requested":
+                pr_number = review.target.number
+                finding_id = sign_off.get("finding_id")
                 # Plan fault: the findings fault the plan, not the
                 # build (wrong files, wrong approach). The router
                 # reads the sign-off's structured fault_target
@@ -2467,7 +2508,7 @@ async def _run_task(
                     await replan(
                         "reviewer_plan_fault: " + (notes or text)[:500],
                         "Reviewer found the plan itself at fault:\n" + (notes or text),
-                        FailureSignature("reviewer", _finding_target(notes or text), "review_plan_fault"),
+                        _review_failure(pr_number, finding_id, "review_plan_fault"),
                         notes or text,
                         label="reviewer plan fault",
                     )
@@ -2482,8 +2523,7 @@ async def _run_task(
                     await replan(
                         "reviewer_verify_insufficient: " + (notes or text)[:500],
                         "Reviewer found the verified PR insufficient:\n" + (notes or text),
-                        FailureSignature("reviewer", _finding_target(notes or text),
-                                         "review_verify_insufficient"),
+                        _review_failure(pr_number, finding_id, "review_verify_insufficient"),
                         notes or text,
                         label="verification findings",
                     )
@@ -2493,13 +2533,11 @@ async def _run_task(
                 # the run; settlement stalls/requeues it.
                 if review.no_edit_ship:
                     return outputs
-                target = _finding_target(notes or text)
-                signature = FailureSignature("reviewer", target, "review_findings_unresolved")
+                signature = _review_failure(pr_number, finding_id, "review_findings_unresolved")
                 if repair_rounds < _REPAIR_ROUNDS_MAX:
-                    # Record the failure so the same finding raised
-                    # again on re-review is detected as a loop.
-                    failure_history.append((("reviewer", "builder"), signature, notes or text))
-                    last_findings = target
+                    # A legacy rejection still routes to repair, but cannot match.
+                    if signature.code != UNCLASSIFIED:
+                        failure_history.append((("reviewer", "builder"), signature, notes or text))
                     repair_rounds += 1
                     route("reviewer", "builder", "changes_requested: repair")
                     try:
@@ -2510,7 +2548,7 @@ async def _run_task(
                     except TaskLimitExceeded as exc:
                         raise cap_stall(exc) from exc
                     except RuntimeError as exc:
-                        await replan_after_repair(exc, str(exc), notes or text)
+                        await replan_after_repair(exc, notes or text)
                         continue
                     review.delivery_status = ""
                     log.info("builder repair response:\n%s", str(previous) or "(no text)")
@@ -2520,15 +2558,16 @@ async def _run_task(
                 # again on re-review is a loop — the repair did not
                 # resolve it — so the run stalls as a loop (with a
                 # debugger rescue) instead of ending on "review". A
-                # different finding ends the run as before.
-                if last_findings is not None and target == last_findings:
-                    first = find_loop(("reviewer", "builder"), signature)
-                    if first is not None:
-                        await loop_stall(
-                            signature,
-                            "Reviewer raised the same finding again on re-review:\n" + (notes or text),
-                            first, notes or text)
-                        continue
+                # different finding ends the run as before. The
+                # signature is the identity now: find_loop matches
+                # it against the failure recorded before repair.
+                first = find_loop(("reviewer", "builder"), signature)
+                if first is not None:
+                    await loop_stall(
+                        signature,
+                        "Reviewer raised the same finding again on re-review:\n" + (notes or text),
+                        first, notes or text)
+                    continue
                 return outputs
             # Any other verdict cannot settle the run; end it and let
             # settlement report no_review.

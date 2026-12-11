@@ -16,7 +16,6 @@ from crew.codes import (
     FailureSignature,
     bound_excerpt,
     classify,
-    classify_pr_failure,
     redact_secrets,
     validate,
 )
@@ -79,7 +78,10 @@ def test_signature_matching_is_structured():
     assert base.matches(FailureSignature("builder", "tests/test_x.py::test_y", "tests_failed"))
     assert not base.matches(FailureSignature("builder", "tests/test_x.py::test_z", "tests_failed"))
     assert not base.matches(FailureSignature("builder", "tests/test_x.py::test_y", "tool_denied"))
-    assert not base.matches(FailureSignature("pr", "tests/test_x.py::test_y", "tests_failed"))
+    wrong_gate = FailureSignature("pr", base.target, base.code)
+    assert wrong_gate.code == UNCLASSIFIED
+    assert not base.matches(wrong_gate)
+    assert not wrong_gate.matches(wrong_gate)
     assert {"gate", "target", "code"} <= set(vars(base))
 
 
@@ -94,15 +96,12 @@ def test_seed_code_sets_are_present():
         assert validate(name) is not None, name
 
 
-def test_classify_pr_failure():
-    """PR verification failures map to codes from the gate's own
-    strings: a merge conflict, a CI failure, anything else."""
-    assert classify_pr_failure("Merge conflict with main", "crew/task-1").code == "pr_conflicts"
-    assert classify_pr_failure("CI failed on the PR", "crew/task-1").code == "pr_ci_failed"
-    assert classify_pr_failure("Could not verify the builder PR: boom", "crew/task-1").code == "pr_verify_failed"
-    assert classify_pr_failure("no open task PR", "crew/task-1").code == "pr_verify_failed"
-    sig = classify_pr_failure("Merge conflict with main", "crew/task-1")
-    assert sig.gate == "pr" and sig.target == "crew/task-1"
+@pytest.mark.parametrize("code", ["plan_unregistered", "PLAN_INCOMPLETE", None, []])
+def test_invalid_signature_code_is_unclassified(code):
+    first = FailureSignature("plan", "Files", code)
+    second = FailureSignature("plan", "Files", code)
+    assert (first.gate, first.target, first.code) == ("plan", "Files", UNCLASSIFIED)
+    assert not first.matches(second)
 
 
 def test_bound_excerpt_truncates_at_4kb():

@@ -7,12 +7,73 @@ from pytest_bdd import given, parsers, scenarios, then, when
 
 from conftest import null_audit, prescribing_audit
 from crew import orchestration as flow, tools
+from crew.codes import FailureSignature
 from crew.config import CrewConfig
 from crew.ledger import Ledger
 from test_routing import _denied_response, _plan
 from test_sequential import FakeAgent, _pair_response, _text_response, _tool_response
 
-scenarios("features/router_transitions.feature")
+scenarios("features/router_transitions.feature", "features/failure_signatures.feature")
+
+
+@given("the plan gate twice emits the same unregistered code and target")
+def unknown_code(script, monkeypatch):
+    unclassified(script, monkeypatch, code="plan_unregistered")
+
+
+@given("two rejections record the same finding ID with different notes")
+def rephrased(script):
+    script.verdicts = [("changes_requested", notes, "build") for notes in
+                       ("Add the missing assertion", "The assertion still needs to be added")]
+    script.finding_ids = ["missing-assertion"] * 2
+
+
+@given(parsers.parse("two rejections share an opening line with {identity}"))
+def shared_opening(script, identity):
+    script.verdicts = [("changes_requested", f"Blocking finding\n{detail}", "build")
+                       for detail in ("Missing assertion", "Wrong return value")]
+    script.finding_ids = ["missing-assertion", "wrong-result"] if identity == "different IDs" else []
+
+
+@then("the loop evidence includes both versions of the notes")
+def both_notes(script):
+    assert "First occurrence:\nAdd the missing assertion" in str(script.error)
+    assert "The assertion still needs to be added" in str(script.error)
+    assert all(part in script.reviewer_inputs[1] for part in
+               ("missing-assertion", "Add the missing assertion"))
+
+
+@then("the latest rejection remains available for normal settlement")
+def normal_settlement(script, review):
+    assert script.error is None
+    assert review.target == REPAIRED
+    assert review.transitions == [*SUCCESS[:2], ("reviewer", "builder", "changes_requested: repair")]
+    assert str(review.outputs[-1]) == f"changes_requested at {REPAIRED.head}"
+
+
+def _pr_with_failed_check(url):
+    return {"mergeable": "MERGEABLE", "statusCheckRollup": [
+        {"name": "test", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": url},
+    ]}
+
+
+@given('the check named "test" fails on two runs with different URLs')
+def ci_reruns(script):
+    script.prs = [_pr_with_failed_check(url) for url in
+                  ("https://ci.example/run/1", "https://ci.example/run/2")]
+
+
+@when("the PR gate reports the blockers")
+def report_blockers(script):
+    script.blockers = [tools._pr_check_state(pr)[0] for pr in script.prs]
+
+
+@then('both signatures match on PR check "test" with code "pr_ci_failed"')
+def ci_identity(script):
+    assert all(len(run) == 1 for run in script.blockers)
+    first, second = (run[0].signature for run in script.blockers)
+    assert first == FailureSignature("pr", "test", "pr_ci_failed")
+    assert first.matches(second)
 
 BRANCH = "crew/task-331"
 HEAD = tools.TaskPR(BRANCH, 42, "a" * 40)
@@ -36,6 +97,10 @@ class Script:
     verdicts: list = field(default_factory=lambda: [("approved", "", None)])
     audit: object = null_audit
     error: flow.TaskStalled | None = None
+    finding_ids: list = field(default_factory=list)
+    prs: list = field(default_factory=list)
+    blockers: list = field(default_factory=list)
+    reviewer_inputs: list = field(default_factory=list)
     planner_inputs: list = field(default_factory=list)
     builder_inputs: list = field(default_factory=list)
 
@@ -86,14 +151,14 @@ def build_outcomes(script, outcomes):
 
 
 @given("the plan gate returns two unclassified failures and then accepts the plan")
-def unclassified(script, monkeypatch):
+def unclassified(script, monkeypatch, code="unclassified"):
     script.plans.extend([_pair_response("second plan"), _pair_response("third plan")])
     check = flow._plan_read_problem
     problems = iter(["Unknown problem A", "Unknown problem B"])
 
     def plan_gate(response, **kwargs):
         if issue := next(problems, None):
-            return flow.PlanProblem(issue, code="unclassified", target="Files")
+            return flow.PlanProblem(issue, code=code, target="Files")
         return check(response, **kwargs)
 
     monkeypatch.setattr(flow, "_plan_read_problem", plan_gate)
@@ -125,6 +190,7 @@ def changes(script):
 @given("the reviewer repeats the finding on the repaired head")
 def repeated_review(script):
     script.verdicts = [("changes_requested", FINDING, "build")] * 2
+    script.finding_ids = ["missing-assertion"] * 2
 
 
 @given("the reviewer finds fault with the plan rather than the build")
@@ -188,7 +254,7 @@ def process(script, monkeypatch, tmp_path):
         if outcome == "no PR":
             raise flow.BuilderPRNotReady("no open task PR")
         if outcome == "no commit":
-            raise flow.BuilderPRNotReady("No task commit")
+            raise flow.BuilderPRNotReady("No task commit", "pr_no_changes")
         if outcome == "verification":
             raise RuntimeError("pushed head does not match")
         assert outcome in ("delivered", "repaired")
@@ -200,8 +266,11 @@ def process(script, monkeypatch, tmp_path):
         verdict, notes, fault_target = next(verdicts)
         target = review.target
         assert f"at head {target.head}" in text(messages)
+        index = len(script.reviewer_inputs)
+        script.reviewer_inputs.append(text(messages))
+        fields = {"finding_id": script.finding_ids[index]} if index < len(script.finding_ids) else {}
         ledger.record("review_sign_off", pr_number=target.number, head_sha=target.head,
-                      verdict=verdict, notes=notes, fault_target=fault_target)
+                      verdict=verdict, notes=notes, fault_target=fault_target, **fields)
         response = _text_response(f"{verdict} at {target.head}")
         response.messages[-1].author_name = "reviewer"
         return response

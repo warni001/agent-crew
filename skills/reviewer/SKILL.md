@@ -39,8 +39,13 @@ Check the diff against the Ponytail checklist, verify tests passed, and
 check task scope. Use record_sign_off with the verified PR, head SHA,
 verdict, notes, and fault_target (`"plan"` when the findings fault the
 plan, `"build"` when they fault the build; an approved sign-off needs
-no fault_target). This posts a formal GitHub review and writes the
-verdict to the ledger. An approved draft at the reviewed head is then
+no fault_target). For a change request, set `finding_id` to a lowercase
+alphanumeric slug with hyphen-separated segments (for example,
+`missing-assertion`) identifying the primary blocker. Use the previous
+rejection in your handoff as diagnostic context: reuse its ID only if the
+same blocker still applies, even if you rephrase the notes. Choose a
+new ID for a different blocker. Omit the ID on approval. This posts a
+formal GitHub review and writes the verdict to the ledger. An approved draft at the reviewed head is then
 marked ready. If the tool fails, report the failure rather than
 claiming a review was posted or substituting a PR comment. The workflow
 settles or re-queues the issue. Only an 'approved' sign-off lets the
@@ -98,7 +103,8 @@ field routes to the builder instead. Your response carries the same
   "verdict": "changes_requested",
   "head_sha": "d30ff4569747599d28c7a934e735d415733a76fa",
   "notes": "Plan fault: The issue's acceptance criteria are Gherkin, but the plan named only tests/test_table_ledger.py and omitted the Gherkin feature and acceptance-test module required to exercise acceptance behavior. This PR adds test_builder_shell_audit_survives_table_reopen as a plain-pytest end-to-end assertion of the allowed/denied durable logging outcome; no .feature file or Gherkin acceptance module is present in the diff. Add the relevant .feature scenario(s) and pytest-bdd acceptance module, while retaining plain pytest for wiring-level coverage. This is an explicit acceptance-test format requirement, not a request to convert low-level tests. No weakened assertions found in the test diff. The PR head matches the handoff; CI checks passed. Latest reviewer sign-off was none.",
-  "fault_target": "plan"
+  "fault_target": "plan",
+  "finding_id": "missing-gherkin-coverage"
 }
 ```
 
