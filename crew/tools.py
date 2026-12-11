@@ -190,6 +190,10 @@ _SHELL_POLICY_ALLOWLIST = (
 # PyPI index is the only source).
 _SHELL_POLICY_DENYLIST = (
     r"\bgit\s+apply\b",
+    # Dec 11 (#448): a shell `git push` would publish around the
+    # tested-tree gate in commit_and_push, which is the publication
+    # path. Pushing goes through commit_and_push only.
+    r"\bgit\s+push\b",
     r"--(extra-)?index-url\b",
     r"\.ssh/|id_ed25519|id_rsa|\.pem\b|\.env\b",
     # Dec 6 (#327): find must not execute or delete — the -exec /
@@ -899,8 +903,14 @@ def _require_pr_footer(body: str) -> None:
 def open_pr(
     repo: str, title: str, body: str, head: str, base: str = "main", draft: bool = True,
 ) -> str:
-    """Open a draft pull request by default. Returns the PR URL. Call only after tests pass."""
+    """Open a draft pull request by default. Returns the PR URL. Call only after tests pass.
+
+    Publication gate: refuses when the current tree has no recorded
+    full-suite pass (see _require_tested_tree) — the footer check alone
+    is not proof the suite passed.
+    """
     _check_repo(repo)
+    _require_tested_tree()
     _require_pr_footer(body)
     cmd = ["gh", "pr", "create", "--repo", repo, "--head", head,
            "--base", base, "--title", title, "--body", body]
@@ -1508,8 +1518,10 @@ def commit_and_push(message: str) -> str:
     shell calls never had: the message must not be empty, and the
     checkout must be on a task branch (`crew/task-*`). The builder
     never implements on main and never creates a branch, so main and
-    any non-task branch are refused. After the push, the local head
-    SHA is compared against the remote head for the branch — the push
+    any non-task branch are refused. Publication gate: refuses when the
+    current tree has no recorded full-suite pass (see
+    _require_tested_tree). After the push, the local head SHA is
+    compared against the remote head for the branch — the push
     is only reported as done when they match.
     """
     if not message or not message.strip():
@@ -1523,6 +1535,10 @@ def commit_and_push(message: str) -> str:
         )
     if not _run(["git", "status", "--short"]):
         raise ValueError(f"nothing to commit on {branch}")
+    # Publication gate: the exact tree being pushed must have passed
+    # the full suite. Checked before staging, so a refusal leaves the
+    # worktree untouched.
+    _require_tested_tree()
     _run(["git", "add", "-A"])
     _run(["git", "commit", "-m", message])
     _run(["git", "push", "origin", branch])
@@ -1611,6 +1627,74 @@ def git_restore(path: str) -> str:
 # Share the set by reference, and bind it only during the builder attempt.
 _pytest_failures: ContextVar[set[str] | None] = ContextVar("pytest_failures", default=None)
 
+# A pytest run that failed without a parseable node ID — collection
+# error, config error, no tests collected — still failed. The failure
+# accumulator only holds node IDs, so an unparsed failure would leave
+# it empty and the run would look clean. This sentinel stands in for
+# the unknown node: it is a real failure entry, cleared only by a
+# later full-suite pass, exactly like a named node.
+_UNPARSED_PYTEST_FAILURE = "pytest_failed_unparsed"
+
+# Full-suite proof: fingerprint of the exact candidate tree that last
+# passed the full offline suite, recorded by run_pytest. commit_and_push
+# and open_pr refuse when it is missing or stale. The worker process
+# lives for one builder attempt, so the proof is attempt-scoped: a new
+# attempt must re-run the full suite even on an unchanged tree, matching
+# the rule that a targeted pass never clears earlier failures.
+_FULL_SUITE_PROOF: str | None = None
+
+
+def _candidate_tree_fingerprint() -> str:
+    """Fingerprint the exact candidate tree for a full-suite proof.
+
+    The content tree (tracked files, via `git stash create` so the
+    fingerprint survives committing the same content), the merge base
+    with origin/main (a rebase moves it, so a rebased tree needs a
+    fresh run), and the content hashes of untracked files (status
+    alone would miss an edit to an already-untracked file). Hashed
+    together; any edit, rebase, or new untracked content changes it.
+    """
+    stash = _run(["git", "stash", "create"])
+    if stash:
+        tree = _run(["git", "rev-parse", f"{stash}^{{tree}}"])
+    else:
+        tree = _run(["git", "rev-parse", "HEAD^{tree}"])
+    base = ""
+    for ref in ("origin/main", "main"):
+        try:
+            base = _run(["git", "merge-base", "HEAD", ref])
+            break
+        except _CommandFailed:
+            continue
+    untracked = _run(["git", "ls-files", "--others", "--exclude-standard", "-z"])
+    untracked_hash = hashlib.sha256()
+    for path in sorted(p for p in untracked.split("\0") if p):
+        digest = _run(["git", "hash-object", path])
+        untracked_hash.update(f"{path}\0{digest}\n".encode("utf-8"))
+    digest = hashlib.sha256()
+    digest.update(f"{tree}\n{base}\n{untracked_hash.hexdigest()}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _require_tested_tree() -> None:
+    """Refuse publication when the current tree has no full-suite proof.
+
+    The gate for commit_and_push and open_pr: the tree must match the
+    fingerprint recorded by the last passing full-suite run. Any edit,
+    rebase, or failed run since then invalidates it, and the builder
+    must re-run the full suite with run_pytest (no arguments).
+    """
+    if _FULL_SUITE_PROOF is None:
+        raise ValueError(
+            "no recorded full-suite pass for this tree — run the full suite "
+            "with run_pytest (no arguments) before pushing or opening a PR"
+        )
+    if _candidate_tree_fingerprint() != _FULL_SUITE_PROOF:
+        raise ValueError(
+            "tree changed since the last full-suite pass — run the full suite "
+            "with run_pytest (no arguments) again before pushing or opening a PR"
+        )
+
 # shortcut: tracks the default pytest short summary, not custom reporters or
 # suppressed summaries; use structured pytest reports if those are needed.
 _PYTEST_NODE = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[[^\n]*?\])?)(?: - .*)?$", re.MULTILINE)
@@ -1618,6 +1702,7 @@ _PYTEST_NODE = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[[^\n]*?\])?)(?: - .*
 
 def _run_offline_pytest(cmd: list[str], *, full_suite: bool) -> str:
     """Contain accidental gh calls from pytest and its descendants."""
+    global _FULL_SUITE_PROOF
     # shortcut: this catches accidental gh use, not arbitrary network
     # access; use OS isolation before running untrusted tests.
     with tempfile.TemporaryDirectory(prefix="crew-pytest-") as directory:
@@ -1641,6 +1726,10 @@ def _run_offline_pytest(cmd: list[str], *, full_suite: bool) -> str:
         try:
             result = _run(cmd, timeout=300, env=env)
         except _CommandFailed as exc:
+            # Any pytest failure invalidates the full-suite proof: the
+            # tree no longer passes, and a later targeted pass must not
+            # resurrect it — only a full-suite pass records a new one.
+            _FULL_SUITE_PROOF = None
             failures = _pytest_failures.get()
             if failures is not None:
                 output = re.sub(r"\x1b\[[0-9;]*m", "", exc.stdout)
@@ -1649,6 +1738,12 @@ def _run_offline_pytest(cmd: list[str], *, full_suite: bool) -> str:
                 if full_suite and nodes:
                     failures.clear()
                 failures.update(nodes)
+                if not nodes:
+                    # The run failed but no node ID parsed (collection
+                    # error, config error, no tests collected): without
+                    # a marker the accumulator stays empty and the run
+                    # looks clean. Record the failure explicitly.
+                    failures.add(_UNPARSED_PYTEST_FAILURE)
             if attempted.exists():
                 raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests") from exc
             raise
@@ -1656,6 +1751,20 @@ def _run_offline_pytest(cmd: list[str], *, full_suite: bool) -> str:
             raise RuntimeError("pytest attempted to launch gh; mock GitHub calls in offline tests")
         if full_suite and (failures := _pytest_failures.get()) is not None:
             failures.clear()
+        if full_suite:
+            # The exact tree that just passed, for the publication gate.
+            # Fingerprinting is best-effort evidence collection: it must
+            # never turn a passing run into an error (a mocked _run in
+            # tests, a checkout without git). On any failure, warn and
+            # leave the proof unset; publication then refuses with "no
+            # recorded pass" instead of recording false proof.
+            try:
+                _FULL_SUITE_PROOF = _candidate_tree_fingerprint()
+            except Exception as exc:  # noqa: BLE001 - fingerprinting must not fail a passing run
+                logging.getLogger("crew.tools").warning(
+                    "could not fingerprint the tree after a full-suite pass (%s); no proof recorded",
+                    exc,
+                )
         return result
 
 
