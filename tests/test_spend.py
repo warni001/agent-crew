@@ -439,8 +439,9 @@ def task_runner(tmp_path, monkeypatch):
     ledger = main.Ledger(tmp_path / "ledger.jsonl")
     monkeypatch.setattr(main, "ensure_task_branch", lambda branch, ledger_path: branch)
     # Settlement is a no-op for these one-shot runs; record the calls
-    # so the tests can tell a done settle from a stall settle.
-    monkeypatch.setattr(main, "_settle_task_issue", Mock(return_value=False))
+    # so the tests can tell a done settle from a stall settle. None
+    # is the no-op value: there is no issue to settle (#445).
+    monkeypatch.setattr(main, "_settle_task_issue", Mock(return_value=None))
     return main, ledger
 
 

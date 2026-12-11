@@ -762,16 +762,23 @@ def builder_tool_calls(outputs: list[Any]) -> int | None:
     response always has `.messages` (possibly empty), so in
     production this returns a real count — zero for the empty turn
     that stalled #75 four times.
+
+    The count sums every builder response in the run: the first
+    attempt can be a zero-action turn while a later audited retry
+    does the work, and only the total tells the two apart.
     """
     summaries = agent_summaries(outputs)
+    total = 0
+    found = False
     for i, (name, _) in enumerate(summaries):
         if name != "builder":
             continue
         response = outputs[i]
         if getattr(response, "messages", None) is None:
             return None
-        return count_tool_calls(response)
-    return None
+        found = True
+        total += count_tool_calls(response)
+    return total if found else None
 
 
 def _input_messages(response: Any) -> list[Any]:

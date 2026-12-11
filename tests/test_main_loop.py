@@ -1036,8 +1036,11 @@ def test_done_or_failed_run_closes_only_source_issue(
 
 
 def test_stall_tolerates_close_and_label_failure(main_mod, config_mod, ledger_mod, tmp_path, monkeypatch, caplog):
-    """A close or label failure must not fail settlement: the run
-    still settles stalled and exits 1."""
+    """A close or label failure leaves the delivery pending: the
+    stall is still recorded and reported, but the run exits
+    SETTLEMENT_PENDING so the next batch retries the settlement
+    instead of completing a delivery whose issue never showed it
+    (#445)."""
     path = str(tmp_path / "ledger.jsonl")
     config = make_config(config_mod, CREW_LEDGER_PATH=path)
     ledger = make_ledger(ledger_mod, tmp_path)
@@ -1046,7 +1049,8 @@ def test_stall_tolerates_close_and_label_failure(main_mod, config_mod, ledger_mo
     stalled, close, tag = _stall_mocks(main_mod, monkeypatch)
     close.side_effect = RuntimeError("gh down")
     tag.side_effect = RuntimeError("gh down")
-    assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=42) == 1
+    assert main_mod.run_one_task(config, ledger, "do the thing", issue_number=42) == 2
+    assert main_mod.SETTLEMENT_PENDING == 2
     stalled.assert_called_once()
     close.assert_called_once()
     tag.assert_called_once_with(config.repo, 42)
