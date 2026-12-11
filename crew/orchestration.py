@@ -1665,12 +1665,21 @@ def _builder_final_text(previous: Any) -> Any | None:
 def _curated_reviewer_input(previous: Any, plan_text: str | None,
                             target: Any, decisions: dict[str, str] | None,
                             issue_number: int | None,
-                            prior_rejection: dict | None = None) -> list[Any]:
+                            prior_rejection: dict | None = None,
+                            criteria: str | None = None) -> list[Any]:
     """The reviewer's working context (issue #420): the plan, the
     verified PR, the builder's final text, and the failing-test
     decisions — never the builder's raw tool call/result pairs.
     The transcript stays in the run record and the container log,
     where it belongs; it stops being the reviewer's working context.
+    The task's acceptance criteria (issue #483) rides along as its
+    own message, right after the delegation: the issue's task text
+    when there is an issue, the task text itself when the
+    verification is issue-less — so the reviewer judges the PR
+    against stated criteria, never against a bare issue number
+    or nothing. The criteria comes from the task, not the plan,
+    so entry routing can send the reviewer first with no plan
+    and the criteria is still there.
     """
     messages: list[Any] = []
     if plan_text:
@@ -1696,6 +1705,9 @@ def _curated_reviewer_input(previous: Any, plan_text: str | None,
         ),
         extra=issue_line,
     ))
+    if criteria:
+        messages.insert(1, _user_message(
+            "Task — acceptance criteria this PR must satisfy:\n" + criteria))
     if (final_text := _builder_final_text(previous)) is not None:
         messages.append(final_text)
     if decisions:
@@ -1757,7 +1769,8 @@ def _review_rebase(config, review, outputs, proof):
 
 async def _run_reviewer(agent, previous, session, review, config, outputs,
                         plan_text: str | None = None,
-                        decisions: dict[str, str] | None = None):
+                        decisions: dict[str, str] | None = None,
+                        criteria: str | None = None):
     target = review.target
     try:
         rows = review_ledger(config.ledger_path).sign_offs(target.number)
@@ -1769,7 +1782,8 @@ async def _run_reviewer(agent, previous, session, review, config, outputs,
                    and row.get("issue_number") == review.issue_number), None)
     prior_rejection = latest if latest and latest.get("verdict") == "changes_requested" else None
     messages = _curated_reviewer_input(
-        previous, plan_text, target, decisions, review.issue_number, prior_rejection)
+        previous, plan_text, target, decisions, review.issue_number, prior_rejection,
+        criteria=criteria)
     with tools.review_task_issue(review.issue_number, target):
         response = await agent.run(messages=messages, session=session)
     _count_response_tool_calls(response)
@@ -2104,10 +2118,10 @@ async def _run_task(
     prepended first: objective, output format, boundaries,
     composed in code from structured fields. The reviewer gets a
     curated handoff instead — plan, verified PR, builder's final
-    text, failing-test decisions, no raw tool transcript. That is
-    the same last-agent-only passing the old SequentialBuilder
-    did, which is what keeps a foreign tool transcript out of the
-    next agent's chain.
+    text, failing-test decisions, and the task's acceptance
+    criteria, no raw tool transcript. That is the same last-agent-only
+    passing the old SequentialBuilder did, which is what keeps a
+    foreign tool transcript out of the next agent's chain.
     Planner and Builder also get the same labeled lesson snapshot
     as a separate user message, not as part of the handoff.
 
@@ -2738,7 +2752,7 @@ async def _run_task(
                     agent = roles["reviewer"]
                     response = await _run_reviewer(agent, previous, agent.create_session(), review,
                                                    config, outputs, plan_text=plan_text,
-                                                   decisions=pytest_decisions)
+                                                   decisions=pytest_decisions, criteria=task)
             except TaskLimitExceeded as exc:
                 raise cap_stall(exc) from exc
             outputs.append(response)

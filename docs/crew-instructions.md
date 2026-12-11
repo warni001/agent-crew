@@ -688,8 +688,9 @@ and a new review. The reviewer does not update the task issue directly.
   prepended first (objective, output format, boundaries, composed
   in code from structured fields); the reviewer gets a curated
   handoff instead of the raw transcript — the plan, the verified
-  PR number and head, the builder's final text, and the
-  failing-test decisions, with zero raw tool call/result pairs.
+  PR number and head, the builder's final text, the
+  failing-test decisions, and the task's acceptance criteria,
+  with zero raw tool call/result pairs.
   That is the same last-agent message passing
   `chain_only_agent_responses=True` used to give, now in plain code
   — because the builder needs a gate between its turn and the
