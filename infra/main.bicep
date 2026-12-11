@@ -35,9 +35,11 @@
 //     CREW_LEDGER_TABLE_URL. Cost is fractions of a cent at this
 //     scale (kilobytes, a handful of writes per task).
 //   Managed identities: the container app's SystemAssigned identity is
-//     the crew's runtime identity (Key Vault Secrets User on the vault,
-//     Cognitive Services User on both Foundry accounts so models are
-//     called with Entra ID, Contributor on the crew resource group).
+//     the receiver's identity — it reads only its two vault secrets
+//     (the crew GitHub token and the webhook secret), writes the
+//     ledger Table, and starts the work Job. It holds no model access
+//     and no reviewer credential; those stay with the work Job's
+//     identity, which is the crew's full runtime identity.
 //
 // Crew limits stop agent work in code; there is no kill switch or
 // automatic resource-group deletion.
@@ -551,11 +553,6 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
           identity: 'system'
         }
         {
-          name: 'reviewergithubtoken'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/ReviewerGitHubToken'
-          identity: 'system'
-        }
-        {
           // The GitHub webhook HMAC secret. deploy.sh ensures it
           // in the vault before this deployment runs (creating it
           // with openssl when absent); on a true first bootstrap
@@ -620,16 +617,6 @@ resource crewApp 'Microsoft.App/containerApps@2024-03-01' = {
             {
               name: 'GH_TOKEN'
               secretRef: 'githubtoken'
-            }
-            {
-              // The reviewer posts formal GitHub reviews as
-              // muse-code-agent. The crew token belongs to the PR
-              // author, and GitHub blocks self-approval, so the
-              // reviewer needs its own credential. Same vault
-              // pattern as GITHUB_TOKEN; the app identity already
-              // has Key Vault Secrets User on the whole vault.
-              name: 'REVIEWER_GITHUB_TOKEN'
-              secretRef: 'reviewergithubtoken'
             }
             {
               // The webhook HMAC secret, from the vault. The
@@ -1014,13 +1001,37 @@ resource smokeJob 'Microsoft.App/jobs@2024-03-01' = {
   }
 }
 
-// The container app's SystemAssigned identity is the crew's runtime
-// identity. Least privilege: read secrets from the vault, call models
-// with Entra ID on both Foundry accounts, manage resources inside the
-// crew resource group only.
-resource crewVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(vault.id, crewApp.id, keyVaultSecretsUserRoleId)
-  scope: vault
+// The container app is the receiver, and its SystemAssigned identity
+// is the receiver's identity — not the crew's runtime identity.
+// Least privilege, checked against what the receiver path actually
+// does (crew/receiver.py, webhook.py, dispatch.py, jobs.py): admit
+// a delivery to the ledger Table, verify the HMAC with the webhook
+// secret, check the issue is open with the crew GitHub token, and
+// start the work Job. It never calls a model and never posts a
+// review, so it holds no Cognitive Services access and no reviewer
+// credential. Its secret reads are scoped to the two secrets it
+// references — the reviewer token stays readable only by the work
+// Job's identity. Its Job-start grant is Contributor scoped to the
+// work Job alone, the same shape as the liveness Job's start grant;
+// the resource-group-wide Contributor it used to hold is gone.
+// The two secrets, as existing resources so the assignments below
+// can scope to them instead of the whole vault. deploy.sh ensures
+// the webhook secret before the deployment runs; the crew token
+// already lives in the vault (stored by deploy.sh's post-deployment
+// step on the run that created it).
+resource webhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
+  parent: vault
+  name: 'github-webhook-secret'
+}
+
+resource githubTokenSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = {
+  parent: vault
+  name: 'foundry-agent-crew-gh-pat-repo'
+}
+
+resource crewAppWebhookSecretAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(webhookSecret.id, crewApp.id, keyVaultSecretsUserRoleId)
+  scope: webhookSecret
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
     principalId: crewApp.identity.principalId
@@ -1028,28 +1039,19 @@ resource crewVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
   }
 }
 
-resource crewGptAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(gptAccount.id, crewApp.id, cognitiveServicesUserRoleId)
-  scope: gptAccount
+resource crewAppGithubTokenSecretAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(githubTokenSecret.id, crewApp.id, keyVaultSecretsUserRoleId)
+  scope: githubTokenSecret
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
     principalId: crewApp.identity.principalId
     principalType: 'ServicePrincipal'
   }
 }
 
-resource crewClaudeAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(claudeAccount.id, crewApp.id, cognitiveServicesUserRoleId)
-  scope: claudeAccount
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveServicesUserRoleId)
-    principalId: crewApp.identity.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource crewRgAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(resourceGroup().id, crewApp.id, contributorRoleId)
+resource crewAppJobStartAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(crewJob.id, crewApp.id, contributorRoleId)
+  scope: crewJob
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
     principalId: crewApp.identity.principalId
@@ -1073,10 +1075,12 @@ resource crewTableAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
   }
 }
 
-// The work Job's identity: the same grants as the app's (vault,
-// models, Table), plus Contributor on the Job itself so a batch can
-// hand off to the next Job. The app already holds Contributor on the
-// whole resource group, so it needs no new grant to start this Job.
+// The work Job's identity: the crew's full runtime grants (Key Vault
+// Secrets User on the whole vault, models on both Foundry accounts,
+// Table), plus Contributor on the Job itself so a batch can hand off
+// to the next Job. The receiver (app) holds Contributor on this Job
+// too, so it can start it — that grant is scoped to this Job, not
+// the resource group.
 resource crewJobVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(vault.id, crewJob.id, keyVaultSecretsUserRoleId)
   scope: vault
