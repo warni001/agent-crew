@@ -162,6 +162,34 @@ def test_workflow_review_requires_a_fresh_successful_diff_read(monkeypatch, revi
     assert review_env.sign_offs(42) == [entry]
 
 
+@pytest.mark.parametrize("finding_id", ["", "Missing-assertion", "a--b", "-a", "a-", "a_b", "a b", "a\n", 42])
+def test_malformed_finding_id_is_rejected_before_github(monkeypatch, review_env, finding_id):
+    view = Mock()
+    run = Mock()
+    monkeypatch.setattr(tools, "_pr_view", view)
+    monkeypatch.setattr(tools, "_run", run)
+    with pytest.raises(ValueError, match="finding_id"):
+        tools.record_sign_off(42, "changes_requested", HEAD, finding_id=finding_id)
+    view.assert_not_called()
+    run.assert_not_called()
+    assert review_env.sign_offs(42) == []
+
+
+def test_finding_id_is_persisted_on_rejection(monkeypatch, review_env):
+    monkeypatch.setattr(tools, "_pr_view", view := Mock(return_value={"headRefOid": HEAD}))
+    monkeypatch.setattr(tools, "_run", run := Mock())
+    with pytest.raises(ValueError, match="finding_id"):
+        tools.record_sign_off(42, "approved", HEAD, finding_id="missing-assertion-2")
+    view.assert_not_called()
+    run.assert_not_called()
+
+    tools.record_sign_off(42, "changes_requested", HEAD, "Add the assertion", finding_id="missing-assertion-2")
+    [entry] = review_env.sign_offs(42)
+    assert entry["finding_id"] == "missing-assertion-2"
+    assert entry["notes"] == "Add the assertion"
+    assert "body=Add the assertion" in run.call_args.args[0]
+
+
 def test_moved_head_refuses_review(monkeypatch, review_env):
     monkeypatch.setattr(tools, "_pr_view", lambda *a: {"headRefOid": "b" * 40})
     run = Mock()

@@ -46,6 +46,7 @@ from agent_framework_tools.shell import (
     ShellRequest,
 )
 
+from .codes import FailureSignature
 from .config import ALLOWED_REPO
 from .spend import TaskTimeLimitExceeded, remaining_task_seconds
 
@@ -953,8 +954,12 @@ def review_task_issue(issue_number: int | None, target: TaskPR, *, expected_base
         _review_context.reset(token)
 
 
+def _valid_finding_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value) is not None
+
+
 def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = "",
-                    fault_target: str | None = None) -> str:
+                    fault_target: str | None = None, finding_id: str | None = None) -> str:
     """Post a formal GitHub review for the exact head SHA returned by read_pr.
 
     Verdict is 'approved' or 'changes_requested'. Requires the dedicated
@@ -965,6 +970,8 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
     verdict: "plan" when the findings fault the plan, "build" when they
     fault the build. The router reads this field, not the "Plan fault:"
     line in the notes. An approved sign-off needs no fault target.
+    For change requests, finding_id is an optional lowercase slug for
+    the primary blocker, reused only when that blocker still applies.
     """
     if type(pr_number) is not int or pr_number <= 0:
         raise ValueError("expected a positive integer PR number")
@@ -972,6 +979,11 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
         raise ValueError(f"verdict must be 'approved' or 'changes_requested', got {verdict!r}")
     if fault_target is not None and fault_target not in ("plan", "build"):
         raise ValueError(f"fault_target must be 'plan' or 'build', got {fault_target!r}")
+    if finding_id is not None:
+        if not _valid_finding_id(finding_id):
+            raise ValueError("finding_id must be a lowercase alphanumeric slug with hyphen-separated segments")
+        if verdict != "changes_requested":
+            raise ValueError("finding_id is only allowed on changes_requested")
     if not _valid_sha(head_sha):
         raise ValueError("expected a full reviewed head SHA from read_pr")
     token = os.environ.get("REVIEWER_GITHUB_TOKEN", "").strip()
@@ -1007,6 +1019,7 @@ def record_sign_off(pr_number: int, verdict: str, head_sha: str, notes: str = ""
     entry = review_ledger().record(
         "review_sign_off", pr_number=pr_number, verdict=verdict, head_sha=head_sha, notes=notes,
         fault_target=fault_target,
+        **({"finding_id": finding_id} if finding_id is not None else {}),
         **({"issue_number": issue_number} if issue_number is not None else {}),
     )
     result = f"posted GitHub review and recorded {verdict} for PR #{pr_number} at {entry['ts']}"
@@ -1136,11 +1149,20 @@ def _check_status(check: dict) -> dict:
     }
 
 
+class PRBlocker(str):
+    """Printable check diagnostic with a stable failure identity."""
+
+    def __new__(cls, text: str, target: str, code: str):
+        obj = super().__new__(cls, text)
+        obj.signature = FailureSignature("pr", target, code)
+        return obj
+
+
 def _pr_check_state(pr: dict) -> tuple[list[str], list[str]]:
     """Separate actionable failures from checks that are not green yet."""
     blockers, waiting = [], []
     if pr["mergeable"] == "CONFLICTING":
-        blockers.append("Merge conflict with main")
+        blockers.append(PRBlocker("Merge conflict with main", "mergeability", "pr_conflicts"))
     elif pr["mergeable"] != "MERGEABLE":
         waiting.append("GitHub has not confirmed mergeability")
     checks = pr["statusCheckRollup"] or []
@@ -1151,7 +1173,7 @@ def _pr_check_state(pr: dict) -> tuple[list[str], list[str]]:
         outcome = check["conclusion"] or check["state"]
         label = f"{check['name']} {check['url']}".rstrip()
         if outcome in _FAILED_CHECKS:
-            blockers.append(f"CI {outcome}: {label}")
+            blockers.append(PRBlocker(f"CI {outcome}: {label}", check["name"], "pr_ci_failed"))
         elif outcome not in _PASSED_CHECKS or check["status"] not in (None, "COMPLETED"):
             waiting.append(f"CI {check['status'] or outcome or 'pending'}: {label}")
     return blockers, waiting
