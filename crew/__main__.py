@@ -890,7 +890,10 @@ def _run_batch(config, ledger) -> int:
     A heartbeat delivery runs only when its watch released; while it
     waits, the delivery stays pending for the watch or liveness to
     re-queue. A Table failure aborts the batch without completing
-    anything further, so the liveness run recovers it.
+    anything further, so the liveness run recovers it. A credit or
+    deadline stop is checked before claiming and before each
+    delivery, mirroring _run_loop: a stopped batch is never claimed,
+    and a stop reached mid-batch halts the remaining deliveries.
     """
     log = logging.getLogger("crew")
     _init_spend(config, ledger)
@@ -905,6 +908,11 @@ def _run_batch(config, ledger) -> int:
         # Launched for a superseded batch: the recorded name belongs
         # to a newer launch, so never claim this batch.
         log.info("stale launch for a superseded batch; exiting without claiming")
+        return 0
+    if reason := stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
+        # Past the credit/deadline stop: never claim. The batch stays
+        # pending, so the liveness run recovers it if the stop clears.
+        log.info("stopping: %s", reason)
         return 0
     execution = own_execution or recorded_execution or uuid4().hex
     pending = len(list(dispatcher.store.pending()))
@@ -924,6 +932,12 @@ def _run_batch(config, ledger) -> int:
         log.error("could not list task issues: %s", exc)
         return 1
     for delivery, number in batch:
+        if reason := stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
+            # A stop reached mid-batch halts the remaining deliveries.
+            # Claimed-but-unrun deliveries stay claimed for the
+            # liveness run to recover, as with a Table failure.
+            log.info("stopping: %s", reason)
+            return 0
         issue = issues.get(number)
         if issue is None:
             dispatcher.complete(token, execution, delivery)
