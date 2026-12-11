@@ -2895,6 +2895,21 @@ async def _run_task(
                     repair_rounds += 1
                     _charge_builder_attempt()
                     route("merger", "builder", f"ship findings: {'; '.join(detail)}")
+                    if builder_session is None:
+                        # Verification-only (issue #484): the builder
+                        # node never ran, so no sandbox is open and no
+                        # session exists. Open the sandbox the way the
+                        # builder node does — without it every builder
+                        # tool raises SandboxUnavailable and the repair
+                        # turn cannot edit, test, or push. A no-edit
+                        # ship never reaches here: _ship_once stalls
+                        # pr_blocked instead of returning repair
+                        # findings, so no sandbox opens for one.
+                        builder_session = roles["builder"].create_session()
+                        if not sandbox_open:
+                            if opener := getattr(roles, "open_builder", None):
+                                await stack.enter_async_context(opener(config, review.branch))
+                            sandbox_open = True
                     try:
                         previous = await _repair_pr(
                             config, roles["builder"], builder_session, review, outputs, detail,
