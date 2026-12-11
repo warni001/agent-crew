@@ -91,7 +91,7 @@ flowchart TD
     SBX["Job: builder sandbox<br/>ca-agent-crew-sandbox<br/>one worker per task, then exits"]
     TBL["Storage: stagentcrewwi3vr36i<br/>Table CrewLedgerEvents<br/>ledger events + dispatch rows"]
     KV["Key Vault: kv-agentcrew-wi3vr36i<br/>GitHub PAT, reviewer token,<br/>webhook secret, GitHub App PEM"]
-    GHCR["GHCR: ghcr.io/warni001/agent-crew<br/>:sha-abcdef0 and :latest"]
+    GHCR["GHCR: ghcr.io/warni001/agent-crew<br/>:sha-abcdef0 only"]
     FND["Foundry: foundry-gpt-wi3vr36i<br/>gpt-6-2-sol, all roles except reviewer<br/>reviewer: gpt-6-luna, max effort<br/>gpt-5.4-mini deployed, no role uses it<br/>no automatic failover"]
     GHA["GitHub Actions<br/>crew-image.yml"]
 
