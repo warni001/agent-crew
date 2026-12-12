@@ -168,6 +168,38 @@ def _default_no_open_pr_at_entry(monkeypatch, request):
     monkeypatch.setattr(tools, "list_open_prs", mock.Mock(return_value="[]"))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_ledger(monkeypatch, tmp_path):
+    """The suite leaves the working tree clean (issue #499).
+
+    The default ledger path is the relative ``crew-ledger.jsonl``, so
+    a test driving orchestration with a bare ``CrewConfig()`` that
+    reaches a plan-gate rejection records it into the repo root.
+    Setting ``CREW_LEDGER_PATH`` alone cannot redirect that:
+    ``review_ledger`` prefers the config path, and the bare-config
+    default is non-empty. Redirect construction of a ledger at the
+    bare default path to a per-test tmp file instead; an explicitly
+    configured path (every test that asserts on its own ledger, and
+    production) is untouched. The env var is pointed at the same tmp
+    file so no-arg ``review_ledger()`` calls stay out of the tree
+    even if the developer's shell exports a path; a test setting its
+    own env value still wins."""
+    try:
+        ledger_mod = importlib.import_module("crew.ledger")
+    except ModuleNotFoundError:
+        return
+    isolated = tmp_path / "crew-ledger.jsonl"
+    monkeypatch.setenv("CREW_LEDGER_PATH", str(isolated))
+    real_init = ledger_mod.Ledger.__init__
+
+    def init(self, path="crew-ledger.jsonl"):
+        if Path(path) == Path("crew-ledger.jsonl"):
+            path = isolated
+        real_init(self, path)
+
+    monkeypatch.setattr(ledger_mod.Ledger, "__init__", init)
+
+
 @pytest.fixture
 def repo_root() -> Path:
     return REPO_ROOT
