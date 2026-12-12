@@ -556,7 +556,11 @@ failed start leaves the owner in Phase retry for the liveness run
 to pick up. The liveness run also starts a Job for a batch sitting
 in Phase starting with no confirmed execution — the start never
 completed — and a duplicate Job start is harmless, because only
-one execution can claim a token.
+one execution can claim a token. Liveness carries no GitHub
+credential, so it restarts already-admitted work without checking
+whether the trigger issue is still open; the authenticated batch
+rechecks eligibility before any task effect and completes a
+since-closed issue as stale.
 
 ### Heartbeat tasks
 

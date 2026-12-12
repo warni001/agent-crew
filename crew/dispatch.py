@@ -154,7 +154,8 @@ class Dispatcher:
             return False
         return self._launch(state["Token"], {"starting", "retry"}, delivery=delivery)
 
-    def _launch(self, token, phases, *, reservation=None, delivery=None):
+    def _launch(self, token, phases, *, reservation=None, delivery=None,
+                check_issue=True):
         while True:
             state, etag = self._state()
             if state.get("Token") != token or state["Phase"] not in phases:
@@ -174,7 +175,7 @@ class Dispatcher:
                     return False
                 continue
             trigger = rows[0]
-            if not self.issue_is_open(trigger["Issue"]):
+            if check_issue and not self.issue_is_open(trigger["Issue"]):
                 if self.store.commit(state, etag, complete=dict(trigger, Done=True, Reason="closed_issue")):
                     delivery = None  # This caller may check the next candidate in the same batch.
                 continue
@@ -239,23 +240,33 @@ class Dispatcher:
         token = state.get("Token")
         return token if isinstance(token, str) and token else None
 
-    def recover(self, execution_status, *, retry_unconfirmed=False):
+    def recover(self, execution_status, *, retry_unconfirmed=False,
+                check_issue=True):
         """Recover through the same launch CAS used by admission and handoff.
 
         Only scheduled liveness can retry an unconfirmed launch reservation.
         The original ARM call may still succeed, but only one Job can claim
         the token. A running claim is never reset without a terminal status.
+
+        Liveness passes check_issue=False: it deliberately carries no
+        GitHub credential, so it restarts already-admitted work without
+        asking whether the trigger issue is still open. That is safe
+        because the authenticated batch rechecks eligibility before any
+        task effect and completes a since-closed issue as stale.
         """
         while True:
             state, etag = self._state()
             phase = state["Phase"]
             if phase in {"starting", "retry"}:
-                return self._launch(state["Token"], {phase})
+                return self._launch(state["Token"], {phase},
+                                    check_issue=check_issue)
             if phase == "launching" and retry_unconfirmed:
                 # shortcut: ARM has no idempotency key here; retry an ambiguous
                 # reservation with the same token. Bind execution identity at
                 # start if duplicate executions become an operational problem.
-                return self._launch(state["Token"], {phase}, reservation=state["Reservation"])
+                return self._launch(state["Token"], {phase},
+                                    reservation=state["Reservation"],
+                                    check_issue=check_issue)
             if phase not in {"running", "accepted"}:
                 return False
             name = state.get("ExecutionName")
@@ -264,7 +275,8 @@ class Dispatcher:
             state["Phase"] = "retry"
             state.pop("ExecutionName", None)
             if self.store.commit(state, etag):
-                return self._launch(state["Token"], {"retry"})
+                return self._launch(state["Token"], {"retry"},
+                                    check_issue=check_issue)
 
     def claim(self, token, execution, limit):
         if not token or not execution or type(limit) is not int or limit < 1:
