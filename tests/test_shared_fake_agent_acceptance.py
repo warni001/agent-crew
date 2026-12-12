@@ -41,17 +41,22 @@ def check_shared_class(modules):
 def run_fakes(modules):
     runs = {}
     for name in modules:
-        fake = import_module(name).FakeAgent(["reply"])
-        session = fake.create_session()
-        asyncio.run(fake.run([], session=session))
-        runs[name] = fake, session
+        fake = import_module(name).FakeAgent(["first reply", "second reply"])
+        sessions = (fake.create_session(), fake.create_session())
+        assert sessions[0] is not sessions[1], name
+        for session in sessions:
+            asyncio.run(fake.run([], session=session))
+        runs[name] = fake, sessions
     return runs
 
 
 @then("each fake records the exact supplied session")
 def check_recorded_sessions(runs):
-    for name, (fake, session) in runs.items():
-        assert any(recorded is session for recorded in getattr(fake, "sessions", ())), name
+    for name, (fake, sessions) in runs.items():
+        # Guard against missing or duplicate entries: one per run, in order.
+        assert len(fake.sessions) == len(sessions), name
+        for recorded, supplied in zip(fake.sessions, sessions):
+            assert recorded is supplied, name
 
 
 @given(
