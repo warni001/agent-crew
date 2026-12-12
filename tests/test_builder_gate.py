@@ -14,41 +14,17 @@ All model calls are faked; no network.
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 from agent_framework import AgentResponse, Content, Message
 
 import pytest
 
+from conftest import prescribing_audit, require_crew
+from fake_agent import FakeAgent
 from test_sequential import _pair_response, _tool_response as _action_response
 
-from conftest import prescribing_audit, require_crew
-
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
-
-
-class FakeAgent:
-    """Stand-in for Agent: returns canned responses, records run inputs."""
-
-    def __init__(self, replies, name="worker"):
-        self.replies = list(replies)
-        self.calls = []
-        self.sessions = []
-        self.id = f"fake-{name}"
-        self.name = name
-        self.description = f"fake {name} agent"
-
-    def create_session(self):
-        return SimpleNamespace(state={})
-
-    def get_session(self, *args, **kwargs):
-        return None
-
-    async def run(self, messages, *, session=None, **kwargs):
-        self.calls.append(list(messages))
-        self.sessions.append(session)
-        return self.replies.pop(0)
 
 
 def _empty_response():
