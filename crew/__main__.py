@@ -988,12 +988,17 @@ def _run_liveness(config) -> int:
     or when it sits in Phase starting with no confirmed execution.
     A live execution is never disturbed, and elapsed time is never
     evidence of death. Nothing stuck means nothing to do.
+
+    Liveness carries no GitHub credential, so recovery restarts
+    already-admitted work without the issue-open check; the
+    authenticated batch rechecks eligibility before any task
+    effect and completes a since-closed issue as stale.
     """
     log = logging.getLogger("crew")
     dispatcher = build_dispatcher(config)
     try:
         restarted = dispatcher.recover(lambda name: jobs.execution_status(config, name),
-                                       retry_unconfirmed=True)
+                                       retry_unconfirmed=True, check_issue=False)
     except JobError as exc:
         log.error("liveness: could not recover batch: %s", exc)
         return 1
