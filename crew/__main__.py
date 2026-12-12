@@ -1045,7 +1045,14 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
     minutes — this check covers the wake, liveness covers the
     silence. A failed stuck check or restart leaves the batch for
     liveness; it does not fail the run, because the batch is not
-    this run's work — admitting new issues is.
+    this run's work — admitting new issues is. The run also
+    reconciles blocked tasks before listing (issue #490): a closed
+    stalled source whose blockers have landed is re-opened here, so
+    the same wake admits it. That reconcile used to run only in the
+    local _poll_tasks loop, which no deployed path runs; liveness
+    cannot take it over, because it carries no GitHub credential.
+    Like the stuck check, a failed blocked reconcile is best
+    effort — it warns and retries on the next wake.
     """
     log = logging.getLogger("crew")
     dispatcher = dispatcher or build_dispatcher(config)
@@ -1056,6 +1063,10 @@ def _reconcile(config, ledger, dispatcher=None) -> int:
     except JobError as exc:
         # Best effort: keep admitting new issues if recovery fails.
         log.error("startup reconcile: could not recover batch: %s", exc)
+    try:
+        reconcile_blocked_tasks(config.repo)
+    except Exception as exc:  # noqa: BLE001 - reconcile again next wake
+        log.warning("could not reconcile blocked tasks: %s", exc)
     try:
         issues = list_task_issues(config.repo)
     except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
