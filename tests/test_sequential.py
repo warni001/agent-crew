@@ -33,31 +33,9 @@ from agent_framework import AgentResponse, Content, Message
 import pytest
 
 from conftest import require_crew
+from fake_agent import FakeAgent
 
 PROJECT_ENDPOINT = "https://foundry-gpt-vaxvu3c2.cognitiveservices.azure.com/"
-
-
-class FakeAgent:
-    """Stand-in for Agent: returns canned responses, records run inputs."""
-
-    def __init__(self, replies, name="worker"):
-        self.replies = list(replies)
-        self.calls = []
-        self.sessions = []
-        self.id = f"fake-{name}"
-        self.name = name
-        self.description = f"fake {name} agent"
-
-    def create_session(self):
-        return SimpleNamespace(state={})
-
-    def get_session(self, *args, **kwargs):
-        return None
-
-    async def run(self, messages, *, session=None, **kwargs):
-        self.calls.append(list(messages))
-        self.sessions.append(session)
-        return self.replies.pop(0)
 
 
 _BEHAVIOR = """

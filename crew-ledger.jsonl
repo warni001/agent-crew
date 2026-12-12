@@ -1,0 +1,4 @@
+{"ts": "2026-12-12T02:16:36.671985+00:00", "event": "plan_gate_rejection", "issue_number": null, "code": "plan_no_files", "target": "Files", "detail": "Planner's Files list must contain the paths to change.", "rejection_number": 1}
+{"ts": "2026-12-12T02:16:36.674901+00:00", "event": "plan_gate_rejection", "issue_number": null, "code": "plan_no_files", "target": "Files", "detail": "Planner's Files list must contain the paths to change.", "rejection_number": 1}
+{"ts": "2026-12-12T02:16:36.677749+00:00", "event": "plan_gate_rejection", "issue_number": null, "code": "plan_no_files", "target": "Files", "detail": "Planner's Files list must contain the paths to change.", "rejection_number": 1}
+{"ts": "2026-12-12T02:16:36.680591+00:00", "event": "plan_gate_rejection", "issue_number": null, "code": "plan_no_files", "target": "Files", "detail": "Planner's Files list must contain the paths to change.", "rejection_number": 1}
