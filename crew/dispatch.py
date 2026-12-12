@@ -253,10 +253,29 @@ class Dispatcher:
         asking whether the trigger issue is still open. That is safe
         because the authenticated batch rechecks eligibility before any
         task effect and completes a since-closed issue as stale.
+
+        An idle owner with pending rows is a parked batch — a waiting
+        heartbeat watch finish deliberately did not chain a Job for
+        (issue #491), or work a crash left behind. This wake is its
+        scheduled re-check: launch a batch for the pending rows.
         """
         while True:
             state, etag = self._state()
             phase = state["Phase"]
+            if phase == "idle":
+                rows, duplicate = self._pending(state)
+                if duplicate:
+                    self.store.commit(state, etag, complete=duplicate)
+                    continue
+                if not rows:
+                    return False
+                token = uuid4().hex
+                parked = _row("owner", Phase="starting", Sequence=state["Sequence"],
+                              Token=token, Trigger=rows[0]["RowKey"])
+                if self.store.commit(parked, etag):
+                    return self._launch(token, {"starting"},
+                                        check_issue=check_issue)
+                continue
             if phase in {"starting", "retry"}:
                 return self._launch(state["Token"], {phase},
                                     check_issue=check_issue)
@@ -327,8 +346,19 @@ class Dispatcher:
             if self.store.commit(state, etag, complete=row):
                 return
 
-    def finish(self, token, execution):
-        """Call only after flushing all task effects. Admit and release share CAS."""
+    def finish(self, token, execution, deferred=()):
+        """Call only after flushing all task effects. Admit and release share CAS.
+
+        `deferred` names pending deliveries that must not chain the
+        next Job — waiting heartbeat watches (issue #491): the next
+        Job would only re-check the same unreleased watch and hand
+        off again. When only deferred rows remain, the owner goes
+        idle with them still pending, and the next scheduled wake
+        (liveness or reconcile, via recover) re-checks them. Other
+        pending work still launches immediately, triggered by the
+        first non-deferred row.
+        """
+        deferred = set(deferred)
         while True:
             state, etag = self._state()
             if not self._owned(state, token, execution):
@@ -337,10 +367,11 @@ class Dispatcher:
             if duplicate:
                 self.store.commit(state, etag, complete=duplicate)
                 continue
+            launch = [row for row in rows if row["RowKey"] not in deferred]
             state = _row("owner", Phase="idle", Sequence=state["Sequence"])
-            if rows:
-                state.update(Phase="starting", Token=uuid4().hex, Trigger=rows[0]["RowKey"])
+            if launch:
+                state.update(Phase="starting", Token=uuid4().hex, Trigger=launch[0]["RowKey"])
             if self.store.commit(state, etag):
-                if rows:
+                if launch:
                     self._launch(state["Token"], {"starting"})
                 return True

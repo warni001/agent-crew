@@ -585,6 +585,10 @@ review rework. Waiting uses no model credits, attempt time, or start slot.
 The batch checks each heartbeat watch when it works that delivery.
 A change makes the issue eligible at that check; it does not preempt an
 active sequential attempt or bypass normal review or shipping gates.
+A waiting watch stays pending without chaining a new Job: finishing
+its batch launches nothing for it, and the next scheduled wake — the
+30-minute liveness run, or a reconcile — starts a batch that
+re-checks it. Other pending work still launches immediately.
 
 If the deadline passes without a verified change, the crew reports
 `heartbeat_timeout` and closes and tags the issue as stalled without starting

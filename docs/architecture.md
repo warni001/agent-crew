@@ -25,7 +25,7 @@ flowchart TD
     PR["PR merged, done note on the issue,<br/>issue closed"]
     PRES["Per-failure push + settle-time preserve<br/>WIP commit + push, so a stalled<br/>run's branch survives"]
     COM["Plan + audit-prescription comments<br/>posted on the task issue (#295)"]
-    LIVE["Liveness Job, every 30 min<br/>crew --liveness: rescues stuck<br/>batches only, never admits new work"]
+    LIVE["Liveness Job, every 30 min<br/>crew --liveness: rescues stuck<br/>batches, re-checks parked<br/>heartbeat watches, never<br/>admits new work"]
     COLD["Cold receiver: GitHub gives up at 10s,<br/>container takes ~23s to be ready -<br/>the payload is lost"]
     PULL["Startup-pull: on wake, the receiver lists<br/>open crew-task issues and admits any<br/>the dispatch Table is missing"]
     STATE["State table: crew/router.py<br/>TRANSITIONS + pick_next_agent<br/>no open PR -> planner;<br/>open PR, no findings -> reviewer;<br/>findings at the head -> planner"]
