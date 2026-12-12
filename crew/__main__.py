@@ -888,11 +888,13 @@ def _run_batch(config, ledger) -> int:
     delivery whose issue is gone, or whose task text changed, is
     completed as stale — the new text arrives as its own delivery.
     A heartbeat delivery runs only when its watch released; while it
-    waits, the delivery stays pending for the watch or liveness to
-    re-queue. A Table failure aborts the batch without completing
-    anything further, so the liveness run recovers it. A credit or
-    deadline stop is checked before claiming and before each
-    delivery, mirroring _run_loop: a stopped batch is never claimed,
+    waits, the delivery stays pending and finish does not chain a
+    Job for it (issue #491) — the next scheduled wake (liveness or
+    reconcile) re-checks the watch. A Table failure aborts the
+    batch without completing anything further, so the liveness run
+    recovers it. A credit or deadline stop is checked before
+    claiming and before each delivery, mirroring _run_loop: a
+    stopped batch is never claimed,
     and a stop reached mid-batch halts the remaining deliveries.
     """
     log = logging.getLogger("crew")
@@ -931,6 +933,7 @@ def _run_batch(config, ledger) -> int:
     except Exception as exc:  # noqa: BLE001 - a failed read leaves the batch pending
         log.error("could not list task issues: %s", exc)
         return 1
+    deferred = set()
     for delivery, number in batch:
         if reason := stop_reason(spent_usd(), config.budget_limit_usd, config.deadline_iso):
             # A stop reached mid-batch halts the remaining deliveries.
@@ -948,13 +951,16 @@ def _run_batch(config, ledger) -> int:
             if workflow_text is None:
                 # Waiting on a watch, or settled as stalled: complete
                 # only when the issue is no longer runnable (settled);
-                # a waiting watch leaves the delivery pending.
+                # a waiting watch leaves the delivery pending, deferred
+                # so finish does not chain a Job to re-check it (#491).
                 try:
                     runnable = task_issue_runnable(config.repo, number, task)
                 except Exception:  # noqa: BLE001 - fail closed, leave it pending
                     runnable = True
                 if not runnable:
                     dispatcher.complete(token, execution, delivery)
+                else:
+                    deferred.add(delivery)
                 continue
             outcome = run_one_task(config, ledger, task, issue_number=number,
                                    workflow_text=workflow_text)
@@ -971,7 +977,7 @@ def _run_batch(config, ledger) -> int:
         outcome = run_one_task(config, ledger, task, issue_number=number)
         _complete_delivery(dispatcher, token, execution, delivery, outcome)
     try:
-        dispatcher.finish(token, execution)
+        dispatcher.finish(token, execution, deferred=deferred)
     except JobError as exc:
         # The batch ran; only the handoff to the next Job failed.
         # The pending work stays queued for the liveness run.
@@ -985,9 +991,12 @@ def _run_liveness(config) -> int:
 
     The batch needs one when its execution died (reset to retry
     first), when it is already in Phase retry after a failed start,
-    or when it sits in Phase starting with no confirmed execution.
-    A live execution is never disturbed, and elapsed time is never
-    evidence of death. Nothing stuck means nothing to do.
+    when it sits in Phase starting with no confirmed execution, or
+    when it is parked idle with pending rows — a waiting heartbeat
+    watch finish did not chain a Job for (#491), re-checked here on
+    the scheduled cadence. A live execution is never disturbed, and
+    elapsed time is never evidence of death. Nothing stuck and
+    nothing parked means nothing to do.
 
     Liveness carries no GitHub credential, so recovery restarts
     already-admitted work without the issue-open check; the
