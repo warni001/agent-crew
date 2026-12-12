@@ -294,7 +294,13 @@ in your runtime environment:
   once tracked spend reaches the threshold. An in-flight call can still
   cross it.
 - `CREW_DEADLINE`: a timezone-aware ISO 8601 timestamp. The crew stops
-  taking new tasks at or after this deadline.
+  taking new tasks at or after this deadline, and the client refuses
+  the next model call — tool follow-ups included — once it passes, so
+  a run that starts before the deadline cannot spend past it.
+- Invalid stop config fails at load: a NaN or infinite budget, a
+  negative starting spend (`CREW_BUDGET_SPENT_USD`), or a naive or
+  unparseable deadline is rejected by `CrewConfig.validate()` instead
+  of silently disabling a stop or crashing at the first stop check.
 - `CREW_TASK_COST_LIMIT_USD` and `CREW_TASK_TIME_LIMIT_MINUTES`: a
   per-task limit stops only the current attempt.
 

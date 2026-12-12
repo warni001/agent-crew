@@ -27,12 +27,13 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from .config import CrewConfig
-from .credit import stop_threshold_usd
+from .credit import stop_reason, stop_threshold_usd
 from . import prices as _prices
 
 # Read the bundled data next to the trusted runtime module, not from the task checkout.
@@ -246,8 +247,9 @@ class SpendTracker:
     """Accumulated spend for one crew process.
 
     Single process, no locking — same as the ledger (one writer).
-    The client checks the global stop line before each request and
-    the task cost limit both before and after each response.
+    The client checks the global stop (spend line and hard
+    deadline) before each request and the task cost limit both
+    before and after each response.
     """
 
     def __init__(
@@ -255,10 +257,19 @@ class SpendTracker:
         limit_usd: float = CrewConfig.budget_limit_usd,
         milestone_usd: float = MILESTONE_USD,
         on_milestone: Callable[[float, dict[str, Any]], None] | None = None,
+        deadline_iso: str | None = None,
     ) -> None:
         self.limit_usd = limit_usd
         self.milestone_usd = milestone_usd
         self.on_milestone = on_milestone
+        # The hard deadline the per-call guard enforces alongside the
+        # spend line (issue #492). None means unconfigured — the
+        # tracker before _init_spend seeds it from config, and bare
+        # reset_spend() in tests, check spend only. Unlike limit_usd
+        # there is no config default here: a deadline default is a
+        # fixed instant, and the suite must not depend on the
+        # calendar. Production always seeds it via _init_spend.
+        self.deadline_iso = deadline_iso
         self._total_usd = 0.0
         self._last_milestone_usd = 0.0
         self._tokens: dict[str, dict[str, int]] = {}
@@ -276,8 +287,15 @@ class SpendTracker:
         starting_usd: float = 0.0,
         limit_usd: float | None = None,
         on_milestone: Callable[[float, dict[str, Any]], None] | None = None,
+        deadline_iso: str | None = None,
     ) -> None:
-        """Zero the totals (tests, process start). Keeps the milestone hook unless replaced."""
+        """Zero the totals (tests, process start). Keeps the milestone hook unless replaced.
+
+        The deadline is set exactly — None clears it — unlike
+        limit_usd, where None keeps the current value: a bare
+        reset_spend() in tests must not leave a stale deadline
+        armed, and _init_spend always passes config's deadline.
+        """
         self._total_usd = max(0.0, float(starting_usd))
         self._last_milestone_usd = self._total_usd
         self._tokens = {}
@@ -286,6 +304,7 @@ class SpendTracker:
             self.limit_usd = limit_usd
         if on_milestone is not None:
             self.on_milestone = on_milestone
+        self.deadline_iso = deadline_iso
 
     def record(
         self, model: str | None, usage: Mapping[str, Any] | None, role: str | None = None
@@ -349,9 +368,20 @@ class SpendTracker:
         """Spend at or above this stops the crew (95% of the limit)."""
         return stop_threshold_usd(self.limit_usd)
 
-    def should_stop(self) -> bool:
-        """True when the tracked total reached the stop line."""
-        return self._total_usd >= self.stop_threshold_usd()
+    def stop_reason(self, now: datetime | None = None) -> str | None:
+        """Why the next model call must be refused, or None.
+
+        The spend line and, when configured, the hard deadline —
+        the same two stops the task/batch/loop boundaries check,
+        enforced here before every model call so a run that starts
+        before the deadline cannot spend past it on tool follow-ups
+        (issue #492).
+        """
+        return stop_reason(self._total_usd, self.limit_usd, self.deadline_iso, now)
+
+    def should_stop(self, now: datetime | None = None) -> bool:
+        """True when the next model call must be refused."""
+        return self.stop_reason(now) is not None
 
     def snapshot(self) -> dict[str, Any]:
         """Ledger-friendly totals: dollars plus per-model and per-role counts.
@@ -410,10 +440,11 @@ def reset_spend(
     starting_usd: float = 0.0,
     limit_usd: float = CrewConfig.budget_limit_usd,
     on_milestone: Callable[[float, dict[str, Any]], None] | None = None,
+    deadline_iso: str | None = None,
 ) -> None:
-    """(Re)start tracking: seed from the manual offset, set the limit."""
+    """(Re)start tracking: seed from the manual offset, set the limit and deadline."""
     _UNPRICED.clear()
-    TRACKER.reset(starting_usd, limit_usd, on_milestone)
+    TRACKER.reset(starting_usd, limit_usd, on_milestone, deadline_iso)
 
 
 def restore_spend(entries: list[dict[str, Any]]) -> float:

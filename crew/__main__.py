@@ -817,7 +817,11 @@ def _init_spend(config, ledger) -> None:
     last `spend` ledger event, and write a `spend` event at every
     $5 crossed so a restart loses at most $5 of history.
     """
-    reset_spend(config.budget_spent_usd, config.budget_limit_usd)
+    reset_spend(
+        config.budget_spent_usd,
+        config.budget_limit_usd,
+        deadline_iso=config.deadline_iso,
+    )
     TRACKER.on_milestone = lambda usd, snap: _record(
         ledger, "spend", usd=usd, by_model=snap["by_model"], by_role=snap["by_role"]
     )

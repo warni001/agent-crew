@@ -42,7 +42,6 @@ from .spend import (
     deployment_prices,
     record_usage,
     remaining_task_seconds,
-    spent_usd,
 )
 
 # The exact combination the Nov 19 live probes proved: the classic
@@ -118,11 +117,12 @@ def _sanitize_no_proxy() -> None:
 
 
 def _check_global_spend() -> None:
-    if TRACKER.should_stop():
-        raise SpendLimitExceeded(
-            f"tracked spend ${spent_usd():.2f} reached the stop line "
-            f"${TRACKER.stop_threshold_usd():.2f}; refusing another model call"
-        )
+    # The per-call guard: spend line and hard deadline, checked
+    # before every model call including tool follow-ups, so a run
+    # that starts before the deadline cannot spend past it between
+    # boundary checks (issue #492).
+    if reason := TRACKER.stop_reason():
+        raise SpendLimitExceeded(f"{reason}; refusing another model call")
 
 
 class _SpendMiddleware(ChatMiddleware):

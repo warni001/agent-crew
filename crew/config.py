@@ -13,6 +13,8 @@ import os
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from .credit import parse_deadline
+
 ALLOWED_REPO = "warni001/agent-crew"
 
 
@@ -276,16 +278,35 @@ class CrewConfig:
                 "AZURE_OPENAI_ENDPOINT must be a classic Azure OpenAI "
                 f"endpoint (https://<account>.openai.azure.com), got {endpoint!r}"
             )
-        if self.budget_limit_usd <= 0:
-            problems.append("CREW_BUDGET_LIMIT_USD must be > 0")
         if type(self.max_tasks_per_poll) is not int or self.max_tasks_per_poll <= 0:
             problems.append("CREW_MAX_TASKS_PER_POLL must be a positive integer")
+        # Finite, not just positive: NaN passes every <= comparison
+        # and infinity never trips the spend stop, so either one
+        # silently disables the $190 stop (issue #492).
         for var, value in (
+            ("CREW_BUDGET_LIMIT_USD", self.budget_limit_usd),
             ("CREW_TASK_COST_LIMIT_USD", self.task_cost_limit_usd),
             ("CREW_TASK_TIME_LIMIT_MINUTES", self.task_time_limit_minutes),
         ):
             if not math.isfinite(value) or value <= 0:
                 problems.append(f"{var} must be finite and > 0")
+        if not math.isfinite(self.budget_spent_usd) or self.budget_spent_usd < 0:
+            problems.append("CREW_BUDGET_SPENT_USD must be finite and >= 0")
+        # A naive or unparseable deadline otherwise surfaces as a
+        # TypeError at the first stop check, mid-run (issue #492).
+        try:
+            deadline = parse_deadline(self.deadline_iso)
+        except (ValueError, AttributeError):
+            problems.append(
+                "CREW_DEADLINE must be an ISO 8601 datetime with a "
+                f"timezone, got {self.deadline_iso!r}"
+            )
+        else:
+            if deadline.tzinfo is None:
+                problems.append(
+                    "CREW_DEADLINE must carry a timezone, "
+                    f"got {self.deadline_iso!r}"
+                )
         for var, value in (
             ("CREW_MODEL_REVIEWER_EFFORT", self.reviewer_effort),
             ("CREW_MODEL_AUDITOR_EFFORT", self.auditor_effort),
