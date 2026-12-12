@@ -97,8 +97,9 @@ def test_list_task_issues_oldest_first(feedback_mod, monkeypatch):
         {"number": 3, "title": "Third", "body": "", "labels": labels},
         {"number": 2, "title": "Second", "body": "b", "labels": labels},
     ]
-    proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
-    monkeypatch.setattr(feedback_mod.subprocess, "run", lambda *a, **k: proc)
+    # Discovery pages through the REST issues endpoint (issue #489):
+    # --paginate --slurp returns a list of pages.
+    monkeypatch.setattr(feedback_mod, "_run", lambda *a, **k: json.dumps([payload]))
     rows = feedback_mod.list_task_issues("warni001/agent-crew")
     assert [r["number"] for r in rows] == [2, 3]
     assert rows[0]["task"] == "Second\n\nb"
@@ -112,8 +113,7 @@ def test_list_task_issues_ignores_unlabelled(feedback_mod, monkeypatch):
         {"number": 5, "title": "No label", "body": "", "labels": []},
         {"number": 4, "title": "Task", "body": "", "labels": [{"name": "crew-task"}]},
     ]
-    proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
-    monkeypatch.setattr(feedback_mod.subprocess, "run", lambda *a, **k: proc)
+    monkeypatch.setattr(feedback_mod, "_run", lambda *a, **k: json.dumps([payload]))
     rows = feedback_mod.list_task_issues("warni001/agent-crew")
     assert [r["number"] for r in rows] == [4]
 
@@ -1218,7 +1218,11 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
         if path == "?state=all&labels=crew-task,stalled&per_page=100":
             result = [[source]] if {"name": "stalled"} in source["labels"] else [[]]
         elif path == "?state=open&per_page=100":
-            result = [[row for row in (report, foreign) if row["state"] == "open"]]
+            # Serves both _matching_reports and list_task_issues
+            # (issue #489: discovery pages this endpoint now); each
+            # caller filters to the rows it owns.
+            result = [[row for row in (source, report, foreign)
+                       if row["state"] == "open"]]
         elif path == "/113/dependencies/blocked_by?per_page=100":
             result = [[blocker, *settings["extra_native"]] if settings["linked"] else []]
         elif path == "/200/comments?per_page=100":
@@ -1249,7 +1253,7 @@ def blocked_queue(main_mod, feedback_mod, config_mod, ledger_mod, tmp_path, monk
             return [*settings["older_prs"],
                     {"number": 202, "state": settings["pr"], "baseRefName": "main",
                      "isCrossRepository": False}]
-        return [source] if source["state"] == "open" else []
+        raise AssertionError(f"unexpected _gh_json call: {args}")
 
     def close(repo, number, comment):
         assert number == 200 and report["state"] == "open"

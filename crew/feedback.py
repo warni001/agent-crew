@@ -301,36 +301,40 @@ def list_task_issues(repo: str) -> list[dict]:
     """Open issues labelled `crew-task`, oldest first.
 
     Each entry: {"number": int, "title": str, "body": str, "task": str}.
-    `gh issue list` returns newest first, so the list is reversed.
+    The issues endpoint returns newest first, so the list is reversed.
 
-    The label is filtered here, not via `--label`: `gh issue list
+    The label is filtered here, not server-side: `gh issue list
     --label` leans on GitHub's search index, which can lag minutes
     behind a newly labelled issue (Dec 2, 2026: #228/#229 invisible
     to `--label` 15+ min after filing), so the startup-pull admits
     0 tasks and the queue stalls. Fetching all open issues and
     filtering here sees the label immediately.
+
+    Discovery pages through every open issue (`--paginate`), the way
+    the other discovery in this file does: a capped list silently
+    drops the oldest tasks once the queue passes the cap, and
+    _run_batch completes a delivery whose issue is absent from the
+    list as stale — so absence must mean the issue is actually gone
+    (issue #489).
     """
-    _check_repo(repo)
-    rows = _gh_json(
-        repo,
-        ["issue", "list", "--state", "open",
-         # 100, not 20: the list is newest-first and reversed to
-         # oldest-first, so a 20-cap would hide the oldest tasks
-         # once the queue passed 20 — exactly the tasks the loop
-         # should run first.
-         "--limit", "100", "--json", "number,title,body,labels"],
-    )
-    out = [
-        {
-            "number": row.get("number"),
-            "title": row.get("title", ""),
-            "body": row.get("body", ""),
-            "task": task_text(row.get("title", ""), row.get("body", "")),
-        }
-        for row in rows
-        if TASK_LABEL in {label["name"] for label in row.get("labels", [])}
-        and not _task_on_hold(row.get("body") or "", {label["name"] for label in row.get("labels", [])})
-    ]
+    pages = _issue_api(repo, "?state=open&per_page=100", paginate=True)
+    out = []
+    for page in pages:
+        for row in page:
+            # The issues endpoint returns pull requests alongside
+            # issues; a PR is never a task.
+            if "pull_request" in row:
+                continue
+            labels = {label["name"] for label in row.get("labels", [])}
+            body = row.get("body") or ""
+            if TASK_LABEL not in labels or _task_on_hold(body, labels):
+                continue
+            out.append({
+                "number": row.get("number"),
+                "title": row.get("title", ""),
+                "body": body,
+                "task": task_text(row.get("title", ""), body),
+            })
     out.reverse()
     return out
 
